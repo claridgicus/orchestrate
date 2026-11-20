@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# mdone <branch|terminal>: remove a clean, idle lane with a verified landing receipt.
+set -euo pipefail
+lane=${1:?usage: mdone <branch|terminal>}
+[[ "$lane" != --* ]] || { echo 'mdone: force removal is not supported; preserve and inspect the lane' >&2; exit 2; }
+bin=$(dirname "$(readlink -f "$0")")
+helper="$bin/mhygiene"
+rec="$HOME/.cache/orchestrate/lanes"
+recfile=""
+if [ -f "$rec/$lane" ]; then recfile="$rec/$lane"
+else
+  for f in "$rec"/*; do
+    [ -f "$f" ] || continue
+    read -r t _ < "$f"
+    if [ "$t" = "$lane" ]; then recfile=$f; break; fi
+  done
+fi
+[ -n "$recfile" ] || { echo 'mdone: no registered lane; nothing removed (legacy workspaces require manual inspection)'; exit 0; }
+read -r term tab path task machine < "$recfile"
+branch=$(basename "$recfile")
+"$helper" idle "$path" --terminal "$term"
+if [ -n "${machine:-}" ]; then
+  target=$(awk -v n="$machine" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts")
+  [ -n "$target" ] || { echo 'mdone: unknown remote host' >&2; exit 1; }
+  name=$(basename "$path"); name=${name%-"$branch"}
+  lw="$HOME/code/$name-$branch"
+  # mlanehome's local copy holds the durable landing receipt. Keep it until remote cleanup succeeds.
+  receipt=$("$helper" receipt "$lw")
+  "$helper" idle "$path" --terminal "$term"
+  printf -v qpath '%q' "$path"
+  printf '%s\n' "$receipt" | ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" \
+    "source ~/.config/orchestrate/lane-env.sh; if [ -d $qpath ]; then ~/.claude/skills/orchestrate/bin/mhygiene remove $qpath --receipt-stdin; fi"
+  # The local mirror has no worker; the remote worker was checked above.
+  printf '%s\n' "$receipt" | "$helper" remove "$lw" --receipt-stdin
+else
+  "$helper" remove "$path" --terminal "$term"
+fi
+# Only close the terminal once Git removal has succeeded. Never close a worker on a dirty refusal.
+hc kill "$term" >/dev/null 2>&1 || echo "mdone: lane removed; terminal $term still needs closing" >&2
+if [ -n "$tab" ] && [ "$tab" != - ]; then
+  herdr-app do tab.close --id "$tab" --confirmed true >/dev/null 2>&1 || echo "mdone: lane removed; tab $tab still needs closing" >&2
+fi
+if [ -z "${machine:-}" ]; then
+  "$HOME/.local/bin/stack-teardown" "$path" || true
+fi
+rm -f "$recfile" "$HOME/.cache/orchestrate/ready/$branch"
+echo "mdone: cleaned $branch"

@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# mremote-bake: build the prebaked AMI mremote boots from, in the TEST account (James 2026-11-07:
+# "get that boot time down"). The image carries the whole toolchain and warm caches, so a new heavy
+# instance only has to boot and fetch the lane's code:
+#   - docker + compose plugin + git/zstd/jq, bun (the local version)
+#   - the base images the stack and tests pull (compose.yaml's images, oven/bun, postgres)
+#   - a warm bun install cache from origin/main's lockfile (/root/.bun/install/cache) and a
+#     /opt/warm checkout of main with node_modules, which mremote copies into a new worktree dir
+#   - the stack's service images built once from main (BuildKit cache), so e2e/stack builds are incremental
+# Writes MREMOTE_AMI to ~/.config/orchestrate/mremote.env and keeps the two newest AMIs.
+# Re-run when bun or the lockfile moves far (mremote works without it, just slower to boot).
+set -uo pipefail
+source "$HOME/.config/orchestrate/mremote.env"
+P=(--profile test --region ap-southeast-2)
+BUN_V=$(bun --version)
+repo="$HOME/code/manifold"
+log() { echo "mremote-bake: $*" >&2; }
+
+# Ship origin/main as a bundle (one synthetic commit: its tree only).
+export GIT_AUTHOR_NAME=mremote GIT_AUTHOR_EMAIL=mremote@local GIT_COMMITTER_NAME=mremote GIT_COMMITTER_EMAIL=mremote@local
+export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z" GIT_COMMITTER_DATE="2000-01-01T00:00:00Z"
+git -C "$repo" fetch -q origin
+M=$(git -C "$repo" commit-tree "$(git -C "$repo" rev-parse 'origin/main^{tree}')" -m main </dev/null)
+git -C "$repo" update-ref refs/mremote/bake/main "$M"
+tmpb=$(mktemp --suffix=.bundle); git -C "$repo" bundle create -q "$tmpb" refs/mremote/bake/main 2>/dev/null
+aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/bake/main.bundle"; rm -f "$tmpb"
+images=$(git -C "$repo" show origin/main:compose.yaml | awk '/^\s+image:/{print $2}' | sort -u | tr '\n' ' ')
+
+ud=$(mktemp)
+cat > "$ud" <<EOF
+#!/bin/bash
+exec >/var/log/mremote-bake.log 2>&1
+set -x
+shutdown -h +120
+dnf install -y -q docker git tar gzip zstd unzip jq procps-ng
+systemctl enable --now docker
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+curl -fsSL https://github.com/docker/buildx/releases/download/v0.19.3/buildx-v0.19.3.linux-amd64 -o /usr/local/lib/docker/cli-plugins/docker-buildx && chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$BUN_V"
+for i in $images oven/bun:1.3 postgres:18 postgres:18-alpine; do docker pull -q \$i || true; done
+export HOME=/root PATH=/usr/local/bin:\$PATH
+mkdir -p /opt/warm && cd /opt/warm && git init -q
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/bake/main.bundle /tmp/main.bundle
+git fetch -q /tmp/main.bundle +refs/mremote/bake/main:refs/heads/main && git checkout -q -f main
+bun install --silent || bun install --silent
+[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent)
+# Build the stack's images once so later builds hit the cache (best effort).
+docker compose -f compose.yaml build >/var/log/mremote-bake-build.log 2>&1 || true
+rm -f /tmp/main.bundle
+touch /root/.mremote-baked
+EOF
+
+base_ami=resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+id=$(aws ec2 run-instances "${P[@]}" --image-id "$base_ami" --instance-type c7i.4xlarge \
+  --iam-instance-profile Name="$MREMOTE_PROFILE_NAME" --security-group-ids "$MREMOTE_SG" \
+  --instance-initiated-shutdown-behavior stop \
+  --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":120,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
+  --metadata-options HttpTokens=required --user-data "file://$ud" \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Purpose,Value=orchestrate-bake},{Key=Name,Value=heavy-bake}]' \
+  --query 'Instances[0].InstanceId' --output text) || { log "run-instances failed"; exit 1; }
+rm -f "$ud"; log "baking on $id"
+aws ec2 wait instance-running "${P[@]}" --instance-ids "$id"
+# Wait for the bake marker (SSM), up to 60 min.
+for i in $(seq 1 120); do
+  on=$(aws ssm describe-instance-information "${P[@]}" --filters Key=InstanceIds,Values="$id" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null)
+  if [ "$on" = Online ]; then
+    cid=$(aws ssm send-command "${P[@]}" --instance-ids "$id" --document-name AWS-RunShellScript --parameters 'commands=["test -f /root/.mremote-baked && echo BAKED || echo WAIT"]' --query Command.CommandId --output text 2>/dev/null)
+    sleep 5
+    out=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id "$id" --query StandardOutputContent --output text 2>/dev/null)
+    [ "${out%%[[:space:]]*}" = BAKED ] && break
+  fi
+  sleep 25
+done
+[ "${out%%[[:space:]]*}" = BAKED ] || { log "bake did not finish; terminating $id"; aws ec2 terminate-instances "${P[@]}" --instance-ids "$id" >/dev/null; exit 1; }
+aws ec2 stop-instances "${P[@]}" --instance-ids "$id" >/dev/null; aws ec2 wait instance-stopped "${P[@]}" --instance-ids "$id"
+name="orchestrate-heavy-$(date +%Y%m%d-%H%M)"
+ami=$(aws ec2 create-image "${P[@]}" --instance-id "$id" --name "$name" --tag-specifications "ResourceType=image,Tags=[{Key=Purpose,Value=orchestrate-heavy}]" --query ImageId --output text)
+for i in $(seq 1 120); do [ "$(aws ec2 describe-images "${P[@]}" --image-ids "$ami" --query "Images[0].State" --output text)" = available ] && break; sleep 30; done  # up to 60 min: a 120 GB image takes longer than the waiter allows
+aws ec2 terminate-instances "${P[@]}" --instance-ids "$id" >/dev/null
+sed -i '/^MREMOTE_AMI=/d' "$HOME/.config/orchestrate/mremote.env"; echo "MREMOTE_AMI=$ami" >> "$HOME/.config/orchestrate/mremote.env"
+# Keep the two newest baked AMIs (and their snapshots).
+aws ec2 describe-images "${P[@]}" --owners self --filters Name=tag:Purpose,Values=orchestrate-heavy --query 'sort_by(Images,&CreationDate)[].[ImageId,BlockDeviceMappings[0].Ebs.SnapshotId]' --output text | head -n -2 | while read -r old snap; do
+  aws ec2 deregister-image "${P[@]}" --image-id "$old" && aws ec2 delete-snapshot "${P[@]}" --snapshot-id "$snap" && log "removed old $old"
+done
+log "baked $ami ($name)"

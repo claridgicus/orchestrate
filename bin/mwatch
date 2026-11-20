@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# mwatch: block until another herdr agent has left `working` (idle/blocked/done) since the orchestrator
+# last heard of it, print those agents (pane status label) and exit. The last-reported state persists in
+# ~/.cache/orchestrate/seen-<session>, so a change made while mwatch wasn't running is still reported.
+self=${HERDR_PANE_ID:-}
+seen="$HOME/.cache/orchestrate/seen-${HERDR_SESSION:-default}-${HERDR_PANE_ID:-none}"; mkdir -p "$(dirname "$seen")"
+snap() { herdr agent list | jq -r --arg self "$self" '.result.agents[] | select(.pane_id != $self) | "\(.pane_id) \(.agent_status)"' | sort; }
+labels() { herdr workspace list | jq -r '.result.workspaces[] | "\(.workspace_id) \(.label)"'; }
+[ -f "$seen" ] || snap > "$seen"
+# A pane that stopped on a transient API/network error is told to continue, never reported.
+nudge() {
+  local pane=$1 log="$HOME/.cache/orchestrate/nudged" now last
+  now=$(date +%s); touch "$log"
+  last=$(awk -v p="$pane" '$1==p {t=$2} END {print t+0}' "$log")
+  [ $((now - last)) -lt 300 ] && return 1
+  # The error must be the pane's latest message, not an old line still on screen.
+  herdr pane read "$pane" --source visible --lines 14 2>/dev/null | grep -v '^\s*$' | grep -vE '^(─|  ⏵⏵|❯|.*Auto-update|.*Update installed|.*/clear to save)' | tail -n 2 \
+    | grep -qE "API Error: (Can't reach|Connection|Overloaded|5[0-9][0-9])" || return 1
+  echo "$pane $now" >> "$log"
+  herdr agent prompt "$pane" 'continue' >/dev/null
+}
+while :; do
+  cur=$(snap)
+  # Settled now, and either new to us or settled into something other than what we last reported.
+  changed=$(join -a 2 "$seen" <(echo "$cur") | awk 'NF==2 {old="none"; st=$2} NF==3 {old=$2; st=$3} st!="working" && st!="unknown" && st!=old {print $1, st}')
+  # A status that flickers (a new worker briefly idle at start) is not a change: confirm it 10s later.
+  if [ -n "$changed" ]; then
+    sleep 10
+    now=$(snap)
+    changed=$(join <(echo "$changed") <(echo "$now") | awk '$2==$3 {print $1, $2}')
+  fi
+  if [ -n "$changed" ]; then
+    nudged=""
+    while read -r pane st; do [ -n "$pane" ] && nudge "$pane" && nudged+="$pane"$'\n'; done <<< "$changed"
+    if [ -n "$nudged" ]; then
+      changed=$(echo "$changed" | grep -vF -f <(printf '%s' "$nudged" | sed '/^$/d') || true)
+      cur=$(echo "$cur" | awk -v w="$nudged" 'BEGIN{n=split(w,a,"\n"); for(i=1;i<=n;i++) if(a[i]!="") skip[a[i]]=1} {if ($1 in skip) print $1, "working"; else print}')
+    fi
+  fi
+  # An idle/done pane still waiting on its own background shells (e.g. queued behind mheavy) hasn't
+  # reported yet: skip it, and keep it "working" in the seen file so it is reported once it really ends.
+  waiting=""
+  while read -r pane st; do
+    [ -z "$pane" ] && continue
+    if [ "$st" != "blocked" ] && tail=$(herdr pane read "$pane" --source visible --lines 12 2>/dev/null | grep -v '^\s*$' | grep -vE '^(─|  ⏵⏵|❯)') && ! tail -n 3 <<< "$tail" | grep -qE 'JOB (READY|STUCK)' && grep -qE '(shells?|monitors?)[^·]* still running' <<< "$tail"; then
+      waiting+="$pane"$'\n'
+    fi
+  done <<< "$changed"
+  if [ -n "$waiting" ]; then
+    changed=$(echo "$changed" | grep -vF -f <(printf '%s' "$waiting" | sed '/^$/d') || true)
+    cur=$(echo "$cur" | awk -v w="$waiting" 'BEGIN{n=split(w,a,"\n"); for(i=1;i<=n;i++) if(a[i]!="") skip[a[i]]=1} {if ($1 in skip) print $1, "working"; else print}')
+  fi
+  echo "$cur" > "$seen"
+  if [ -n "$changed" ]; then
+    echo "$changed" | while read -r pane st; do ws=${pane%%:*}; echo "$pane $st $(labels | awk -v w="$ws" '$1==w {$1=""; print substr($0,2)}')"; done
+    exit 0
+  fi
+  sleep 20
+done

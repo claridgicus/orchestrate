@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mockup review</title>
+<style>
+  :root {
+    --bg: #f1f1f1; --surface: #fff; --text: #303030; --muted: #616161; --border: #e3e3e3;
+    --hover: #f7f7f7; --sel: #ebebeb; --accent: #303030;
+    --green: #29845a; --green-bg: #cdfee1; --red: #8e1f0b; --red-bg: #fedad9;
+    --blue: #00527c; --blue-bg: #e0f0ff; --amber: #4f4700; --amber-bg: #ffef9d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1a1a1a; --surface: #262626; --text: #e3e3e3; --muted: #a3a3a3; --border: #3a3a3a;
+      --hover: #2f2f2f; --sel: #383838; --accent: #e3e3e3;
+      --green: #7fe0b0; --green-bg: #0c3b26; --red: #ffb4a8; --red-bg: #4a1610;
+      --blue: #a8d8ff; --blue-bg: #0b3550; --amber: #ffe58a; --amber-bg: #3d3600; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; }
+  .app { display: grid; grid-template-columns: 260px 1fr 320px; gap: 8px; padding: 8px; height: 100vh; }
+  .card { background: var(--surface); border-radius: 12px; box-shadow: 0 1px 0 rgba(0,0,0,.07), inset 0 0 0 1px var(--border); overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+  .head { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  .head h1, .head h2 { font-size: 13px; font-weight: 650; margin: 0; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scroll { overflow: auto; flex: 1; min-height: 0; }
+  .filter { padding: 8px; border-bottom: 1px solid var(--border); }
+  input, textarea { width: 100%; font: inherit; color: var(--text); background: var(--surface); border: 1px solid #8a8a8a66; border-radius: 8px; padding: 6px 10px; }
+  textarea { min-height: 90px; resize: vertical; }
+  input:focus, textarea:focus { outline: 2px solid #005bd3; outline-offset: 0; }
+  ul { list-style: none; margin: 0; padding: 6px; }
+  li button { all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+  li button:hover { background: var(--hover); }
+  li button[aria-current="true"] { background: var(--sel); font-weight: 600; }
+  .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 11px; font-weight: 550; padding: 1px 7px; border-radius: 8px; white-space: nowrap; }
+  .b-new { background: var(--blue-bg); color: var(--blue); }
+  .b-voted { background: var(--green-bg); color: var(--green); }
+  .b-reject { background: var(--red-bg); color: var(--red); }
+  .b-feedback { background: var(--amber-bg); color: var(--amber); }
+  .frame { flex: 1; border: 0; width: 100%; background: #fff; min-height: 0; }
+  a.btn, button.btn { font: inherit; font-weight: 550; color: var(--text); background: var(--surface); border: 0; box-shadow: inset 0 0 0 1px var(--border), 0 1px 0 rgba(0,0,0,.08); border-radius: 8px; padding: 6px 12px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+  button.btn:hover, a.btn:hover { background: var(--hover); }
+  button.btn[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
+  button.primary { background: #303030; color: #fff; box-shadow: none; }
+  button.primary:hover { background: #1a1a1a; }
+  @media (prefers-color-scheme: dark) { button.primary { background: #e3e3e3; color: #1a1a1a; } button.primary:hover { background: #fff; } }
+  button:disabled { opacity: .5; cursor: default; }
+  .panel { padding: 14px; display: grid; gap: 10px; border-bottom: 1px solid var(--border); }
+  .votes { display: flex; flex-wrap: wrap; gap: 6px; }
+  label { font-weight: 550; display: grid; gap: 4px; }
+  .muted { color: var(--muted); }
+  .msg { min-height: 1em; font-size: 12px; }
+  .msg.err { color: var(--red); }
+  .hist { padding: 6px 14px 14px; }
+  .hist h3 { font-size: 12px; font-weight: 650; margin: 8px 0; }
+  .entry { padding: 8px 0; border-top: 1px solid var(--border); display: grid; gap: 4px; }
+  .entry:first-of-type { border-top: 0; }
+  .entry .c { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  .listtoggle { display: none; }
+  @media (max-width: 1100px) { .app { grid-template-columns: 220px 1fr 280px; } }
+  @media (max-width: 800px) {
+    .app { display: flex; flex-direction: column; height: auto; min-height: 100vh; padding: 8px; }
+    .listtoggle { display: inline-block; }
+    .list .scroll, .list .filter { display: none; }
+    .list.open .scroll, .list.open .filter { display: block; }
+    .list .scroll { max-height: 50vh; }
+    .viewer { height: 75vh; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <section class="card list" id="list">
+    <div class="head">
+      <h1>Mockups <span class="muted" id="count"></span></h1>
+      <button class="btn listtoggle" id="toggle" aria-expanded="false">List</button>
+      <button class="btn" id="refresh" title="Reload the list">↻</button>
+    </div>
+    <div class="filter"><input id="q" type="search" placeholder="Filter" aria-label="Filter mockups"></div>
+    <div class="scroll"><ul id="items"></ul></div>
+  </section>
+
+  <section class="card viewer">
+    <div class="head">
+      <h2 id="title">Pick a mockup</h2>
+      <a class="btn" id="open" target="_blank" rel="noopener" hidden>Open ↗</a>
+    </div>
+    <iframe class="frame" id="frame" title="Mockup" hidden></iframe>
+    <div class="empty" id="placeholder">Choose a mockup from the list.</div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Feedback</h2></div>
+    <div class="scroll">
+      <form class="panel" id="form">
+        <div class="votes" role="group" aria-label="Vote">
+          <button type="button" class="btn" data-vote="approve" aria-pressed="false">👍 Approve</button>
+          <button type="button" class="btn" data-vote="reject" aria-pressed="false">👎 Reject</button>
+          <button type="button" class="btn" data-vote="option" aria-pressed="false">Pick option…</button>
+        </div>
+        <label id="optwrap" hidden>Option
+          <input id="option" maxlength="80" placeholder="e.g. A, B, C">
+        </label>
+        <label>Comment
+          <textarea id="comment" maxlength="4000" placeholder="What works, what to change"></textarea>
+        </label>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn primary" id="submit" type="submit" disabled>Submit</button>
+          <span class="msg" id="msg"></span>
+        </div>
+      </form>
+      <div class="hist">
+        <h3>Past feedback</h3>
+        <div id="history" class="muted">Nothing yet.</div>
+      </div>
+    </div>
+  </section>
+</div>
+<script>
+const BASE = '/mockups/';
+const API = '/mockups/_review/api';
+const $ = (id) => document.getElementById(id);
+let files = [], summary = {}, current = null, vote = null;
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const label = (f) => f.name.replace(/\.html$/, '');
+
+function status(name) {
+  const s = summary[name];
+  if (!s || !s.count) return ['new', 'b-new'];
+  if (s.comments) return ['feedback', 'b-feedback'];
+  if (s.lastVote === 'reject') return ['👎', 'b-reject'];
+  if (s.lastVote === 'option') return ['opt ' + (s.lastOption || ''), 'b-voted'];
+  return ['👍', 'b-voted'];
+}
+
+async function load() {
+  const [list, sum] = await Promise.all([
+    fetch('/mockups/_review/list.json', { cache: 'no-store' }).then((r) => r.json()),
+    fetch(API + '/summary', { cache: 'no-store' }).then((r) => r.ok ? r.json() : {}).catch(() => ({})),
+  ]);
+  files = list.filter((f) => f.type === 'file' && /\.html$/.test(f.name) && !f.name.startsWith('_'))
+    .sort((a, b) => new Date(b.mtime) - new Date(a.mtime));
+  summary = sum;
+  render();
+}
+
+function render() {
+  const q = $('q').value.trim().toLowerCase();
+  $('count').textContent = '(' + files.length + ')';
+  $('items').innerHTML = files.filter((f) => !q || f.name.toLowerCase().includes(q)).map((f) => {
+    const [t, cls] = status(f.name);
+    return `<li><button data-name="${esc(f.name)}" aria-current="${f.name === current}" title="${esc(f.name)} · ${esc(new Date(f.mtime).toLocaleString())}">
+      <span class="name">${esc(label(f))}</span><span class="badge ${cls}">${esc(t)}</span></button></li>`;
+  }).join('') || '<li class="muted" style="padding:8px">No mockups.</li>';
+}
+
+async function select(name, push = true) {
+  current = name;
+  if (push) history.replaceState(null, '', '#' + encodeURIComponent(name));
+  $('title').textContent = name.replace(/\.html$/, '');
+  $('frame').hidden = false; $('placeholder').hidden = true;
+  $('frame').src = BASE + encodeURIComponent(name);
+  $('open').href = BASE + encodeURIComponent(name); $('open').hidden = false;
+  setVote(null); $('comment').value = ''; $('option').value = ''; msg('');
+  $('list').classList.remove('open'); $('toggle').setAttribute('aria-expanded', 'false');
+  render(); updateSubmit();
+  await loadHistory();
+}
+
+async function loadHistory() {
+  if (!current) return;
+  const name = current;
+  const r = await fetch(API + '/feedback?mockup=' + encodeURIComponent(name), { cache: 'no-store' }).catch(() => null);
+  if (name !== current) return;
+  if (!r || !r.ok) { $('history').textContent = 'Could not load feedback.'; return; }
+  const { entries } = await r.json();
+  $('history').innerHTML = entries.length ? entries.slice().reverse().map((e) => {
+    const v = e.vote === 'approve' ? '👍 Approve' : e.vote === 'reject' ? '👎 Reject' : e.vote === 'option' ? 'Option ' + esc(e.option) : '';
+    return `<div class="entry"><div><strong>${v || 'Comment'}</strong> <span class="muted">· ${esc(new Date(e.ts).toLocaleString())}</span></div>
+      ${e.comment ? `<div class="c">${esc(e.comment)}</div>` : ''}</div>`;
+  }).join('') : 'Nothing yet.';
+}
+
+function setVote(v) {
+  vote = v;
+  document.querySelectorAll('[data-vote]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.vote === v)));
+  $('optwrap').hidden = v !== 'option';
+  if (v === 'option') $('option').focus();
+}
+function updateSubmit() {
+  const ok = current && (vote ? (vote !== 'option' || $('option').value.trim()) : $('comment').value.trim());
+  $('submit').disabled = !ok;
+}
+function msg(t, err) { $('msg').textContent = t; $('msg').className = 'msg' + (err ? ' err' : ''); }
+
+document.querySelectorAll('[data-vote]').forEach((b) => b.addEventListener('click', () => { setVote(vote === b.dataset.vote ? null : b.dataset.vote); updateSubmit(); }));
+$('option').addEventListener('input', updateSubmit);
+$('comment').addEventListener('input', updateSubmit);
+$('q').addEventListener('input', render);
+$('refresh').addEventListener('click', load);
+$('toggle').addEventListener('click', () => { const o = $('list').classList.toggle('open'); $('toggle').setAttribute('aria-expanded', String(o)); });
+$('items').addEventListener('click', (e) => { const b = e.target.closest('button[data-name]'); if (b) select(b.dataset.name); });
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if ($('submit').disabled) return;
+  $('submit').disabled = true; msg('Saving…');
+  const body = { mockup: current, vote, option: vote === 'option' ? $('option').value.trim() : '', comment: $('comment').value.trim() };
+  try {
+    const r = await fetch(API + '/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    msg('Saved.'); setVote(null); $('comment').value = ''; $('option').value = '';
+    const s = summary[current] ||= { count: 0, comments: 0 };
+    s.count++; if (j.comment) s.comments++; if (j.vote) { s.lastVote = j.vote; s.lastOption = j.option; }
+    render(); await loadHistory();
+  } catch (err) { msg('Not saved: ' + err.message, true); }
+  updateSubmit();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.target.closest('input, textarea') || !files.length) return;
+  if (e.key !== 'j' && e.key !== 'k') return;
+  const i = files.findIndex((f) => f.name === current);
+  const n = files[Math.max(0, Math.min(files.length - 1, i + (e.key === 'j' ? 1 : -1)))];
+  if (n) select(n.name);
+});
+
+window.addEventListener('hashchange', () => { const h = decodeURIComponent(location.hash.slice(1)); if (h !== current && files.some((f) => f.name === h)) select(h, false); });
+load().then(() => {
+  const h = decodeURIComponent(location.hash.slice(1));
+  if (h && files.some((f) => f.name === h)) select(h, false);
+  else if (window.innerWidth <= 800) $('list').classList.add('open');
+}).catch((e) => { $('items').innerHTML = '<li class="msg err" style="padding:8px">Could not load the list.</li>'; });
+</script>
+</body>
+</html>

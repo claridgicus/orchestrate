@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# mland <worktree> [test paths…]: rebase a reviewed worker branch onto origin/main, re-run the
+# whole-repo typecheck and the given tests through mheavy, and push HEAD:main only if both pass.
+set -euo pipefail
+wt=${1:?usage: mland <worktree> [test paths…]}; shift
+cd "$wt"
+helper="$(dirname "$(readlink -f "$0")")/mhygiene"
+"$helper" clean "$PWD"
+git fetch -q origin
+before=$(git rev-parse HEAD:bun.lock 2>/dev/null || true)
+if ! git rebase -q origin/main; then
+  git rebase --abort || { echo 'mland: rebase abort failed; inspect lane' >&2; exit 1; }
+  echo 'mland: rebase conflict; aborted, nothing pushed' >&2; exit 1
+fi
+"$helper" clean "$PWD"
+# Rebase can change the commit under review. Reuse mtrain's exact-SHA review policy.
+mreview "$PWD" >/dev/null
+"$helper" reviewed "$PWD" || { echo 'mland: review blocked; retain lane' >&2; exit 1; }
+source=$(git rev-parse HEAD)
+finish_landing() {
+  "$helper" record "$PWD" --source "$source" --landed "$source" || { echo 'mland: PUSH SUCCEEDED but receipt failed; retain lane' >&2; return 1; }
+  "$helper" sync "$PWD" || echo 'mland: PUSH SUCCEEDED; parent sync blocked (see reason above)' >&2
+}
+[ "$before" = "$(git rev-parse HEAD:bun.lock 2>/dev/null || true)" ] || mheavy bun install --silent >/dev/null 2>&1 || { echo "mland: bun install failed" >&2; exit 1; }
+log=$(mktemp)
+# Light-gated worker commits (Manifold-Gate: light) need the full merge gate, which stamps HEAD for the pre-push hook.
+if git log --format=%B origin/main..HEAD | grep -q '^Manifold-Gate: light'; then
+  if ! mheavy bun run gate:merge >"$log" 2>&1; then grep -E 'error|fail|✗' "$log" | tail -20; echo "mland: gate:merge FAILED, not pushed" >&2; exit 1; fi
+  git fetch -q origin
+  git merge-base --is-ancestor origin/main HEAD || { echo "mland: origin/main moved during checks; re-run" >&2; exit 1; }
+  "$helper" clean "$PWD"
+  [ "$(git rev-parse HEAD)" = "$source" ] || { echo 'mland: HEAD moved during gate' >&2; exit 1; }
+  taskset -c 0-7 git push -q origin "$source:refs/heads/main"
+  echo "mland: pushed $source"; finish_landing; exit 0
+fi
+if ! mheavy bun run typecheck >"$log" 2>&1; then { grep -E 'error TS|Exited with code|✗' "$log" | head -20; tail -15 "$log"; } ; echo "mland: typecheck FAILED, not pushed" >&2; exit 1; fi
+set -- packages/contracts "$@"
+if ! mheavy bun test "$@" >"$log" 2>&1; then grep -E '^\(fail\)|^ *[0-9]+ (pass|fail)' "$log" | tail -20; echo "mland: tests FAILED, not pushed" >&2; exit 1; fi
+git fetch -q origin
+git merge-base --is-ancestor origin/main HEAD || { echo "mland: origin/main moved during checks; re-run" >&2; exit 1; }
+"$helper" clean "$PWD"
+[ "$(git rev-parse HEAD)" = "$source" ] || { echo 'mland: HEAD moved during gate' >&2; exit 1; }
+taskset -c 0-7 git push -q origin "$source:refs/heads/main"
+echo "mland: pushed $source"
+finish_landing

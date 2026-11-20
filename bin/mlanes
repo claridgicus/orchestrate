@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# mlanes [--once] [--repo-prefix manifold-]: stream lane events forever, one line per event, for the
+# orchestrator's Monitor tool. It never exits, so nothing goes unseen between watchers. Signals are
+# deterministic, not guessed from pane text:
+#   READY   <branch> <sha>  mready's marker (~/.cache/orchestrate/ready/<branch>) names the branch's
+#                           current HEAD, and the worktree is clean (a worker editing for new findings
+#                           is not ready, whatever its old marker says)
+#   BLOCKED <branch>        the host (herdr-app or herdr 0.9) says the worker is blocked (a question waiting on James)
+#   STUCK   <branch>        the worker ended its turn with "JOB STUCK"
+#   RESUMED <branch>        it stopped on a rate limit/429/API error and was told to continue
+#   LIMIT   <branch>        it stopped on a usage limit: restart it on claude-proxy
+#   IDLE    <branch>        settled 20+ min with a HEAD no ready marker covers: worth a look
+#   QUEUED  <branch>        a background job of the lane has waited 10+ min for an mheavy slot
+#   LONG    <branch>        the lane has been busy on a background job 60+ min at the same HEAD
+# Each event is printed once per (branch, state, sha); state persists in ~/.cache/orchestrate/watch/.
+once=0; prefix=manifold-
+while [ $# -gt 0 ]; do case $1 in --once) once=1; shift;; --repo-prefix) prefix=$2; shift 2;; *) shift;; esac; done
+self=${HERDR_PANE_ID:-}
+st="$HOME/.cache/orchestrate/watch"; rd="$HOME/.cache/orchestrate/ready"; mkdir -p "$st" "$rd"
+announce() { # <key> <line>: print once per key
+  local f="$st/$(printf '%s' "$1" | tr '/ ' '__')"
+  [ -f "$f" ] && return 0
+  echo "$(date +%H:%M) $2"; touch "$f"
+}
+# Lanes on another machine (James 2026-11-12: whole lanes on the Mac; terminal "mac/t3"): one ssh per lane
+# per pass reads branch|head|own|unlanded|dirty|ready-marker there; the marker is mirrored into $rd so
+# READY works the same and mlanehome can bring the branch here for mtrain.
+lane_remote() { # <machine> <cwd>
+  local t; t=$(awk -v n="$1" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts"); [ -n "$t" ] || return 1
+  timeout 20 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=auto -o "ControlPath=$HOME/.cache/orchestrate/hosts/ssh-%C" -o ControlPersist=10m "$t" \
+    "source ~/.config/orchestrate/lane-env.sh; cd '$2' 2>/dev/null || exit 1; b=\$(git symbolic-ref --short -q HEAD) || exit 1
+     echo \"\$b|\$(git rev-parse HEAD)|\$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)|\$(git cherry origin/main HEAD 2>/dev/null | grep -c '^+')|\$(git status --porcelain | grep -vc '^??')|\$(cat ~/.cache/orchestrate/ready/\$b 2>/dev/null)\"" 2>/dev/null
+}
+tail_of() { mpane read "$1" 2>/dev/null | grep -v '^\s*$' | grep -vE '^(─|  ⏵⏵|❯|.*Auto-update|.*Update installed|.*/clear to save|.*esc to interrupt)' | tail -n "${2:-3}"; }
+while :; do
+  # Both hosts (James 2026-11-10: herdr-app replaces herdr 0.9; old lanes finish where they are).
+  mpane agents | awk -F'\t' -v self="$self" '$1 != self' |
+  while IFS=$'\t' read -r pane status cwd; do
+    case "$(basename "$cwd")" in "$prefix"*) ;; *) continue ;; esac
+    rhost=""; case "$pane" in */*) rhost=${pane%%/*} ;; esac
+    if [ -n "$rhost" ]; then
+      snap=$(lane_remote "$rhost" "$cwd") || continue
+      IFS='|' read -r branch head own plus dirty marker <<<"$snap"
+      [ -n "$branch" ] && [ -n "$head" ] || continue
+      [ -n "$marker" ] && echo "$marker" > "$rd/$branch"
+    else
+      [ -d "$cwd" ] || continue
+      branch=$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null) || continue
+      head=$(git -C "$cwd" rev-parse HEAD 2>/dev/null) || continue
+      own=$(git -C "$cwd" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+      plus=$(git -C "$cwd" cherry origin/main HEAD 2>/dev/null | grep -c '^+')
+      dirty=$(git -C "$cwd" status --porcelain 2>/dev/null | grep -vc '^??')
+    fi
+    case "$branch" in main|master|integrate) continue ;; esac
+    # A branch whose every commit is already on main (landed, possibly as a cherry-pick) is done: skip it.
+    # …but a lane with no commits of its own yet (just started) is not landed: never skip that one, or
+    # its rate-limit stalls go unseen (two lanes sat 12 h on a 429 on 2026-11-06).
+    [ "$own" -gt 0 ] && [ "$plus" = 0 ] && continue
+    if [ -f "$rd/$branch" ] && [ "$(cut -d' ' -f1 "$rd/$branch")" = "$head" ] && [ "$status" != working ] && [ "$dirty" = 0 ]; then
+      announce "ready-$branch-$head" "READY $branch ${head:0:8} ($pane, onto $(cut -d' ' -f2 "$rd/$branch"))"
+    fi
+    [ "$status" = blocked ] && announce "blocked-$branch-$(date +%Y%m%d%H)-$head" "BLOCKED $branch ($pane): a question is waiting"
+    [ "$status" = working ] && continue
+    last=$(tail_of "$pane" 4)
+    grep -q 'JOB STUCK' <<<"$last" && announce "stuck-$branch-$head" "STUCK $branch ($pane): $(grep -o 'JOB STUCK.*' <<<"$last" | head -1 | cut -c1-120)"
+    if grep -qE 'Usage limit reached' <<<"$last"; then
+      announce "limit-$branch-$(date +%Y%m%d%H)" "LIMIT $branch ($pane): usage limit, restart it on claude-proxy"
+    elif grep -qE "429|cooling down|rate limit|API Error: (Can't reach|Connection|Overloaded|5[0-9][0-9])" <<<"$last"; then
+      k="$st/nudge-$branch"; now=$(date +%s)
+      if [ ! -f "$k" ] || [ $((now - $(cat "$k"))) -ge 300 ]; then
+        echo "$now" > "$k"
+        mpane send "$pane" "Continue: your last turn hit a rate limit or API error. Carry on from where you stopped." >/dev/null 2>&1
+        echo "$(date +%H:%M) RESUMED $branch ($pane)"
+      fi
+    fi
+    if [ "$status" != blocked ]; then
+      marked=$([ -f "$rd/$branch" ] && cut -d' ' -f1 "$rd/$branch")
+      # A worker waiting on its own background job (mready, a queued suite) is not idle.
+      busy=$(mpane read "$pane" 2>/dev/null | tail -16 | grep -cE "(shells?|monitors?)[^·]* still running")
+      if [ "$busy" = 0 ] && [ "$marked" != "$head" ] && [ "${own:-0}" -gt 0 ]; then
+        f="$st/settled-$branch-$head"; [ -f "$f" ] || date +%s > "$f"
+        [ $(( $(date +%s) - $(cat "$f") )) -ge 1200 ] && announce "idle-$branch-$head" "IDLE $branch ($pane): settled 20+ min, no ready marker for ${head:0:8}"
+      fi
+      # James 2026-11-11: lanes stalled without anyone hearing. A background job of the lane that has
+      # waited 10+ min for an mheavy slot (a `flock` under its worktree) is QUEUED; one busy 60+ min is LONG.
+      if [ "$busy" != 0 ]; then
+        for p in $(pgrep -x flock); do
+          [[ "$(readlink /proc/$p/cwd 2>/dev/null)" == "$cwd"* ]] || continue
+          age=$(ps -o etimes= -p "$p" 2>/dev/null | tr -d ' '); [ -n "$age" ] && [ "$age" -ge 600 ] || continue
+          what=$(tr '\0' ' ' < /proc/$(ps -o ppid= -p "$p" | tr -d ' ')/cmdline 2>/dev/null | sed 's#.*/mheavy ##' | cut -c1-60)
+          announce "queued-$branch-$p" "QUEUED $branch ($pane): waiting $((age / 60)) min for an mheavy slot: $what"
+        done
+        f="$st/busy-$branch-$head"; [ -f "$f" ] || date +%s > "$f"
+        [ $(( $(date +%s) - $(cat "$f") )) -ge 3600 ] && announce "long-$branch-$head-$(date +%Y%m%d%H)" "LONG $branch ($pane): busy on a background job 60+ min for ${head:0:8}"
+      else
+        rm -f "$st/busy-$branch-$head"
+      fi
+    fi
+  done
+  [ $once = 1 ] && exit 0
+  sleep 30
+done

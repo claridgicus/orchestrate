@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# mmac-gate [worktree]: run `bun run gate:merge` for a manifold worktree's HEAD on James's MacBook
+# (James 2026-11-12: "use the mac for heavy tasks"; the Linux box sits at load 90-130 from other
+# projects, so the gate timed out there). The Mac is an M1 Max, 10 cores, on Tailscale.
+#
+# - Pushes HEAD to the Mac's ~/code/manifold repo as refs/heads/mac-gate (only missing objects) and
+#   checks it out in a separate worktree ~/mheavy/gate (never the Mac's own checkout).
+# - The gate needs Linux (POSIX dash, Linux docker networking for scratch Postgres and the migration
+#   rehearsal), so it runs in a Linux container on Docker Desktop with its own dockerd (--privileged):
+#   image manifold-gate:bun-<version> from ~/mheavy/image/Dockerfile, node_modules installed inside.
+# - On a pass, writes the same stamp the gate writes (<git-common-dir>/manifold-gates/merge/<sha>)
+#   in the LOCAL repo, so the pre-push hook lets main move. The output streams back.
+# - Exit 75 = Mac unreachable or unusable: the caller runs the gate locally.
+set -uo pipefail
+wt=${1:-$PWD}
+host=${MMAC_HOST:-jamesclaridge@jamess-macbook-pro}
+sha=$(git -C "$wt" rev-parse HEAD) || exit 2
+[ -z "$(git -C "$wt" status --porcelain)" ] || { echo "mmac-gate: $wt has uncommitted changes" >&2; exit 2; }
+bunv=$(git -C "$wt" show HEAD:.bun-version 2>/dev/null | tr -d '[:space:]')
+ssh_() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=30 "$host" "$@"; }
+ssh_ true 2>/dev/null || { echo "mmac-gate: Mac unreachable" >&2; exit 75; }
+# The Mac's disk ran full on 2026-11-12 (the gate's container and node_modules need ~25 GB): never start
+# with less than MMAC_MIN_FREE_GB free there.
+free=$(ssh_ "df -g ~ | awk 'NR==2{print \$4}'" 2>/dev/null)
+[ "${free:-0}" -ge "${MMAC_MIN_FREE_GB:-40}" ] || { echo "mmac-gate: Mac has ${free:-?} GB free (< ${MMAC_MIN_FREE_GB:-40}); gate runs locally" >&2; exit 75; }
+
+git -C "$wt" push -q -f "ssh://$host/~/code/manifold" "$sha:refs/heads/mac-gate" || { echo "mmac-gate: push to Mac failed" >&2; exit 75; }
+
+ssh_ 'mkdir -p ~/mheavy/image && cat > ~/mheavy/run-gate.sh' <<'RUNNER'
+#!/bin/bash
+# run-gate.sh <sha> <bun-version> <shards>   (installed by mmac-gate on the orchestrator's machine)
+set -uo pipefail
+export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
+sha=$1; bunv=$2; shards=$3
+repo=$HOME/code/manifold; wt=$HOME/mheavy/gate
+cd "$repo" || exit 75
+[ -d "$wt" ] || git worktree add -q --detach "$wt" "$sha" || exit 75
+cd "$wt" && git checkout -q --detach -f "$sha" && git clean -qfdx || exit 75
+img=manifold-gate:bun-$bunv
+if ! docker image inspect "$img" >/dev/null 2>&1; then
+  cat > "$HOME/mheavy/image/Dockerfile" <<EOF
+FROM oven/bun:$bunv
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git docker.io docker-cli iptables ca-certificates curl procps dash nodejs >/dev/null && rm -rf /var/lib/apt/lists/*
+EOF
+  docker build -q -t "$img" "$HOME/mheavy/image" >/dev/null || exit 75
+fi
+cat > "$wt/.mmac-inner.sh" <<'EOF'
+#!/bin/sh
+dockerd >/tmp/dockerd.log 2>&1 &
+i=0; until docker info >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 60 ] && { tail -20 /tmp/dockerd.log; exit 75; }; sleep 1; done
+git config --global --add safe.directory '*'
+bun install --frozen-lockfile --silent || exit 75
+exec bun run gate:merge
+EOF
+chmod +x "$wt/.mmac-inner.sh"
+# The inner script is untracked: keep it out of the gate's clean-tree check.
+ex="$(git rev-parse --git-common-dir)/info/exclude"; mkdir -p "$(dirname "$ex")"
+grep -qx '.mmac-inner.sh' "$ex" 2>/dev/null || echo .mmac-inner.sh >> "$ex"
+docker run --rm --privileged \
+  -v "$repo:$repo" -v "$wt:$wt" -w "$wt" \
+  -v mgate-docker:/var/lib/docker -v mgate-bun:/root/.bun/install/cache \
+  -e MANIFOLD_TEST_SHARDS="$shards" "$img" ./.mmac-inner.sh
+RUNNER
+ssh_ "bash ~/mheavy/run-gate.sh $sha $bunv ${MMAC_SHARDS:-6}"
+rc=$?
+[ $rc -eq 75 ] && { echo "mmac-gate: Mac setup failed" >&2; exit 75; }
+[ $rc -ne 0 ] && exit $rc
+
+common=$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd)
+mkdir -p "$common/manifold-gates/merge"
+date -u +%Y-%m-%dT%H:%M:%SZ > "$common/manifold-gates/merge/$sha"
+echo "mmac-gate: passed on the Mac (Linux container); stamped ${sha:0:12} locally."

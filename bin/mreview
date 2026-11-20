@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# mreview <worktree> [focus…]: an independent review of a worker's branch by Codex (never Claude:
+# the reviewer must not share the worker's blind spots). Runs `codex exec -s read-only` in
+# the worktree on the diff against origin/main, and writes the findings to ~/.cache/orchestrate/review-<branch>.md.
+# Per-repo model: ~/.config/orchestrate/<repo-name>/review-model (one line, passed as codex -m).
+# Prints the path. The orchestrator reads it, sends real findings back to the worker, then lands.
+set -euo pipefail
+wt=${1:?usage: mreview <worktree> [focus…]}; shift
+cd "$wt"
+git fetch -q origin
+branch=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
+repo=$(git rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
+out="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$out")"
+focus=${*:-}
+rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."
+instructions="Review the changes on this branch: run git diff origin/main...HEAD and git log origin/main..HEAD in this repository, and read the changed files as needed. Review them as a senior engineer. Report only real problems, most severe first: correctness bugs, data loss or security issues, broken idempotency or migrations, missing tests for new behaviour, and violations of the repo's rules. $rules For each finding give file:line, what goes wrong and a concrete scenario. End your answer with exactly one final line: 'VERDICT: CLEAN' if nothing blocks landing, or 'VERDICT: FINDINGS' if anything should be fixed first. ${focus:+Focus: $focus}"
+sha=$(git rev-parse HEAD)
+conf="$HOME/.config/orchestrate/$(basename "$repo")"; model=(); [ -f "$conf/review-model" ] && model=(-m "$(head -1 "$conf/review-model")")
+# A review needs only the repository: start Codex with no MCP servers (an expired MCP sign-in hung a review
+# for 48 min on 2026-11-05), and never let one run past 30 minutes (it then ends VERDICT: ERROR below).
+# Turn off every configured MCP server by name: -c 'mcp_servers={}' alone does not override servers declared
+# in ~/.codex/config.toml (codex 0.166), and one with an expired sign-in can end the run with no answer.
+nomcp=(); while read -r n; do nomcp+=(-c "mcp_servers.$n.enabled=false"); done < <(grep -oE '^\[mcp_servers\.("[^"]+"|[A-Za-z0-9_-]+)\]' "$HOME/.codex/config.toml" 2>/dev/null | sed -E 's/^\[mcp_servers\.//; s/\]$//; s/"//g')
+timeout 1800 codex exec "${model[@]}" "${nomcp[@]}" -s read-only -C "$wt" "$instructions" < /dev/null > "$out" 2>&1 || true
+if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$(dirname "$(readlink -f "$0")")/mhygiene" clean "$PWD"; then
+  # Invalidate the cache; a review of a moving worktree is not evidence for either commit.
+  printf '\nVERDICT: ERROR\nREVIEW-DONE %s\n' "$(date -Is)" >> "$out"
+  echo "$out"; exit 1
+fi
+echo "REVIEWED-SHA $sha" >> "$out"
+# The prompt (which quotes both verdicts) is echoed into $out, so only a verdict line on its own
+# counts; a review that died (model at capacity, a crash) ends VERDICT: ERROR so nobody reads the echo.
+grep -qx 'VERDICT: \(CLEAN\|FINDINGS\)' "$out" || echo "VERDICT: ERROR (review did not finish: $(grep -m1 -o 'ERROR: .*' "$out" || echo 'no verdict'))" >> "$out"
+echo "REVIEW-DONE $(date -Is)" >> "$out"
+echo "$out"

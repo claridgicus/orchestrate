@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# mtrain <worktree>…: land several reviewed worker branches with ONE merge gate.
+# Builds a train on a scratch worktree off origin/main, cherry-picking each branch's commits in the
+# order given; a branch that does not apply cleanly is dropped from the train (reported, left as is).
+# Then runs `bun run gate:merge` once on the train's tip (it stamps HEAD for the pre-push hook) and
+# pushes HEAD:main. If the gate fails, nothing is pushed and the failures are printed: land the
+# suspects one at a time with mland.
+set -uo pipefail
+helper="$(dirname "$(readlink -f "$0")")/mhygiene"
+# One train at a time, machine-wide: a second mtrain waits here rather than sharing the scratch worktree.
+mkdir -p "$HOME/.cache/orchestrate"; exec 8>"$HOME/.cache/orchestrate/mtrain.lock"; flock 8
+# Landings run on the reserved landing block (mheavy: 24-31), never queued behind lane tests.
+export MHEAVY_LANDING=1
+# Codex reviews each lane alongside the gate (James 2026-11-05: ready → live in 15 min); a lane whose
+# current commit already has a CLEAN review is not reviewed again. Push only if the gate passes and
+# every review is CLEAN. MTRAIN_NO_REVIEW=1 skips the review step (reviews done separately).
+review_lane() { # <worktree> → prints "name: CLEAN|FINDINGS|ERROR"
+  local wt=$1 name br f sha
+  name=$(basename "$wt"); br=$(git -C "$wt" symbolic-ref --short -q HEAD || git -C "$wt" rev-parse --short HEAD)
+  f="$HOME/.cache/orchestrate/review-$br.md"; sha=$(git -C "$wt" rev-parse HEAD)
+  # Any finished review of this exact commit is reused (CLEAN or FINDINGS): reviews are not deterministic,
+  # and asking again only finds new nits. Only a missing, crashed (ERROR) or older-commit review re-runs.
+  if ! { [ -f "$f" ] && grep -qx "REVIEWED-SHA $sha" "$f" && tac "$f" | grep -m1 -qxE 'VERDICT: (CLEAN|FINDINGS)'; }; then
+    mreview "$wt" >/dev/null 2>&1
+  fi
+  # Stopping rule (James 2026-11-05, Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P1 blocks;
+  # a review whose findings are P2 or lower ships, its findings written as follow-ups to file in Brainz.
+  # A review that did not run for THIS commit is an ERROR, never the previous commit's verdict.
+  if ! { [ -f "$f" ] && grep -qx "REVIEWED-SHA $sha" "$f"; }; then echo "$name: ERROR"; return; fi
+  local v answer; v=$(tac "$f" | grep -m1 -oE '^VERDICT: [A-Z]+' | cut -d' ' -f2)
+  if [ "$v" = FINDINGS ]; then
+    answer=$(tac "$f" | awk '/^codex$/{exit} {print}' | tac)
+    if grep -qE '\bP[01]\b' <<<"$answer"; then v=P1
+    else
+      v=P2ONLY; mkdir -p "$HOME/.cache/orchestrate/followups"
+      { echo "# Follow-ups from the Codex review of $br at $sha (P2 or lower; landed per the stopping rule)"; echo; sed '/^VERDICT/,$d' <<<"$answer"; } > "$HOME/.cache/orchestrate/followups/$br-${sha:0:8}.md"
+    fi
+  fi
+  echo "$name: $v"
+}
+[ $# -ge 1 ] || { echo "usage: mtrain <worktree>…" >&2; exit 2; }
+normalized=()
+for wt in "$@"; do normalized+=("$(git -C "$wt" rev-parse --show-toplevel)") || exit 1; done
+set -- "${normalized[@]}"
+repo=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
+for wt in "$@"; do
+  [ "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)" = "$repo/.git" ] || { echo 'mtrain: lanes must share the same parent repository' >&2; exit 1; }
+done
+cd "$repo"
+git fetch -q origin || exit 1
+train=$(mktemp -d "$repo-train-XXXXXXXX") || exit 1
+br="train-$(basename "$train")"
+git worktree add -q -b "$br" "$train" origin/main || exit 1
+cleanup() {
+  cd "$repo" || return
+  if [ "${pushed:-0}" = 1 ] && "$helper" clean "$train" && git worktree remove "$train"; then
+    git branch -D "$br"
+  else
+    echo "mtrain: retained recovery worktree $train ($br); inspect before removal" >&2
+  fi
+}
+trap cleanup EXIT
+# Review first (James 2026-11-07): a lane whose review has a P1 is dropped BEFORE the train is built,
+# so it can't hold back the lanes that passed. Reviews are cached per commit, so this is quick on re-runs.
+rlog=$(mktemp)
+if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+  for wt in "$@"; do review_lane "$wt" >>"$rlog" & done; wait
+  echo "reviews:"; sed 's/^/  /' "$rlog"
+  passing=(); for wt in "$@"; do grep -qE "^$(basename "$wt"): (CLEAN|P2ONLY)$" "$rlog" && passing+=("$wt") || echo "dropped: $(basename "$wt") (review)"; done
+  grep -q ': P2ONLY$' "$rlog" && echo "mtrain: P2-only findings land as follow-ups: file each in Brainz from ~/.cache/orchestrate/followups/"
+  set -- "${passing[@]}"
+  [ $# -gt 0 ] || { echo "mtrain: every lane has a P1; nothing to land" >&2; exit 1; }
+fi
+cd "$train" || { echo "mtrain: train worktree $train missing; nothing done" >&2; exit 1; }
+landed=(); dropped=(); sources=(); paths=()
+for wt in "$@"; do
+  name=$(basename "$wt"); head=$(git -C "$wt" rev-parse HEAD)
+  if ! "$helper" clean "$wt"; then dropped+=("$name (dirty or unfinished Git operation)"); continue; fi
+  if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+    lane_br=$(git -C "$wt" symbolic-ref --short HEAD) || exit 1
+    grep -qx "REVIEWED-SHA $head" "$HOME/.cache/orchestrate/review-$lane_br.md" || { dropped+=("$name (HEAD changed after review)"); continue; }
+  fi
+  base=$(git merge-base "$head" origin/main)
+  commits=$(git rev-list --reverse "$base..$head")
+  [ -n "$commits" ] || { dropped+=("$name (nothing to land)"); continue; }
+  before=$(git rev-parse HEAD)
+  if git cherry-pick --allow-empty $commits >/dev/null 2>&1; then landed+=("$name"); sources+=("$head"); paths+=("$wt")
+  else git cherry-pick --abort >/dev/null 2>&1; git reset -q --hard "$before"; dropped+=("$name (conflict)"); fi
+done
+echo "train: ${landed[*]:-none}"; [ ${#dropped[@]} -gt 0 ] && printf 'dropped: %s\n' "${dropped[@]}"
+[ ${#landed[@]} -gt 0 ] || exit 1
+# A hung install held every landing for 2.5 h on 2026-10-31; give it ten minutes, then one retry.
+{ timeout 600 mheavy bun install --silent >/dev/null 2>&1 || timeout 600 mheavy bun install --silent >/dev/null 2>&1; } || { echo "mtrain: bun install failed" >&2; exit 1; }
+# infra/alchemy is its own project; the root install does not reach it, and the gate tests it.
+(cd infra/alchemy && { timeout 600 mheavy bun install --silent >/dev/null 2>&1 || timeout 600 mheavy bun install --silent >/dev/null 2>&1; }) || { echo "mtrain: infra bun install failed" >&2; exit 1; }
+# Lanes each regenerate shared artifacts on their own branch; the train's combination needs them
+# regenerated once (OpenAPI specs, the agent-runner tool list), committed as one train commit.
+mheavy bun run docs:generate >/dev/null 2>&1 || { echo "mtrain: docs:generate failed" >&2; exit 1; }
+[ -f services/agent-runner/package.json ] && { (cd services/agent-runner && mheavy bun run tools:generate >/dev/null 2>&1) || { echo "mtrain: tools:generate failed" >&2; exit 1; }; }
+if [ -n "$(git status --porcelain)" ]; then
+  git add -A && MANIFOLD_PRECOMMIT=light mheavy git commit -q -m "Train: regenerate the API docs and agent tool list over the combined lanes (${landed[*]})" >/dev/null 2>&1 \
+    || { echo "mtrain: regenerated-artifacts commit failed" >&2; exit 1; }
+fi
+log=$(mktemp)
+# James 2026-11-12: "use the mac for heavy tasks" -- the gate runs on the MacBook (mmac-gate), and
+# only falls back to this machine's landing block when the Mac is unreachable (exit 75).
+gate_ok=1
+if [ "${MTRAIN_GATE_LOCAL:-0}" != 1 ]; then
+  echo "mtrain: gate on the Mac (log $log)"
+  mmac-gate "$PWD" >"$log" 2>&1; rc=$?
+  if [ $rc -eq 75 ]; then echo "mtrain: Mac unavailable, gate runs here" | tee -a "$log"; mheavy bun run gate:merge >>"$log" 2>&1 || gate_ok=0
+  elif [ $rc -ne 0 ]; then gate_ok=0; fi
+else
+  mheavy bun run gate:merge >"$log" 2>&1 || gate_ok=0
+fi
+if [ $gate_ok = 0 ]; then
+  grep -E '\(fail\)|failed \(exit|error TS|✗' "$log" | head -25; tail -5 "$log"
+  echo "mtrain: gate:merge FAILED, nothing pushed (log $log)" >&2; exit 1
+fi
+git fetch -q origin || exit 1
+git merge-base --is-ancestor origin/main HEAD || { echo "mtrain: origin/main moved during the gate; re-run" >&2; exit 1; }
+taskset -c 0-7 git push -q origin HEAD:main || exit 1
+pushed=1
+echo "mtrain: pushed $(git rev-parse --short HEAD): ${landed[*]}"
+landed_sha=$(git rev-parse HEAD)
+receipt_failed=0
+for i in "${!paths[@]}"; do
+  "$helper" record "${paths[$i]}" --source "${sources[$i]}" --landed "$landed_sha" || receipt_failed=1
+done
+"$helper" sync "$repo" || echo 'mtrain: PUSH SUCCEEDED; parent sync blocked (see reason above)' >&2
+[ "$receipt_failed" = 0 ] || { echo 'mtrain: PUSH SUCCEEDED but receipt recording failed; retain lanes and recover receipts before cleanup' >&2; exit 1; }

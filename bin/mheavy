@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# mheavy <cmd…>: run a heavy step (tests, typecheck, lint, build, stack up, git commit with hooks)
+# in a machine-wide flock slot pinned to its own 8-core block (James 2026-10-29: one heavy job per
+# block; cores 0-7 stay free for the desktop).
+#   Worker slots:  8-15 and 16-23, one job each.
+#   Landing block: 24-31, reserved for landings (MHEAVY_LANDING=1: mtrain, the merge gate before a
+#                  push) so a landing never queues behind lane tests (James 2026-11-05: ready → live
+#                  in 15 min). James 2026-11-07: a worker may borrow it while NO train is running
+#                  (mtrain holds ~/.cache/orchestrate/mtrain.lock for its whole run); a train that
+#                  starts meanwhile waits at most for that one borrowed step.
+#   ORCH_HEAVY_CPUS overrides the block for whatever slot is taken.
+case "${1:-}" in -h|--help|"") sed -n '2,/^[^#]/{/^#/s/^# \{0,1\}//p}' "$0"; echo "See also: mhost --status (the Mac), MHOST=0|1, MHEAVY_LANDING=1."; exit 0 ;; esac
+dir="$HOME/.cache/manifold-heavy"; mkdir -p "$dir"
+if [ "${MHEAVY_LANDING:-0}" = 1 ]; then
+  exec 9>"$dir/landing"
+  # James 2026-11-12: other repos' gates hold this lock for 15+ min. A manifold LANE (not mtrain's own
+  # manifold-train worktree, which must hold it) that asked for the landing block runs on its cores
+  # without the lock after 60 s rather than idling behind someone else's gate.
+  lane_top=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")
+  # James 2026-11-12: the merge gate itself runs on the Mac (mmac-gate), so mtrain's local steps here
+  # (installs, docs:generate) are light: manifold-train waits 60 s too, then runs.
+  if [[ "$lane_top" == manifold-* ]]; then
+    flock -w 60 9 || echo "mheavy: landing block busy for 60s; running on 24-31 without its lock" >&2
+  else
+    flock 9
+  fi
+  exec taskset -c "${ORCH_HEAVY_CPUS:-24-31}" env MANIFOLD_TEST_SHARDS=4 "$@"
+fi
+# No tests in lanes (James 2026-11-10): a manifold lane worktree doesn't run tests, lint, typecheck or
+# coverage; the merge gate (mtrain, MHEAVY_LANDING=1) runs them. Commits (the light hook), docs:generate,
+# installs, stack bring-ups and demo recordings still run. Off with ~/.cache/orchestrate/lanes-test-locally.
+lane_check_refused() {
+  [ -e "$HOME/.cache/orchestrate/lanes-test-locally" ] && return 1
+  local top; top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  # A lane the orchestrator lets measure (e.g. coverage work): ~/.cache/orchestrate/lanes-test-locally.<worktree>.
+  [ -e "$HOME/.cache/orchestrate/lanes-test-locally.$(basename "$top")" ] && return 1
+  case "$(basename "$top")" in manifold-*) ;; *) return 1 ;; esac
+  local a=("$@")
+  while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ] || [[ "${a[0]:-}" =~ ^[A-Z_]+= ]]; do a=("${a[@]:1}"); done
+  local s="${a[*]}"
+  [[ "$s" =~ (^|[\ /;\(\&])(bun\ test|bun\ run\ (test|lint|typecheck|check|test:[a-z:-]+)|bunx\ (tsc|tsgo|vitest)|tsc\ |scripts/coverage-gate\.ts|e2e/run\.sh) ]]
+}
+if [ "${MHEAVY_LANDING:-0}" != 1 ] && lane_check_refused "$@"; then
+  echo "mheavy: lanes don't run tests, lint or typecheck (James 2026-11-10): the merge gate runs them when the orchestrator lands your branch. Commit, regenerate docs, then 'mready' and report JOB READY." >&2
+  exit 78
+fi
+# Remote first (James 2026-11-07): read-only checks of a worktree (tests, typecheck, lint, coverage,
+# docs:check, e2e) run on a warm EC2 instance in the test account via mremote, so they leave this
+# machine. Anything that writes the worktree (commit, docs:generate, install, stack up) stays local, and
+# so does a run pointed at a local service (a *_URL env on localhost/127.0.0.1, e.g. a scratch Postgres).
+# mremote exits 75 when the remote is unavailable; then the step runs locally as before.
+# MREMOTE=0 turns it off.
+remote_eligible() {
+  [ "${MREMOTE:-1}" = 1 ] || return 1
+  # mremote diffs against origin/main; a repo without it would get a false failure (rc 1), not a fallback.
+  git rev-parse -q --verify origin/main >/dev/null 2>&1 || return 1
+  local a=("$@")
+  while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ]; do a=("${a[@]:1}"); done
+  local s="${a[*]}"
+  env | grep -qE '^[A-Z_]*(DATABASE|PG|POSTGRES|REDIS|VALKEY|NATS|S3)[A-Z_]*(URL|HOST)=.*(localhost|127\.0\.0\.1)' && return 1  # a local service the remote can't reach (not proxies like ANTHROPIC_BASE_URL)
+  # Only whole test suites go remote (James 2026-11-07: spin up just for testing). Lint, tsc, docs and a single
+  # test file finish in under a minute locally, where a remote run pays a boot, a bundle, an install and a 5-minute
+  # idle tail; e2e needs the compose stack, which the instances cannot build.
+  [[ "$s" =~ ^(bun\ run\ (test|test:[a-z:-]+)|bun\ scripts/coverage-gate\.ts)(\ |$) ]] && return 0
+  [[ "$s" =~ ^bun\ test(\ +--[a-z=0-9-]+)*$ ]]  # a whole `bun test`, no file or path arguments
+}
+if [ "${MHEAVY_LANDING:-0}" != 1 ] && remote_eligible "$@" && git rev-parse --show-toplevel >/dev/null 2>&1; then
+  case "$*" in *e2e/run.sh*) export MREMOTE_JOB_TIMEOUT=${MREMOTE_JOB_TIMEOUT:-7200} ;; esac  # the e2e suite runs long
+  mremote -- "$@"; rc=$?
+  [ $rc -ne 75 ] && exit $rc
+  echo "mheavy: remote unavailable, running locally" >&2
+fi
+# Tailnet hosts (James 2026-11-12: "I keep getting cpu bound… use other compute available on tailscale
+# like my mac"): a read-only check (tsc/tsgo --noEmit, svelte-check, biome/eslint check, lint scripts,
+# bun/vitest tests) takes a free slot on a host in ~/.config/orchestrate/hosts through mhost before any
+# local slot, on every poll. Anything that writes the worktree or needs this box (commit, install,
+# generate, -u/--write/--fix, builds, stacks/docker/e2e, paths under ~ or /tmp, redirects into files)
+# stays local. MHOST=1 sends a command these rules don't recognise; MHOST=0 keeps it here.
+# Rust (James 2026-11-12, "load her up"): `cargo check|clippy|test|nextest` goes to a host unless the lane's
+# diff touches a .rs file with platform cfg (target_os/unix/windows/…), since a macOS build only compiles
+# its own branches of those. A cargo FAILURE on a host is re-run here before it counts: a test can fail
+# only on macOS (keychain, paths), and a host-only failure must never bounce a lane.
+hostcargo=0
+cargo_platform_safe() { # <cargo args…>: 0 = no changed .rs in the built packages has a Linux-vs-macOS cfg
+  local base f top dirs=() pk=() a=("$@") i
+  top=$(git rev-parse --show-toplevel)
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD origin/HEAD 2>/dev/null) || return 1
+  # -p/--package X → only those crates' dirs (cfg(unix), android and ios mean the same on both, so only
+  # cfgs naming linux/macos/apple count).
+  for ((i=0; i<${#a[@]}; i++)); do case "${a[i]}" in -p|--package) pk+=("${a[i+1]}") ;; -p*) pk+=("${a[i]#-p}") ;; --package=*) pk+=("${a[i]#--package=}") ;; esac; done
+  if [ ${#pk[@]} -gt 0 ]; then
+    mapfile -t dirs < <(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r --argjson n "$(printf '%s\n' "${pk[@]}" | jq -R . | jq -s .)" '.packages[] | select(.name as $x | $n | index($x)) | .manifest_path | sub("/Cargo.toml$"; "")')
+    [ ${#dirs[@]} -gt 0 ] || return 1
+  fi
+  while IFS= read -r f; do
+    f="$top/$f"; [ -f "$f" ] || continue
+    if [ ${#dirs[@]} -gt 0 ]; then local d hit=0; for d in "${dirs[@]}"; do [[ "$f" == "$d"/* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
+    grep -qE 'cfg!?\(.*"(linux|macos|apple)"' "$f" && return 1
+  done < <(cd "$top" && { git diff --name-only "$base" -- '*.rs'; git ls-files -o --exclude-standard -- '*.rs'; })
+  return 0
+}
+host_eligible() {
+  [ "${MHOST:-auto}" = 0 ] && return 1
+  [ -f "$HOME/.config/orchestrate/hosts" ] || return 1
+  git rev-parse --show-toplevel >/dev/null 2>&1 || return 1
+  [ "${MHOST:-auto}" = 1 ] && return 0
+  # Local services (headless 2026-11-12: 'DBhost=127.0.0.1 KIT_TEST_DB=1 npx jest' ran on the Mac, found no
+  # Postgres, skipped 76 tests and exited 0): any localhost in the command or an inline assignment, or an
+  # inline DB/service-named assignment, keeps it here; exported ones keep TEST commands here.
+  local svc='^(db(host|port|user|username|pass|password|name|database|url|_[a-z0-9_]+)|pg(host|port|user|database|password|url|_[a-z0-9_]+)|[a-z0-9_]*(test_db|_test_url|pg_url|db_url|_dsn|database|postgres|mysql|redis|valkey|mongo|nats|kafka|amqp|rabbit|elastic|minio)[a-z0-9_]*)='
+  local all="$*"
+  printf '%s\n' "$all" | grep -qE '(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)' && return 1
+  printf '%s\n' "$all" | tr ' ;&|()"'"'"'' '\n' | grep -qiE "$svc" && return 1
+  if printf '%s\n' "$all" | grep -qE '(bun test|vitest|jest|mocha|playwright|cargo (test|nextest)|bun run test|npm (run )?test|test:)'; then
+    local envs; envs=$(env | grep -viE '^(ANTHROPIC|CLIPROXY|CLAUDE|OTEL|HTTP|HTTPS|NO|ALL)_|^(DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|HERDR_[A-Z_]*|SSH_[A-Z_]*)=')
+    grep -qiE "$svc" <<<"$envs" && return 1
+    # …and any exported var whose VALUE is a local address (headless 2026-11-12: SHOPIFY_TOKEN_TEST_PG_URL=…@127.0.0.1).
+    grep -qE '^[^=]+=.*(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)' <<<"$envs" && return 1
+  fi
+  local a=("$@")
+  while [ ${#a[@]} -gt 0 ]; do case "${a[0]}" in
+    timeout) a=("${a[@]:1}"); [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] && a=("${a[@]:1}") ;;
+    nice) a=("${a[@]:1}"); [ "${a[0]:-}" = -n ] && a=("${a[@]:2}") ;;
+    env) a=("${a[@]:1}") ;;
+    *) [[ "${a[0]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && a=("${a[@]:1}") || break ;;
+  esac; done
+  # A gate script outside the repo (/tmp/x-gates.sh): judge its content, with the lane's own path and this
+  # machine's tool dirs taken out; mhost ships it with those paths rewritten for the host. Any OTHER path
+  # on this machine left in it keeps it local.
+  local top; top=$(git rev-parse --show-toplevel)
+  if [ -f "${a[0]:-}" ] && [[ "$(realpath "${a[0]}")" != "$top"/* ]] && head -c 2 "${a[0]}" | grep -q '#!'; then
+    local body; body=$(sed -E -e "s#$top#.#g" -e "s#(~|$HOME|\\\$HOME)/(\.cargo/bin|\.local/share/bun-[^/: ]+/bin|\.nvm/versions/node/[^/: ]+/bin|\.local/bin|\.bun/bin)/?##g" -e '/^#/d' -e '/^ *export PATH=/d' "${a[0]}" | tr '\n' ';')
+    a=(bash -c "$body"); export MHOST_SCRIPT=1
+  fi
+  local s; s=$(sed -E -e "s#$HOME/(\.cargo/bin|\.local/share/bun-[^/ ]+/bin|\.nvm/versions/node/[^/ ]+/bin|\.local/bin|\.bun/bin)/##g" -e 's#[0-9&]?> ?/dev/null##g' <<<"${a[*]}")
+  local deny='(/home/|/tmp/|~/|\$HOME|git (commit|push|add|stash|reset|checkout|rebase|merge|tag|apply)|install|(^| )ci( |$)|--write|--fix|(^| )-u( |$)|--update|generate|--out-?[dD]ir|--output-path|--outFile|--outfile|--output[ =]|--dist-dir|--dest[ =]|cargo build|stack|docker|compose|playwright|e2e|(^|[^0-9&>])>[^&]|(^| )(tee|rm|mv|cp|cargo) |(^| )(dev|serve|start|watch)( |$)|--watch)'
+  local allow='(^|[ ;&("'"'"'])(bun test|vitest run|(bunx |npx )?jest([ );&|]|$)|tsc .*--noEmit|tsgo .*--noEmit|svelte-check|vue-tsc|biome (check|lint|ci)|eslint|bun run (typecheck|check|lint|lint:[a-z:-]+|test|test:[a-z:-]+)([ );&|]|$)|npm (run )?(test|typecheck|lint|check)([ );&|]|$)|node lint/)'
+  if [[ "$s" =~ ^cargo\ (check|clippy|test|nextest)(\ |$) ]] && ! [[ "$s" =~ (--fix|[;&|<>]) ]]; then
+    cargo_platform_safe "${a[@]:1}" || return 1
+    hostcargo=1; return 0
+  fi
+  # JS builds (James 2026-11-12): run on the host, then mhost rsyncs the ignored output dirs (dist/, build/,
+  # .svelte-kit/, .output/) back into the lane, so the lane has the same files a local build would leave.
+  local builds='(^|[ ;&("'"'"'])(bun run build|npm run build|vite build|ng build|svelte-kit build|tsc (-p [^ ]+ )?(-b|--build)|tsc -p [^ ]*tsconfig\.build\.json)([ );&|]|$)'
+  # `bun install` inside a compound check (the getfunneled gates): judged without it. It runs on the host
+  # with the rest (the host needs its own native node_modules anyway); mheavy also runs it here only when
+  # the lane changed a package.json/bun.lock since its node_modules (then bun.lock, a tracked file, and
+  # the local node_modules the commit hook uses must update here). A no-op install costs ~7 s here.
+  local s2; s2=$(sed -E 's/bun install( +--?[a-z=-]+)*//g' <<<"$s")
+  local inst='(^|[ ;&(])bun install'
+  if [ "$s2" != "$s" ] && [[ "$s" =~ $inst ]]; then s=$s2; export MHOST_LOCAL_INSTALL=1; fi
+  [[ "$s" =~ $deny ]] && return 1
+  if [[ "$s" =~ $builds ]]; then export MHOST_SYNC_BACK=1; return 0; fi
+  [[ "$s" =~ $allow ]]
+}
+onhost=0; [ "${MHEAVY_LANDING:-0}" != 1 ] && host_eligible "$@" && onhost=1
+[ "$onhost" = 1 ] || unset MHOST_SCRIPT MHOST_LOCAL_INSTALL MHOST_SYNC_BACK
+if [ "$onhost" = 1 ] && [ "${MHOST_LOCAL_INSTALL:-0}" = 1 ]; then
+  ( cd "$(git rev-parse --show-toplevel)" || exit 0
+    newest=$(git ls-files -z 'package.json' '*/package.json' 'bun.lock' 'bun.lockb' | xargs -0 stat -c %Y 2>/dev/null | sort -n | tail -1)
+    if [ ! -d node_modules ] || [ "${newest:-0}" -gt "$(stat -c %Y node_modules)" ]; then
+      echo "mheavy: package files changed since node_modules: installing here too" >&2
+      nice -n 10 bun install >/dev/null 2>&1 && touch node_modules
+    fi ) || true
+fi
+host_why() { local top; top=$(basename "$(git rev-parse --show-toplevel 2>/dev/null)"); cat "$HOME/.cache/orchestrate/hosts/lane-$top.why" 2>/dev/null || echo "no reason recorded"; }
+try_host() { # 0 = ran on a host (exit with its code), 1 = run here
+  [ "$onhost" = 1 ] || return 1
+  # In the background so a TERM/INT to mheavy (timeout, Ctrl-C) reaches mhost, which drops the connection.
+  local out=""; [ "$hostcargo" = 1 ] && out=$(mktemp)
+  if [ -n "$out" ]; then mhost -- "$@" 2> >(tee "$out" >&2) & else mhost -- "$@" & fi
+  local mp=$!
+  trap 'kill -TERM $mp 2>/dev/null; wait $mp 2>/dev/null; exit 143' TERM INT HUP
+  wait $mp; local rc=$?
+  trap - TERM INT HUP
+  [ $rc = 75 ] && return 1
+  if [ "$hostcargo" = 1 ] && [ $rc != 0 ]; then
+    # A compile error in files with no Linux-vs-macOS cfg is the same on both machines: trust it. Test
+    # failures (a test can depend on the platform) and errors in platform files are confirmed here.
+    sleep 1; local top f files=() trust=1; top=$(git rev-parse --show-toplevel)
+    grep -qE '^error(\[E[0-9]+\])?:' "$out" && ! grep -qE 'test result: FAILED|^failures:' "$out" || trust=0
+    mapfile -t files < <(grep -oE '^ *--> [^:]+' "$out" | sed -E 's/^ *--> //' | sort -u)
+    [ ${#files[@]} -gt 0 ] || trust=0
+    for f in "${files[@]}"; do [ -f "$top/$f" ] && grep -qE 'cfg!?\(.*"(linux|macos|apple)"' "$top/$f" && trust=0; done
+    rm -f "$out"
+    if [ $trust = 1 ]; then echo "mheavy: compile error(s) on the host in platform-neutral code: not re-running here" >&2; exit $rc; fi
+    echo "mheavy: cargo failed on the host (rc $rc); confirming on this machine" >&2; onhost=0; return 1
+  fi
+  [ -n "$out" ] && rm -f "$out"
+  exit $rc
+}
+blocks=(8-15 16-23)
+# James 2026-11-11: manifold lanes stalled 10+ min behind other repos' jobs in the two worker slots.
+# A short check from a manifold lane (a test file, one workspace's tsc, a commit hook, docs) that has
+# waited 60 s for a slot runs on the landing block's cores without its lock: seconds of sharing with a
+# gate beats a lane idling for ten minutes. Whole suites and the whole-repo typecheck still wait.
+manifold_short() {
+  local top; top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  case "$(basename "$top")" in manifold-*) ;; *) return 1 ;; esac
+  local s="$*"
+  [[ "$s" =~ (bun\ run\ test|coverage-gate|e2e/run\.sh|bun\ run\ typecheck)(\ |$) ]] && return 1
+  [[ "$s" =~ (^|\ )bun\ test(\ +--[a-z=0-9-]+)*$ ]] && return 1
+  return 0
+}
+# Priority (headless orchestrator 2026-11-12): when the Mac is out, a job that could run there gives way,
+# for up to 2 min (10 min hit lanes' own 600 s timeouts), to waiting jobs that can only run here (compose-backed tests, commits, installs).
+mkdir -p "$dir/waiting"
+local_waiting() { local f p; for f in "$dir"/waiting/local.*; do [ -e "$f" ] || continue; p=${f##*.}
+  if [ -r "/proc/$p/cmdline" ] && tr '\0' ' ' < "/proc/$p/cmdline" | grep -q mheavy; then return 0; fi; rm -f "$f"; done; return 1; }
+[ "$onhost" = 1 ] || touch "$dir/waiting/local.$$"
+for f in "$dir"/waiting/local.*; do q=${f##*.}; [ -e "$f" ] && [ -r "/proc/$q/cmdline" ] && tr '\0' ' ' < "/proc/$q/cmdline" | grep -q mheavy || rm -f "$f"; done 2>/dev/null   # drop finished jobs' markers
+waited=0
+train_lock="$HOME/.cache/orchestrate/mtrain.lock"
+train_idle() { # true when no mtrain holds its lock (probe without keeping it)
+  [ -e "$train_lock" ] || return 0
+  ( exec 7>>"$train_lock"; flock -n 7 ) 2>/dev/null
+}
+while :; do
+  try_host "$@"
+  if [ "$onhost" = 1 ] && [ "$waited" -lt 120 ] && local_waiting; then
+    [ "$waited" = 0 ] && echo "mheavy: not on the Mac ($(host_why)); letting local-only jobs go first for up to 2 min, then a local slot" >&2
+    sleep 5; waited=$((waited + 5)); continue
+  fi
+  # James 2026-11-08: while Dota runs it owns 0-7,16-23 (dota-game wrapper), so slot 1 (16-23) waits.
+  # James 2026-11-10: a flag file, not `pgrep -x dota2` (every waiter scanned ~1800 processes every 5 s).
+  slots=(0 1); [ -e "$dir/dota.running" ] && slots=(0)
+  # James 2026-11-12: callers pinned to 8-23 (the getfunneled lanes) run four at once on 4-core halves
+  # of the worker blocks. Each half holds a shared lock on its parent block, so an 8-core job (which
+  # takes the block's lock exclusively) never overlaps a half, and the halves never overlap each other.
+  if [ "${MHEAVY_NARROW:-0}" = 1 ] || [ "$(taskset -cp $$ 2>/dev/null | sed 's/.*: //')" = 8-23 ]; then
+    halves=(8-11 12-15 16-19 20-23)
+    for i in 0 1 2 3; do
+      parent=$((i / 2))
+      [[ " ${slots[*]} " == *" $parent "* ]] || continue
+      exec 8>"$dir/slot$parent"
+      if flock -s -n 8; then
+        exec 9>"$dir/half$i"
+        if flock -n 9; then
+          exec taskset -c "${ORCH_HEAVY_CPUS:-${halves[$i]}}" env MANIFOLD_TEST_SHARDS=2 "$@"
+        fi
+        exec 9>&-
+      fi
+      exec 8>&-
+    done
+    sleep 5
+    continue
+  fi
+  for i in "${slots[@]}"; do
+    exec 9>"$dir/slot$i"
+    if flock -n 9; then
+      exec taskset -c "${ORCH_HEAVY_CPUS:-${blocks[$i]}}" env MANIFOLD_TEST_SHARDS=4 "$@"
+    fi
+  done
+  # Borrow the landing block only while no train is running (never when MHEAVY_NO_BORROW=1:
+  # James 2026-11-11 capped the getfunneled lanes to cores 8-23).
+  # A caller pinned away from 24-31 (taskset) is not lent the landing block either.
+  if [ "${MHEAVY_NO_BORROW:-0}" != 1 ] && taskset -cp $$ 2>/dev/null | grep -qE '(^|[ ,:-])(2[4-9]|3[01])([,-]|$)|0-31' && train_idle; then
+    exec 9>"$dir/landing"
+    if flock -n 9; then
+      if train_idle; then
+        exec taskset -c "${ORCH_HEAVY_CPUS:-24-31}" env MANIFOLD_TEST_SHARDS=4 "$@"
+      fi
+      exec 9>&-
+    fi
+  fi
+  # The whole-repo typecheck (which lanes now run before JOB READY) gets the same after 5 min.
+  if [ "$waited" -ge 300 ] && [[ "$*" =~ bun\ run\ typecheck ]] && [[ "$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")" == manifold-* ]]; then
+    echo "mheavy: no slot for ${waited}s; running the typecheck on 24-31" >&2
+    exec taskset -c 24-31 env MANIFOLD_TEST_SHARDS=4 "$@"
+  fi
+  if [ "$waited" -ge 60 ] && manifold_short "$@"; then
+    echo "mheavy: no slot for ${waited}s; running this short manifold check on 24-31" >&2
+    exec taskset -c 24-31 env MANIFOLD_TEST_SHARDS=4 "$@"
+  fi
+  # Never silent (headless 2026-11-12: a queued build looked like a hang until the lane's timeout killed it).
+  if [ $((waited % 60)) = 0 ] && [ "$waited" -gt 0 ]; then
+    echo "mheavy: queued ${waited}s for a local slot ($(n=0; for f in "$dir"/waiting/local.*; do q=${f##*.}; [ -e "$f" ] && [ -r "/proc/$q/cmdline" ] && tr '\0' ' ' < "/proc/$q/cmdline" | grep -q mheavy && n=$((n+1)); done; echo $n) local-only jobs waiting)$([ "$onhost" = 1 ] && echo "; Mac: $(host_why)")" >&2
+  fi
+  sleep 5; waited=$((waited + 5))
+done

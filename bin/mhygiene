@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Parent sync and landing receipts. Git failures and unknown ownership fail closed."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+class Blocked(Exception):
+    pass
+
+
+def run(*cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Blocked(str(e)) from e
+    if p.returncode:
+        raise Blocked(p.stderr.strip() or f'{cmd[0]} exited {p.returncode}')
+    return p.stdout.strip()
+
+
+def git(path, *args):
+    return run('git', '-C', str(path), *args)
+
+
+def common(path):
+    return Path(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()
+
+
+def parent(path):
+    c = common(path)
+    if c.name != '.git':
+        raise Blocked('automatic parent sync requires a non-bare parent with a .git directory')
+    return c.parent
+
+
+def optional(path, *args):
+    try:
+        return git(path, *args)
+    except Blocked:
+        return ''
+
+
+@contextlib.contextmanager
+def lock(path):
+    d = common(path) / 'orchestrate'
+    d.mkdir(exist_ok=True)
+    with (d / 'hygiene.lock').open('a') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked('another hygiene operation holds the repository lock')
+        yield
+
+
+def clean(path):
+    for name in ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD',
+                 'REVERT_HEAD', 'BISECT_START', 'sequencer', 'index.lock'):
+        if Path(git(path, 'rev-parse', '--path-format=absolute', '--git-path', name)).exists():
+            raise Blocked(f'{path}: unfinished Git operation ({name})')
+    if git(path, 'status', '--porcelain', '--untracked-files=all'):
+        raise Blocked(f'{path}: tracked or untracked changes; preserved')
+
+
+def agents():
+    rows = []
+    for line in run('mpane', 'agents').splitlines():
+        fields = line.split('\t', 2)
+        if len(fields) == 3:
+            rows.append(fields)
+    return rows
+
+
+def idle(terminal, path):
+    rows = agents()
+    matches = [r for r in rows if r[0] == terminal]
+    if len(matches) != 1 or matches[0][1] not in ('idle', 'done'):
+        raise Blocked(f'{terminal}: worker must be observably idle/done before cleanup')
+    if Path(matches[0][2]).resolve() != Path(path).resolve():
+        raise Blocked(f'{terminal}: worker directory does not match the lane')
+    for other, state, cwd in rows:
+        if other != terminal and Path(cwd).resolve().is_relative_to(Path(path).resolve()):
+            raise Blocked(f'lane also used by {other} ({state}); retain it')
+
+
+def reviewed(path):
+    branch = git(path, 'symbolic-ref', '--short', 'HEAD')
+    sha = git(path, 'rev-parse', 'HEAD')
+    cache = Path.home() / '.cache/orchestrate'
+    text = (cache / f'review-{branch}.md').read_text()
+    if f'REVIEWED-SHA {sha}' not in text.splitlines():
+        raise Blocked('no review for the current source commit')
+    verdicts = re.findall(r'^VERDICT: ([A-Z]+)', text, re.M)
+    if not verdicts or verdicts[-1] not in ('CLEAN', 'FINDINGS'):
+        raise Blocked('review did not finish successfully')
+    if verdicts[-1] == 'FINDINGS':
+        answer = re.split(r'^codex$', text, flags=re.M)[-1]
+        if re.search(r'\bP[01]\b', answer):
+            raise Blocked('review has a P0/P1 finding')
+        followups = cache / 'followups'
+        followups.mkdir(parents=True, exist_ok=True)
+        # Branches can contain slashes; match mreview's existing per-branch cache layout.
+        out = followups / f'{branch}-{sha[:8]}.md'
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(f'# Follow-ups for {branch} at {sha}\n\n' + answer)
+        print(f'review P2ONLY: file follow-ups from {out}')
+    else:
+        print('review CLEAN')
+
+
+def owner_check(path, owner):
+    if not owner:
+        raise Blocked('parent owner unknown: set ORCHESTRATE_OWNER to your mpane terminal ID')
+    rows = agents()
+    own = [r for r in rows if r[0] == owner and Path(r[2]).resolve() == path]
+    if len(own) != 1:
+        raise Blocked(f'{owner}: cannot verify orchestrator ownership of {path}')
+    for terminal, state, cwd in rows:
+        if terminal != owner and Path(cwd).resolve().is_relative_to(path):
+            raise Blocked(f'parent checkout also used by {terminal} ({state}); coordinate first')
+
+
+def expected_branch(path):
+    configured = optional(path, 'config', '--get', 'orchestrate.parentBranch')
+    if configured:
+        return configured
+    ref = optional(path, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD')
+    if not ref.startswith('origin/'):
+        raise Blocked('expected parent branch unknown: configure git orchestrate.parentBranch')
+    return ref[len('origin/'):]
+
+
+def status(path):
+    p = parent(path)
+    branch = optional(p, 'symbolic-ref', '--short', 'HEAD') or '(detached)'
+    upstream = optional(p, 'rev-parse', '--abbrev-ref', '@{upstream}')
+    counts = optional(p, 'rev-list', '--left-right', '--count', 'HEAD...@{upstream}')
+    dirty = git(p, 'status', '--porcelain', '--untracked-files=all')
+    print(f'parent {p}: branch={branch} upstream={upstream or "none"} '
+          f'ahead/behind={counts.replace(chr(9), "/") or "unknown"} '
+          f'changes={len(dirty.splitlines())} (cached refs)')
+
+
+def sync(path, owner):
+    p = parent(path)
+    with lock(p):
+        git(p, 'fetch', '--prune', 'origin')
+        status(p)
+        expected = expected_branch(p)
+        if git(p, 'symbolic-ref', '--short', 'HEAD') != expected:
+            raise Blocked(f'expected parent branch {expected}; will not switch branches')
+        if git(p, 'rev-parse', '--abbrev-ref', '@{upstream}') != f'origin/{expected}':
+            raise Blocked('parent upstream does not match expected origin branch')
+        clean(p)
+        old = git(p, 'rev-parse', 'HEAD')
+        target = git(p, 'rev-parse', '@{upstream}')
+        git(p, 'merge-base', '--is-ancestor', old, target)
+        if old == target:
+            print('parent CURRENT')
+            return
+        owner_check(p, owner)
+        clean(p)
+        if git(p, 'rev-parse', 'HEAD') != old:
+            raise Blocked('parent moved during preflight')
+        git(p, '-c', 'merge.autostash=false', 'merge', '--ff-only', '--no-edit', target)
+        clean(p)
+        if git(p, 'rev-parse', 'HEAD') != target:
+            raise Blocked('parent changed during synchronization; inspect before continuing')
+        print(f'parent SYNCED {old[:12]} -> {target[:12]}')
+
+
+def receipt_file(path, branch):
+    key = hashlib.sha256(branch.encode()).hexdigest()
+    return common(path) / 'orchestrate' / 'landings' / f'{key}.json'
+
+
+def target_fetch(path, target):
+    if not target.startswith('origin/') or target == 'origin/HEAD':
+        raise Blocked('landing target must be an explicit origin/<branch>')
+    branch = target[len('origin/'):]
+    git(path, 'check-ref-format', f'refs/heads/{branch}')
+    git(path, 'fetch', 'origin', f'+refs/heads/{branch}:refs/remotes/{target}')
+
+
+def record(path, source, landed, target):
+    with lock(path):
+        branch = git(path, 'symbolic-ref', '--short', 'HEAD')
+        source = git(path, 'rev-parse', f'{source}^{{commit}}')
+        landed = git(path, 'rev-parse', f'{landed}^{{commit}}')
+        target_fetch(path, target)
+        git(path, 'merge-base', '--is-ancestor', landed, target)
+        # Receipts are written by the landing scripts after pushing the tested combination.
+        # They bind the captured source SHA, not a later worker HEAD, to its landed result.
+        data = dict(branch=branch, source=source, landed=landed, target=target)
+        f = receipt_file(path, branch)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', dir=f.parent, delete=False) as tmp:
+            json.dump(data, tmp)
+            temp = tmp.name
+        os.replace(temp, f)
+        print(f'landing RECORDED {branch} {source[:12]} -> {landed[:12]}')
+
+
+def receipt(path):
+    branch = git(path, 'symbolic-ref', '--short', 'HEAD')
+    try:
+        data = json.loads(receipt_file(path, branch).read_text())
+    except (OSError, ValueError) as e:
+        raise Blocked(f'no valid landing receipt for {branch}; retain lane') from e
+    if data.get('branch') != branch:
+        raise Blocked('receipt branch mismatch')
+    return data
+
+
+def verify(path, data):
+    c = common(path)
+    if c.name == '.git' and Path(path).resolve() == c.parent:
+        raise Blocked('cannot clean up the parent checkout')
+    clean(path)
+    if git(path, 'symbolic-ref', '--short', 'HEAD') != data['branch']:
+        raise Blocked('lane branch changed since landing')
+    if git(path, 'rev-parse', 'HEAD') != data['source']:
+        raise Blocked('lane HEAD changed since landing; retain new work')
+    target_fetch(path, data['target'])
+    git(path, 'merge-base', '--is-ancestor', data['landed'], data['target'])
+
+
+def remove(path, data):
+    verify(path, data)
+    c = common(path)
+    git(path, 'worktree', 'remove', str(Path(path).resolve()))
+    # Compare-and-delete, including after cherry-picking; never delete a branch that moved.
+    run('git', f'--git-dir={c}', 'update-ref', '-d',
+        f'refs/heads/{data["branch"]}', data['source'])
+    print(f'lane REMOVED {data["branch"]}')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('action', choices=['status', 'sync', 'clean', 'record', 'verify', 'receipt', 'remove', 'idle', 'reviewed'])
+    p.add_argument('path')
+    p.add_argument('--owner', default=os.environ.get('ORCHESTRATE_OWNER', os.environ.get('HERDR_PANE_ID', '')))
+    p.add_argument('--source')
+    p.add_argument('--landed')
+    p.add_argument('--target', default='origin/main')
+    p.add_argument('--terminal')
+    p.add_argument('--receipt-stdin', action='store_true', help='remote cleanup: receive verified landing receipt')
+    a = p.parse_args()
+    path = Path(a.path).resolve()
+    if a.action == 'status': status(path)
+    elif a.action == 'sync': sync(path, a.owner)
+    elif a.action == 'clean': clean(path)
+    elif a.action == 'idle': idle(a.terminal, path)
+    elif a.action == 'reviewed': reviewed(path)
+    elif a.action == 'record':
+        if not a.source or not a.landed:
+            p.error('record requires --source and --landed')
+        record(path, a.source, a.landed, a.target)
+    else:
+        with lock(path):
+            data = json.load(sys.stdin) if a.receipt_stdin else receipt(path)
+            if a.action == 'receipt':
+                verify(path, data)
+                print(json.dumps(data))
+            elif a.action == 'verify': verify(path, data)
+            else:
+                if not a.receipt_stdin:
+                    idle(a.terminal, path)
+                remove(path, data)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Blocked, OSError, ValueError, KeyError) as e:
+        print(f'mhygiene BLOCKED: {e}', file=sys.stderr)
+        sys.exit(1)

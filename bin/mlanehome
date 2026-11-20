@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# mlanehome <branch>: bring a lane that runs on another machine (mjob --on mac) home for landing.
+# Fetches its branch from that machine's clone into this box's repo and checks it out in the usual local
+# worktree (~/code/<repo>-<branch>, made on first use, reset to the fetched commit after), copies its
+# ready marker, and prints the local worktree: give that to mreview/mtrain exactly like a local lane.
+# Run it again after the worker pushes more commits (review fixes, a rebase): the local copy follows.
+set -euo pipefail
+branch=${1:?usage: mlanehome <branch>}
+rec="$HOME/.cache/orchestrate/lanes/$branch"
+[ -f "$rec" ] || { echo "mlanehome: no lane record for $branch" >&2; exit 1; }
+read -r _term _tab rpath _task machine < "$rec"
+[ -n "${machine:-}" ] || { echo "mlanehome: $branch runs on this machine; land its worktree directly" >&2; exit 1; }
+target=$(awk -v n="$machine" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts")
+base=$(basename "$rpath"); name=${base%-"$branch"}
+repo="$HOME/code/$name"; wt="$HOME/code/$name-$branch"
+[ -d "$repo" ] || { echo "mlanehome: no local repo $repo" >&2; exit 1; }
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPath=$HOME/.cache/orchestrate/hosts/ssh-%C -o ControlPersist=10m"
+# Into a side ref first: the branch may be checked out in the local worktree already.
+git -C "$repo" fetch -q "$target:mhost/repos/$name.git" "+refs/heads/$branch:refs/lanes/$machine/$branch"
+sha=$(git -C "$repo" rev-parse "refs/lanes/$machine/$branch")
+git -C "$repo" fetch -q origin
+if [ -d "$wt" ]; then
+  [ -z "$(git -C "$wt" status --porcelain | grep -v '^??')" ] || { echo "mlanehome: $wt has local changes; not resetting it" >&2; exit 1; }
+  git -C "$wt" checkout -q -B "$branch" "$sha"
+else
+  git -C "$repo" branch -f "$branch" "$sha" >/dev/null
+  git -C "$repo" worktree add -q "$wt" "$branch"
+fi
+ssh -o BatchMode=yes "$target" "cat ~/.cache/orchestrate/ready/$branch 2>/dev/null" > "$HOME/.cache/orchestrate/ready/$branch.tmp" || true
+if [ -s "$HOME/.cache/orchestrate/ready/$branch.tmp" ]; then mv "$HOME/.cache/orchestrate/ready/$branch.tmp" "$HOME/.cache/orchestrate/ready/$branch"
+else rm -f "$HOME/.cache/orchestrate/ready/$branch.tmp"; fi
+echo "$wt"

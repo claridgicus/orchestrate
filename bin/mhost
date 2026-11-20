@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# mhost -- <cmd…>   run a read-only heavy check (typecheck, lint, svelte-check, cargo check/clippy/test,
+# bun/vitest test) of the current worktree on another machine on the tailnet (James 2026-11-12: "I keep
+# getting cpu bound on this pc… use other compute available on tailscale like my mac").
+#
+# Hosts:  ~/.config/orchestrate/hosts, one per line:  <name> <ssh-target> <slots> [max-busy-cores] [min-battery-%]
+#         e.g.  mac  jamesclaridge@jamess-macbook-pro  2  8  1      (mhost --setup writes this line)
+# How:    real commits go to a bare mirror per repo on the host (git push over ssh: incremental), the
+#         lane is a git worktree there (~/mhost/lanes/<worktree>) checked out at this HEAD with the
+#         uncommitted diff and untracked files applied on top. Ignored files (node_modules, target,
+#         dist, caches) stay between runs. Lockfiles changed → install on the host (its own native
+#         binaries: never ship node_modules across OSes). Output streams back live; the exit code is
+#         the command's. Killing mhost kills the remote command.
+# Exit 75: no host free / host offline / battery under its minimum / too loaded / prep failed → the caller runs locally.
+#   mhost --status            hosts, reachability, CPU in use / battery, slots in use
+#   mhost --setup <name> <ssh-target> [slots] [max-busy-cores]   check a host and add it to the hosts file
+#   mhost --warm              push + install this worktree on a free host without running anything
+#   mhost --gc                remove host lanes whose local worktree is gone (runs itself hourly)
+set -uo pipefail
+conf="${MHOST_CONF:-$HOME/.config/orchestrate/hosts}"
+st="$HOME/.cache/orchestrate/hosts"; mkdir -p "$st"
+JOBTO=${MHOST_JOB_TIMEOUT:-3600}
+log() { echo "mhost: $*" >&2; }
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
+  -o ControlMaster=auto -o "ControlPath=$st/ssh-%C" -o ControlPersist=10m)
+# Every ssh/git-push drops the lock fds (5 push, 6 lane, 9 slot): ssh forks a ControlPersist master that
+# lives 10 min, and it must not keep a host slot locked after the job ends. rssh <timeout|0> <args…>
+rssh() { local t=$1; shift; timeout "$t" "${SSH[@]}" "$@" 5>&- 6>&- 9>&-; }
+
+# Remote PATH: the host's own toolchains (Homebrew, bun, cargo, nvm's newest node).
+RPATH='export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; n=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1); [ -n "$n" ] && export PATH="$n:$PATH"'
+
+hosts() { [ -f "$conf" ] && grep -vE '^\s*(#|$)' "$conf"; }
+
+# probe <name> <target> <max-busy> <aconly>: 0 = usable now. Measures the CPU actually in use (sum of
+# %cpu / 100 = busy cores; macOS load average counts more than CPU and climbed from our own polling).
+# Results are shared through files: "ok" for 30 s, "down" for 60 s, so the many mheavy waiters polling
+# every 5 s cost the host one ssh probe per 30 s, and never wait on a timeout to a sleeping laptop.
+# Silent: the reason goes to $st/<name>.why for --status.
+# The limit counts only CPU used by OTHER processes (James using the machine), never our own jobs (trees
+# under ~/mhost/tmp/*.run.sh): James 2026-11-12 "mac cpu usage is like 15% - we can load her up".
+# Prints: others' cores, ac|battery, our cores.
+PROBE=$(cat <<'EOS'
+ps -A -o pid=,ppid=,%cpu=,command= | awk '{pid=$1; pp[pid]=$2; c[pid]=$3; if ($0 ~ /mhost\/tmp\/.*run\.sh/) mine[pid]=1}
+  END{for (p in c){q=p; n=0; m=0; while (q>1 && n<64){if (q in mine){m=1; break}; q=pp[q]; n++}; if (m) o+=c[p]; else s+=c[p]}
+      printf "%.1f\n%s\n%.1f\n", s/100, AC, o/100}' AC="$(if [ "$(uname)" = Darwin ]; then pmset -g ps | head -1 | grep -q "AC Power" && echo ac || echo "battery:$(pmset -g batt | grep -oE "[0-9]+%" | head -1 | tr -d %)"; else echo ac; fi)"
+if [ "$(uname)" = Darwin ]; then sysctl -n kern.memorystatus_level; else awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{print int(a*100/t)}' /proc/meminfo; fi
+df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}' 
+EOS
+)
+probe() {
+  local name=$1 target=$2 maxbusy=$3 aconly=$4 down="$st/$1.down" ok="$st/$1.ok" out busy ac now
+  now=$(date +%s)
+  if [ -f "$down" ] && [ $(( now - $(stat -c %Y "$down") )) -lt 60 ]; then
+    [ "${MHOST_ALLOW_BATTERY:-0}" = 1 ] && grep -q '^on battery' "$st/$name.why" 2>/dev/null || return 1
+  fi
+  [ -f "$ok" ] && [ $(( now - $(stat -c %Y "$ok") )) -lt 30 ] && return 0
+  out=$(rssh 8 "$target" 'bash -s' <<<"$PROBE" 2>/dev/null) \
+    || { echo "unreachable" > "$st/$name.why"; touch "$down"; return 1; }
+  busy=$(sed -n 1p <<<"$out"); ac=$(sed -n 2p <<<"$out"); ours=$(sed -n 3p <<<"$out"); mem=$(sed -n 4p <<<"$out"); disk=$(sed -n 5p <<<"$out")
+  # James 2026-11-12: lane copies (npm installs a full node_modules each) filled the Mac's disk and every
+  # install failed. Under 25 GB free the host is unavailable; gc evicts old lane copies (see gc).
+  if [ -n "$disk" ] && [ "$disk" -lt 25 ] 2>/dev/null; then echo "disk: ${disk} GB free (need 25)" > "$st/$name.why"; touch "$down"; (gc_space "$name" "$target" >/dev/null 2>&1 &); return 1; fi
+  # Many slots (8 tsc runs ≈ 24 GB): stop handing out more while the host is under 15% free memory.
+  if [ -n "$mem" ] && [ "$mem" -lt 15 ] 2>/dev/null; then echo "memory: ${mem}% free, ours $ours" > "$st/$name.why"; touch "$down"; return 1; fi
+  # James 2026-11-12: on battery is fine above the host's minimum charge (5th field, default 30%).
+  if [ "$ac" != ac ] && [ "${MHOST_ALLOW_BATTERY:-0}" != 1 ]; then
+    pct=${ac#battery:}; [[ "$pct" =~ ^[0-9]+$ ]] || pct=0
+    if [ "$pct" -le "$aconly" ]; then echo "on battery ${pct}% (min ${aconly}%)" > "$st/$name.why"; touch "$down"; return 1; fi
+  fi
+  if ! awk -v b="$busy" -v m="$maxbusy" 'BEGIN{exit !(b+0 < m+0)}'; then echo "busy: $busy cores used by others (max $maxbusy), ours $ours" > "$st/$name.why"; touch "$down"; return 1; fi
+  echo "ok: $busy cores used by others, ours $ours" > "$st/$name.why"; rm -f "$down"; [ "$ac" = ac ] && touch "$ok"; return 0
+}
+
+if [ "${1:-}" = --status ]; then
+  hosts | while read -r name target slots maxload aconly; do
+    rm -f "$st/$name.down" "$st/$name.ok"
+    if probe "$name" "$target" "${maxload:-999}" "${aconly:-30}"; then s=up; else s=DOWN; fi
+    busy=0; for i in $(seq 1 "$slots"); do ( exec 7>>"$st/$name.slot$i"; flock -n 7 ) 2>/dev/null || busy=$((busy+1)); done
+    lanes=$(rssh 6 -n "$target" 'ls ~/mhost/lanes 2>/dev/null | wc -l' 2>/dev/null)
+    printf '%-6s %-34s %-4s slots %s/%s busy  lanes=%-3s %s\n' "$name" "$target" "$s" "$busy" "$slots" "$(echo ${lanes:--})" "$(cat "$st/$name.why" 2>/dev/null)"
+  done
+  [ -f "$conf" ] || echo "no hosts: run mhost --setup <name> <user@host>"
+  exit 0
+fi
+
+if [ "${1:-}" = --setup ]; then
+  name=${2:?usage: mhost --setup <name> <ssh-target> [slots] [max-busy-cores]}; target=${3:?ssh target, e.g. jamesclaridge@jamess-macbook-pro}
+  if ! rssh 10 -n "$target" true 2>/dev/null; then
+    cat >&2 <<EOF
+mhost: cannot ssh to $target without a password. On the host:
+  macOS: System Settings → General → Sharing → Remote Login: on (for your user)
+then from here:  ssh-copy-id $target
+(also keep it awake on power: System Settings → Battery → Options → "Prevent automatic sleeping on power adapter when the display is off")
+EOF
+    exit 1
+  fi
+  rssh 60 -n "$target" "$RPATH"'
+    echo "os:    $(uname -sm)"
+    if [ "$(uname)" = Darwin ]; then echo "cpus:  $(sysctl -n hw.ncpu) ($(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null) performance)"; xcode-select -p >/dev/null 2>&1 || echo "MISSING: Xcode command line tools (xcode-select --install) — git needs them"; else echo "cpus:  $(nproc)"; fi
+    for t in git bun node cargo; do printf "%-6s %s\n" "$t:" "$(command -v $t >/dev/null && $t --version 2>/dev/null | head -1 || echo MISSING)"; done
+    [ -e ~/mhost ] || { mkdir -p ~/mhost.noindex && ln -s mhost.noindex ~/mhost; }   # .noindex: Spotlight skips it
+    mkdir -p ~/mhost/repos ~/mhost/lanes ~/mhost/tmp'
+  ncpu=$(rssh 10 -n "$target" 'sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || nproc')
+  slots=${4:-$ncpu}; maxload=${5:-$(( ncpu / 2 > 0 ? ncpu / 2 : 1 ))}
+  touch "$conf"; grep -vE "^$name\s" "$conf" > "$conf.tmp"; echo "$name $target $slots $maxload 30" >> "$conf.tmp"; mv "$conf.tmp" "$conf"
+  echo "mhost: added '$name $target slots=$slots max-busy-cores=$maxload min-battery=30%' to $conf (edit it to tune). Missing tools above: bun installs per repo .bun-version on first use; node/cargo you install."
+  exit 0
+fi
+
+gc_space() { # <name> <target>: below 40 GB free, drop least-recently-used lane copies (not ones running) to 60 GB
+  local name=$1 target=$2 k
+  exec 4>"$st/$name.gcspace"; flock -n 4 || return 0
+  # Over 12 lane copies, or under 40 GB free: oldest first (headless 2026-11-12: copies re-synced as fast as they were evicted).
+  for k in $(rssh 30 -n "$target" 'cd ~/mhost/lanes 2>/dev/null || exit 0; n=$(ls | wc -l); f=$(df -Pk "$HOME" | awk "NR==2{print int(\$4/1048576)}"); if [ "$f" -lt 40 ]; then ls -t -r; elif [ "$n" -gt 12 ]; then ls -t -r | head -n $((n - 12)); fi'); do
+    ( exec 7>>"$st/lane-$k.lock"; flock -n 7 ) 2>/dev/null || continue     # a job is using it
+    rssh 300 -n "$target" "$RPATH; f=\$(df -Pk \$HOME | awk 'NR==2{print int(\$4/1048576)}'); n=\$(ls ~/mhost/lanes | wc -l); [ \$f -ge 60 ] && [ \$n -le 12 ] && exit 3
+      w=~/mhost/lanes/$k; g=\$(cat \$w/.mhost-repo 2>/dev/null); rm -rf \$w ~/mhost/tmp/$k.*; [ -n \"\$g\" ] && git --git-dir=\$g worktree prune; exit 0"
+    [ $? = 3 ] && break
+    log "gc: evicted lane copy $k from $name (disk)"
+  done
+}
+gc() {
+  hosts | while read -r name target _; do
+    probe "$name" "$target" 999 0 || continue
+    for k in $(rssh 20 -n "$target" 'ls ~/mhost/lanes 2>/dev/null'); do
+      [ -d "$(cat "$st/lane-$k.path" 2>/dev/null || echo "$HOME/code/$k")" ] && continue
+      rssh 120 -n "$target" "$RPATH; w=~/mhost/lanes/$k; g=\$(cat \$w/.mhost-repo 2>/dev/null); rm -rf \$w ~/mhost/tmp/$k.*; [ -n \"\$g\" ] && git --git-dir=\$g worktree prune && git --git-dir=\$g branch -q -D mhost/$k 2>/dev/null" && log "gc: removed $k from $name"
+    done
+  done
+  hosts | while read -r name target _; do probe "$name" "$target" 999 0 >/dev/null 2>&1; gc_space "$name" "$target"; done
+  touch "$st/gc.last"
+}
+[ "${1:-}" = --gc ] && { gc; exit 0; }
+
+warm=0; [ "${1:-}" = --warm ] && { warm=1; shift; }
+[ "${1:-}" = -- ] && shift
+[ $warm = 1 ] || [ $# -ge 1 ] || { echo "usage: mhost -- <cmd…>" >&2; exit 2; }
+[ -f "$conf" ] || exit 75
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { log "not in a git worktree"; exit 75; }
+key=$(basename "$root"); rel=$(realpath --relative-to="$root" "$PWD")
+echo "$root" > "$st/lane-$key.path"
+why() { echo "$*" > "$st/lane-$key.why"; }   # the reason a run was refused (exit 75), for mheavy to show   # gc keeps a host lane while this path exists (worktrees outside ~/code too)
+repo=$(basename "$(dirname "$(realpath "$(git rev-parse --git-common-dir)")")")
+[ "$repo" = . ] || [ -z "$repo" ] && repo=$key
+[ -f "$st/$repo.local-only" ] && { why "$repo is marked local-only"; exit 75; }   # a repo that can't build on the hosts (touch to opt out)
+
+# One remote command per lane at a time; a second one runs locally rather than waiting.
+exec 6>"$st/lane-$key.lock"; flock -n 6 || { why "another job of this lane is on the host"; exit 75; }
+
+# Take a free host slot: local flock first (free), then a quick probe of the host.
+picked=""
+while read -r name target slots maxload aconly; do
+  # Per lane (headless 2026-11-12: one lane's bad lockfile kept the whole repo off the host for 30 min).
+  [ -f "$st/$name.$key.broken" ] && [ $(( $(date +%s) - $(stat -c %Y "$st/$name.$key.broken") )) -lt 1800 ] && { why "this lane failed to prep on $name (rm $st/$name.$key.broken to retry)"; continue; }
+  for i in $(seq 1 "$slots"); do
+    exec 9>"$st/$name.slot$i"
+    if flock -n 9; then
+      if probe "$name" "$target" "${maxload:-999}" "${aconly:-30}"; then picked="$name $target"; break 2; fi
+      exec 9>&-; break
+    fi
+    exec 9>&-
+  done
+done < <(hosts)
+if [ -z "$picked" ]; then [ -s "$st/lane-$key.why" ] && [ $(( $(date +%s) - $(stat -c %Y "$st/lane-$key.why") )) -lt 5 ] || why "no host free: $(hosts | awk '{print $1}' | while read -r h; do printf '%s: %s; ' "$h" "$(cat "$st/$h.why" 2>/dev/null)"; done)"; exit 75; fi
+read -r name target <<<"$picked"
+
+# --- ship the code ----------------------------------------------------------------------------
+head=$(git -C "$root" rev-parse HEAD)
+bare="mhost/repos/$repo.git"
+(
+  exec 5>"$st/$name-$repo.push"; flock 5
+  rssh 30 -n "$target" "$RPATH; [ -d ~/$bare ] || git init -q --bare ~/$bare; grep -qs mhost ~/$bare/info/exclude || { mkdir -p ~/$bare/info; echo '.mhost-*' >> ~/$bare/info/exclude; }" || exit 1
+  # A scratch mirror, not a real push: the repo's pre-push hooks (gates) must not fire for it.
+  refs=("+$head:refs/heads/mhost/$key")
+  git -C "$root" for-each-ref --format='%(refname)' 'refs/remotes/origin/' | grep -qv '/HEAD$' && refs+=('+refs/remotes/origin/*:refs/remotes/origin/*')
+  GIT_SSH_COMMAND="${SSH[*]}" timeout 900 git -C "$root" -c core.hooksPath=/dev/null push -q "$target:$bare" "${refs[@]}" 5>&- 6>&- 9>&- 2>&1 | grep -v 'refs/remotes/origin/HEAD' >&2
+  [ "${PIPESTATUS[0]}" = 0 ] || exit 1
+  rssh 120 -n "$target" "$RPATH; g=~/$bare; w=~/mhost/lanes/$key; [ -e \$w/.git ] || { rm -rf \$w; git --git-dir=\$g worktree prune; git --git-dir=\$g worktree add -q -f --detach \$w $head >/dev/null; }" || exit 1
+) || { log "push to $name failed"; touch "$st/$name.down"; exit 75; }
+# Build outputs the lane made locally (gitignored, platform-independent JS/.d.ts): every dist/ and
+# .svelte-kit/ outside node_modules, rsynced so only changed files cross (getfunneled's datalayer/dist
+# is ~80 MB). Without them a host typecheck fails on imports the lane resolves fine.
+mapfile -t built < <(git -C "$root" ls-files -o -i --exclude-standard --directory 2>/dev/null | grep -E '(^|/)(dist|\.svelte-kit)/$' | grep -v node_modules)
+keepb64=$(printf '%s\n' "${built[@]}" | base64 -w0)
+if [ ${#built[@]} -gt 0 ]; then
+  (cd "$root" && timeout 600 rsync -aR --delete --exclude '.svelte-kit/output/' -e "${SSH[*]}" "${built[@]}" "$target:mhost/lanes/$key/" 5>&- 6>&- 9>&-) \
+    || { log "rsync of build outputs to $name failed"; exit 75; }
+fi
+ov=$(mktemp -d); sp=""; sshp=""
+# Killing mhost (or the mheavy/timeout above it) must close the connection: that is what stops the remote job.
+trap 'kill $sshp $sp 2>/dev/null; rm -rf "$ov"' EXIT
+trap 'exit 143' TERM INT HUP
+git -C "$root" diff --binary HEAD > "$ov/changes.patch"
+git -C "$root" ls-files -o --exclude-standard -z | tar --null -C "$root" -T - -czf "$ov/untracked.tgz" 2>/dev/null
+tar -C "$ov" -czf "$ov/ovl.tgz" changes.patch untracked.tgz
+rssh 300 "$target" "mkdir -p ~/mhost/tmp && cat > ~/mhost/tmp/$key.ovl.tgz" < "$ov/ovl.tgz" || { log "overlay upload to $name failed"; exit 75; }
+
+# Rewrite this machine's absolute tool paths (~/.cargo/bin/cargo, ~/.local/share/bun-x/bin/bun) to bare names.
+args=()
+for a in "$@"; do
+  if [[ "$a" =~ ^$HOME/(\.cargo/bin|\.local/share/bun-[^/]+/bin|\.nvm/versions/node/[^/]+/bin|\.local/bin|\.bun/bin)/[^/]+$ ]]; then a=$(basename "$a"); fi
+  args+=("$a")
+done
+cmd=$( [ $warm = 1 ] && echo true || printf '%q ' "${args[@]}" )
+# A gate script outside the repo (mheavy sets MHOST_SCRIPT=1 after vetting its content): ship it with
+# this lane's path and this machine's home rewritten to the host's, and run that copy.
+if [ "${MHOST_SCRIPT:-0}" = 1 ]; then
+  rhome=$(cat "$st/$name.home" 2>/dev/null)
+  [ -n "$rhome" ] || { rhome=$(rssh 15 -n "$target" 'echo $HOME') && [ -n "$rhome" ] && echo "$rhome" > "$st/$name.home"; } || exit 75
+  for i in "${!args[@]}"; do
+    f=${args[i]}
+    [ -f "$f" ] && [[ "$(realpath "$f")" != "$root"/* ]] && head -c 2 "$f" | grep -q '#!' || continue
+    sed -e "s#$root#$rhome/mhost/lanes/$key#g" -e "s#$HOME/#$rhome/#g" "$f" | rssh 30 "$target" "cat > ~/mhost/tmp/$key.gate.sh" || exit 75
+    cmd=""; [ "$i" -gt 0 ] && cmd=$(printf '%q ' "${args[@]:0:i}")
+    cmd+="bash \"\$HOME/mhost/tmp/$key.gate.sh\" "; [ $(( i + 1 )) -lt ${#args[@]} ] && cmd+=$(printf '%q ' "${args[@]:i+1}")
+    break
+  done
+fi
+prep=""; [ -x "$HOME/.config/orchestrate/$repo/host-prep.sh" ] && prep=$(base64 -w0 < "$HOME/.config/orchestrate/$repo/host-prep.sh")
+
+# --- the remote script (bash 3.2 on macOS: keep it plain) --------------------------------------
+run=$(cat <<EOF
+$RPATH
+set -o pipefail
+g=\$HOME/$bare; w=\$HOME/mhost/lanes/$key
+fail() { echo "mhost($name): \$*" >&2; exit 75; }
+if [ ! -e "\$w/.git" ]; then rm -rf "\$w"; git --git-dir="\$g" worktree prune; git --git-dir="\$g" worktree add -q -f --detach "\$w" $head >/dev/null || fail "worktree add failed"; fi
+echo "\$g" > "\$w/.mhost-repo"
+cd "\$w" || fail "no lane dir"
+git checkout -q -f --detach $head || fail "checkout failed"
+git clean -qfd   # untracked only: ignored files (node_modules, target, dist, .mhost-*) stay
+o=\$HOME/mhost/tmp/$key.ovl; rm -rf "\$o"; mkdir -p "\$o"; tar -xzf "\$o.tgz" -C "\$o" || fail "overlay unpack failed"
+if [ -s "\$o/changes.patch" ]; then git apply --binary --whitespace=nowarn "\$o/changes.patch" || fail "uncommitted diff did not apply"; fi
+tar -xzf "\$o/untracked.tgz" -C "\$w"; rm -rf "\$o" "\$o.tgz"
+# Build outputs the lane no longer has here are removed there, so a check never passes on a stale dist/.
+keep=\$(echo "$keepb64" | base64 -d 2>/dev/null)
+git ls-files -o -i --exclude-standard --directory 2>/dev/null | grep -E '(^|/)(dist|\.svelte-kit)/\$' | grep -v node_modules | while read -r b; do grep -qxF "\$b" <<<"\$keep" || rm -rf "\$b"; done
+# The Bun the tree declares (.bun-version), installed once per version on this host.
+if [ -f .bun-version ]; then
+  v=\$(cat .bun-version); b=\$HOME/.local/share/bun-\$v
+  if [ ! -x "\$b/bin/bun" ]; then curl -fsSL https://bun.sh/install | BUN_INSTALL="\$b" bash -s "bun-v\$v" >/dev/null 2>&1 || fail "could not install bun \$v"; fi
+  export PATH="\$b/bin:\$PATH"
+fi
+# Install where a lockfile changed since the last run (each OS needs its own native binaries): the root
+# lockfile, plus nested ones only on the path to the command's dir (e.g. app/ in the email repo) - never
+# side tooling like .opencode/package-lock.json.
+for lf in \$(git ls-files 'bun.lock' 'bun.lockb' 'package-lock.json' 'pnpm-lock.yaml' '*/bun.lock' '*/bun.lockb' '*/package-lock.json' '*/pnpm-lock.yaml'); do
+  d=\$(dirname "\$lf")
+  case "\$d" in .) ;; .*|*/.*) continue ;; *) case "$rel/" in "\$d"/*) ;; *) continue ;; esac ;; esac
+  # A bun workspace at the root owns its subfolders: leftover npm/pnpm locks there would fail on
+  # "workspace:" deps (headless v2, 2026-11-12). Nested bun.locks (separate projects) still install.
+  # …and a folder with its own bun.lock beside an old package-lock.json (the v2 root has both) is bun's too.
+  if [ -f bun.lock ] || [ -f bun.lockb ] || [ -f "\$d/bun.lock" ] || [ -f "\$d/bun.lockb" ]; then case "\$lf" in *bun.lock*) ;; *) continue ;; esac; fi
+  h=\$( (cat "\$lf"; cat "\$d/package.json" 2>/dev/null) | shasum | cut -c1-16)
+  [ "\$(cat "\$d/.mhost-lock" 2>/dev/null)" = "\$h" ] && [ -d "\$d/node_modules" ] && continue
+  case "\$lf" in
+    *bun.lock*) (cd "\$d" && { bun install --frozen-lockfile >/tmp/mhost-$key-install.log 2>&1 || bun install >>/tmp/mhost-$key-install.log 2>&1; }) ;;
+    *pnpm-lock*) (cd "\$d" && pnpm install --frozen-lockfile >/tmp/mhost-$key-install.log 2>&1) ;;
+    *) (cd "\$d" && npm ci --prefer-offline --no-audit --no-fund >/tmp/mhost-$key-install.log 2>&1) ;;
+  esac || { tail -15 /tmp/mhost-$key-install.log >&2; fail "install in \$d failed"; }
+  echo "\$h" > "\$d/.mhost-lock"; rm -f .mhost-prep
+done
+# Repo-specific prep (~/.config/orchestrate/<repo>/host-prep.sh on the orchestrator), once per commit.
+if [ -n "$prep" ] && [ "\$(cat .mhost-prep 2>/dev/null)" != $head ]; then
+  echo "$prep" | base64 -d > /tmp/mhost-$key-prep.sh
+  bash /tmp/mhost-$key-prep.sh >/tmp/mhost-$key-prep.log 2>&1 || { tail -15 /tmp/mhost-$key-prep.log >&2; fail "host-prep failed"; }
+  echo $head > .mhost-prep
+fi
+cd "\$w/$rel" || fail "no dir $rel"
+# Its own process group, so a closed connection (mhost killed, or its timeout) takes the whole tree down.
+set -m
+if [ "\$(uname)" = Darwin ]; then caffeinate -i nice -n 10 $cmd </dev/null & else nice -n 10 $cmd </dev/null & fi
+job=\$!
+( cat >/dev/null; kill -TERM -- -\$job; sleep 5; kill -KILL -- -\$job ) 2>/dev/null >/dev/null &
+watch=\$!
+wait \$job; rc=\$?
+kill -- -\$watch 2>/dev/null
+[ \$rc = 75 ] && rc=74   # 75 means "unavailable" to the caller
+exit \$rc
+EOF
+)
+b64=$(printf '%s' "$run" | base64 -w0)
+[ $warm = 1 ] || log "running on $name: $*"
+# The remote watchdog reads stdin until EOF: a fifo held open by a sleep (which is also the job timeout).
+mkfifo "$ov/stdin"; sleep "$JOBTO" > "$ov/stdin" 5>&- 6>&- 9>&- & sp=$!
+rssh 0 "$target" "echo $b64 | base64 -d > ~/mhost/tmp/$key.run.sh && bash ~/mhost/tmp/$key.run.sh" < "$ov/stdin" & sshp=$!
+wait $sshp; rc=$?; sshp=""
+kill $sp 2>/dev/null; sp=""
+# A build (mheavy sets MHOST_SYNC_BACK=1): bring its ignored output dirs back into the local lane.
+if [ "${MHOST_SYNC_BACK:-0}" = 1 ] && [ $rc = 0 ]; then
+  mapfile -t outs < <(rssh 30 -n "$target" "cd ~/mhost/lanes/$key && git ls-files -o -i --exclude-standard --directory | grep -E '(^|/)(dist|build|\.svelte-kit|\.output)/\$' | grep -v node_modules")
+  for o in "${outs[@]}"; do
+    mkdir -p "$root/$o"
+    timeout 600 rsync -a --delete -e "${SSH[*]}" "$target:mhost/lanes/$key/$o" "$root/$o" 5>&- 6>&- 9>&- || { log "sync back of $o failed"; rc=1; }
+  done
+  [ ${#outs[@]} -gt 0 ] && log "synced back: ${outs[*]}"
+fi
+case $rc in
+  255) log "lost the connection to $name"; touch "$st/$name.down"; why "lost the connection to $name"; rc=75 ;;
+  75) touch "$st/$name.$key.broken"; why "this lane failed to prep on $name"; log "this lane ($key) can't prep on $name; it runs here for 30 min (rm $st/$name.$key.broken to retry)" ;;
+esac
+(exec 6>&- 9>&-; gc_space "$name" "$target" >/dev/null 2>&1 &)   # keeps lane copies under the count/disk caps
+if [ ! -f "$st/gc.last" ] || [ $(( $(date +%s) - $(stat -c %Y "$st/gc.last") )) -gt 3600 ]; then (exec 6>&- 9>&-; gc >/dev/null 2>&1 &); fi
+exit $rc

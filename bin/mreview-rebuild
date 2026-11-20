@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# mreview-rebuild <branch>...: rebuild James's review stack from scratch — origin/main plus each branch
+# merged fresh, in order. Lanes rebase and force-push, so merging a branch's new head on top of its
+# old one conflicts; starting from main avoids that. A branch that conflicts is skipped and reported
+# (REVIEW-CONFLICT <branch> with the files), never forced. Then the whole stack is rebuilt.
+# The review worktree (MREVIEW_WT) holds nothing but these merges, so resetting it loses nothing.
+set -uo pipefail
+wt=${MREVIEW_WT:-$HOME/code/manifold-review}
+cd "$wt" || exit 2
+git fetch -q origin || exit 3
+git merge --abort >/dev/null 2>&1
+git reset -q --hard origin/main
+export MANIFOLD_PRECOMMIT=light
+for b in "$@"; do
+  MREVIEW_WT="$wt" "$(dirname "$0")/mreview-merge" "$b"
+done
+if env -u HERDR_PANE_ID mheavy ./stack up -d --build --wait --all >/tmp/mreview-rebuild.log 2>&1; then
+  echo "REVIEW-REBUILT $(git rev-parse --short HEAD)"
+else
+  echo "REVIEW-BUILD-FAILED (see /tmp/mreview-rebuild.log)"
+fi
