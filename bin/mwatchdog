@@ -19,6 +19,9 @@
 #           (15) with events to it arriving meanwhile. → James gets a desktop notification and a phone
 #           notification (James 2026-11-27: keep the polls, alert him; MWATCHDOG_BLOCKED_ALERT=0 turns both
 #           off). The watchdog never presses a key into a blocked pane: text there would answer it.
+#   approval an approval request (APPROVE-ME) has waited MWATCHDOG_APPROVAL_MIN (15) with no answer (mapprovals):
+#           a desktop notification; orch is nudged to poll James and push it; else a phone push via merge. Hourly.
+#           MWATCHDOG_APPROVALS=0 turns it off.
 # The phone: the one channel the tooling has is Claude Code's PushNotification tool (agentPushNotifEnabled),
 # which only a Claude session can call. So the watchdog relays it: it types a `watchdog: phone` line into the
 # other role's pane (orch blocked → the merge orchestrator; merge blocked → the orchestrator), only when that
@@ -56,25 +59,35 @@ alert() {
   command -v notify-send >/dev/null && notify-send -u critical -a orchestrate "$repo: $key" "$msg" 2>/dev/null || true
   return 0
 }
-# phone <repo> <key> <relay-role> <message>: James's phone, through PushNotification in an idle relay session.
+# phone <repo> <key> <relay-role> <message>: James's phone, through PushNotification in a ready relay session:
+# <relay-role>'s pane of this repo first, then any ready merge/orch pane of another repo (James 2026-12-02: a team
+# that is down is exactly when an alert must still reach him; metro's waited 30 h with its relay gone).
 phone() {
-  local repo=$1 key="phone-$2" via=$3 msg=$4 f="$state/$1.sent" last t st
+  local repo=$1 key="phone-$2" via=$3 msg=$4 f="$state/$1.sent" last t st r c role why=""
   touch "$f"; last=$(awk -v k="$key" '$1==k {t=$2} END {print t+0}' "$f")
   [ $((now - last)) -ge "$repeat" ] || return 0
-  t=${MWATCHDOG_PHONE_RELAY:-$(pane_of "$repo" "$via")}; st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
-  case "$st" in
-    idle|done|working) ;;
-    *) [ "$dry" = 1 ] && echo "PHONE pending ($via ${t:-?} is $st): $msg"
-       [ "$dry" = 1 ] || printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "not relayed: $via ${t:-?} is $st" >> "$state/$repo.log"
-       return 0 ;;
-  esac
-  if ! nudge "$t" "$st" "watchdog: phone alert for James. Call PushNotification with exactly this message, then end your turn without doing anything else: $msg"; then
-    printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "not relayed: $via ${t:-?}: $nudge_why" >> "$state/$repo.log"
-    return 0
+  local cands=()
+  if [ -n "${MWATCHDOG_PHONE_RELAY:-}" ]; then cands=("relay:$MWATCHDOG_PHONE_RELAY")
+  else
+    cands=("$repo:$via")
+    for r in "${repos[@]}"; do [ "$r" = "$repo" ] || cands+=("$r:merge" "$r:orch"); done
   fi
-  [ "$dry" = 1 ] && return 0
-  { grep -v "^$key " "$f"; echo "$key $now"; } > "$f.tmp" && mv "$f.tmp" "$f"
-  printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "relayed via $via $t" >> "$state/$repo.log"
+  for c in "${cands[@]}"; do
+    r=${c%%:*}; role=${c#*:}
+    if [ "$r" = relay ]; then t=$role; else t=$(pane_of "$r" "$role"); fi
+    [ -n "$t" ] || { why+="$r/$role none; "; continue; }
+    st=$(status_of "$t"); st=${st:-gone}
+    if nudge "$t" "$st" "watchdog: phone alert for James. Call PushNotification with exactly this message, then end your turn without doing anything else: $msg"; then
+      [ "$dry" = 1 ] && return 0
+      { grep -v "^$key " "$f"; echo "$key $now"; } > "$f.tmp" && mv "$f.tmp" "$f"
+      printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "relayed via $r/$role $t" >> "$state/$repo.log"
+      return 0
+    fi
+    why+="$r/$role $t ${nudge_why:-$st}; "
+  done
+  [ "$dry" = 1 ] && echo "PHONE pending (no relay ready: ${why%; }): $msg"
+  [ "$dry" = 1 ] || printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "not relayed: ${why%; }" >> "$state/$repo.log"
+  return 0
 }
 event() { [ "$dry" = 1 ] && { echo "EVENT $*"; return; }; "$mevent" send "$@"; }
 nudge() { # nudge <pane> <status> <text>: only into a pane that can take text right now
@@ -138,6 +151,25 @@ check_role() { # check_role <repo> <role>: unread events and a blocked pane
   nudge "$t" "$st" "watchdog: $msg Re-arm \`mevent watch $repo $role\` under Monitor now (it replays what you missed) and act on them." || true
 }
 
+check_approvals() { # check_approvals <repo>: approval requests waiting on James (James 2026-12-02: they sat for
+  # hours because they never bubbled up). Any APPROVE-ME unanswered for MWATCHDOG_APPROVAL_MIN (15) → a desktop
+  # notification, then orch is nudged to put the poll to James and push it to his phone; when orch can't take text
+  # (blocked on another poll, busy, gone), the phone push goes through the merge pane instead. Hourly until answered.
+  [ "${MWATCHDOG_APPROVALS:-1}" = 1 ] || return 0
+  local repo=$1 rows n list t st msg
+  rows=$("$(tool mapprovals)" --tsv --older "${MWATCHDOG_APPROVAL_MIN:-15}" "$repo" 2>/dev/null) || return 0
+  [ -n "$rows" ] || return 0
+  n=$(grep -c . <<<"$rows")
+  list=$(awk -F'\t' '{ printf "%s%s (%s)", (NR > 1 ? "; " : ""), $3, ($1 >= 3600 ? sprintf("%.1fh", $1 / 3600) : sprintf("%dm", $1 / 60)) }' <<<"$rows")
+  msg="$repo: $n approval request(s) waiting on James: $list. mapprovals $repo lists them."
+  alert "$repo" "approval" "$msg" || return 0
+  t=$(pane_of "$repo" orch); st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
+  if [ -n "$t" ] && nudge "$t" "$st" "watchdog: $msg Put each to James now as a poll (Asking the user), and call PushNotification with one line naming them."; then
+    return 0
+  fi
+  phone "$repo" "approval" merge "$msg"
+}
+
 check_queue() { # check_queue <repo>
   local repo=$1 q="$base/merge-queue/$1" entries red=0 runnable="" oldest=""
   entries=$(ls -tr "$q" 2>/dev/null) || return 0
@@ -181,6 +213,7 @@ for repo in "${repos[@]}"; do
   check_queue "$repo"
   check_role "$repo" merge
   check_role "$repo" orch
+  check_approvals "$repo"
 done
 # Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
 # repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
