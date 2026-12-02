@@ -22,6 +22,9 @@
 #   approval an approval request (APPROVE-ME) has waited MWATCHDOG_APPROVAL_MIN (15) with no answer (mapprovals):
 #           a desktop notification; orch is nudged to poll James and push it; else a phone push via merge. Hourly.
 #           MWATCHDOG_APPROVALS=0 turns it off.
+#   parent  the parent checkout (~/code/<repo>) fast-forwards to origin every pass (mhygiene sync); local changes
+#           there → orch is asked to check them and discard or land them; the merge orchestrator's staging checkout
+#           (mstaging) follows origin's staging branch. MWATCHDOG_PARENT_SYNC=0 turns both off.
 # The phone: the one channel the tooling has is Claude Code's PushNotification tool (agentPushNotifEnabled),
 # which only a Claude session can call. So the watchdog relays it: it types a `watchdog: phone` line into the
 # other role's pane (orch blocked → the merge orchestrator; merge blocked → the orchestrator), only when that
@@ -182,6 +185,29 @@ check_approvals() { # check_approvals <repo>: approval requests waiting on James
   phone "$repo" "approval" merge "$msg"
 }
 
+check_parent() { # check_parent <repo>: the orchestrator's parent checkout follows origin's main branch, and the merge
+  # orchestrator's staging checkout follows staging (James 2026-12-03). Every pass; a block is reported, hourly.
+  [ "${MWATCHDOG_PARENT_SYNC:-1}" = 1 ] || return 0
+  local repo=$1 p="$HOME/code/$1" out files
+  [ -d "$p/.git" ] || return 0
+  if [ "$dry" = 1 ]; then echo "PARENT $("$(tool mhygiene)" status "$p" 2>&1 | tail -1)"; else
+    out=$(timeout 300 "$(tool mhygiene)" sync "$p" 2>&1)
+    case "$out" in
+      *"parent SYNCED"*) printf '%s %s %s\n' "$(date -Is -d "@$now")" "parent" "${out##*parent }" >> "$state/$repo.log" ;;
+      *"parent CURRENT"*) ;;
+      *"changes; preserved"*)
+        files=$(git -C "$p" status --porcelain --untracked-files=all | head -8 | cut -c4- | tr '\n' ' ')
+        if alert "$repo" "parent-dirty" "the parent checkout $p has local changes, so it can't follow origin: $files"; then
+          event "$repo" watchdog orch NOTE "parent checkout $p can't sync with origin: local changes ($files). Check what they are (James 2026-12-03): discard what is redundant or junk (already on origin, scratch output), move anything worth keeping onto a branch and land it through a lane; never stash or reset blindly. It syncs on the next watchdog pass once clean."
+        fi ;;
+      *) alert "$repo" "parent-sync" "parent sync blocked: $(tail -1 <<<"$out")" || true ;;
+    esac
+  fi
+  if [ "$dry" = 1 ]; then local sp; sp=$("$(tool mstaging)" "$repo" --path); [ -n "$sp" ] && echo "STAGING $repo → $sp"; return 0; fi
+  out=$(timeout 300 "$(tool mstaging)" "$repo" 2>&1) || alert "$repo" "staging" "$(tail -1 <<<"$out")" || true
+  case "$out" in *created*|*updated*) printf '%s %s %s\n' "$(date -Is -d "@$now")" "staging" "$out" >> "$state/$repo.log" ;; esac
+}
+
 check_queue() { # check_queue <repo>
   local repo=$1 q="$base/merge-queue/$1" entries red=0 runnable="" oldest=""
   entries=$(ls -tr "$q" 2>/dev/null) || return 0
@@ -226,6 +252,7 @@ for repo in "${repos[@]}"; do
   check_role "$repo" merge
   check_role "$repo" orch
   check_approvals "$repo"
+  check_parent "$repo"
 done
 # Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
 # repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
