@@ -17,6 +17,8 @@
 #   3. main.
 #
 #   mroute which [cmd]   print what <cmd> would run from here, and why
+#   mroute path <cmd>    print just the script <cmd> resolves to from here (exit 127 if none): for a
+#                        caller that needs the real file, e.g. mready finding its variant's bin/
 #   mroute install       link every command of main and the variants into ~/.local/bin
 #   mroute variants      list the variant checkouts
 set -u
@@ -129,6 +131,11 @@ if [ "$name" = "mroute" ]; then
   case "${1:-}" in
     install)  install ;;
     variants) variants ;;
+    path)
+      shift; cmd=${1:?usage: mroute path <cmd>}; shift
+      resolve "$@"
+      for target in "$SKILL/bin/$cmd" "$main/bin/$cmd"; do [ -x "$target" ] && { echo "$target"; exit 0; }; done
+      exit 127 ;;
     which)
       shift; cmd=${1:-mjob}; [ $# -gt 0 ] && shift
       resolve "$@"
