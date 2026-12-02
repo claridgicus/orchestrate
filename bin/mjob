@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# mjob [--repo PATH] [--base REF] [--size S|M|L|<n>h] <brainz-task-id> [branch]
-# --size (James 2026-12-02): how long launch → LIVE should take; a lane that overruns it gets a retro (mretro).
+# mjob [--repo PATH] [--base REF] [--size 1|2|4|8] <brainz-task-id> [branch]
+# --size (James 2026-12-02): hours launch → LIVE should take, waits included: 1, 2, 4 or 8 (8 is huge; split bigger
+# work). A lane that overruns it gets a retro (mretro). A bad size stops the launch.
 # Make a git worktree and start a Claude worker on the task in a herdr-app tab (James 2026-11-10:
 # herdr-app + herdr-core replace the old herdr 0.9). One space per repo, "<repo>-lanes", one tab per
 # lane, named after its branch; the worker's terminal is a herdr-core terminal (`t12`), which is the
@@ -15,7 +16,8 @@
 set -euo pipefail
 repo="" base="" on="" size=""
 while [[ ${1:-} == --* ]]; do case $1 in --repo) repo=$2; shift 2;; --base) base=$2; shift 2;; --on) on=$2; shift 2;; --size) size=$2; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
-task=${1:?usage: mjob [--repo PATH] [--base REF] [--size S|M|L] <task-id> [branch]}
+task=${1:?usage: mjob [--repo PATH] [--base REF] [--size 1|2|4|8] <task-id> [branch]}
+case ${size%h} in ""|1|2|4|8) ;; *) echo "mjob: --size is 1, 2, 4 or 8 (hours, launch → LIVE); split work bigger than 8 h into tasks" >&2; exit 2;; esac
 branch=${2:-$(echo "$task" | cut -c1-40 | sed 's/-$//')}
 if [ -z "$repo" ]; then repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)"); fi
 name=$(basename "$repo")
