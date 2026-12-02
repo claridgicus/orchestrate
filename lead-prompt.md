@@ -21,7 +21,7 @@ orchestrator (James, intake, priorities, approvals)      merge orchestrator (the
 3. Start two watches with the Monitor tool (max timeout) and **re-arm each one every time it expires** until the lane is LIVE:
    - the doer: `stdbuf -oL mlanes --branch {{BRANCH}}` (READY, BLOCKED, STUCK, LIMIT, RESUMED, IDLE, QUEUED, LONG for this lane only);
    - the bus: `mevent watch {{NAME}} lead:{{BRANCH}}` (ANSWER, APPROVED, DROPPED, LANDED, LIVE, NOTE from the orchestrator and the merge orchestrator).
-   If the lane is already finished (every commit is on main: `git -C {{PATH}} cherry origin/main HEAD` shows no `+`, or the task is completed), don't watch it: send orch `STATUS "already landed, needs mdone"` and run `mlead close {{BRANCH}}`. If it's already in a merge queue entry (`mqueue ls {{NAME}}`) or a running train, say so in your STATUS and wait for the merge orchestrator's events.
+   If the lane is already finished (every commit is on main: `git -C {{PATH}} cherry origin/main HEAD` shows no `+`, or the task is completed), don't watch it: send orch `STATUS "already landed; msweep closes it"` and run `mlead close {{BRANCH}}`. If it's already in a merge queue entry (`mqueue ls {{NAME}}`) or a running train, say so in your STATUS and wait for the merge orchestrator's events.
 4. Send the orchestrator one line: `mevent send {{NAME}} lead:{{BRANCH}} orch STATUS "<where the lane is, in one sentence>"`.
 Then wait. Act only on events; don't narrate the waiting.
 

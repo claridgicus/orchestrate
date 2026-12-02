@@ -182,4 +182,15 @@ for repo in "${repos[@]}"; do
   check_role "$repo" merge
   check_role "$repo" orch
 done
+# Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
+# repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
+# cleaned up. MWATCHDOG_SWEEP=0 turns it off.
+sweep_every=$(( ${MWATCHDOG_SWEEP_MIN:-60} * 60 ))
+if [ "${MWATCHDOG_SWEEP:-1}" = 1 ] && [ $# = 0 ]; then
+  last=$(cat "$state/sweep.last" 2>/dev/null || echo 0)
+  if [ $(( now - last )) -ge "$sweep_every" ]; then
+    if [ "$dry" = 1 ]; then "$(tool msweep)" --all --dry-run
+    else echo "$now" > "$state/sweep.last"; timeout 1800 "$(tool msweep)" --all >> "$state/sweep.log" 2>&1; fi
+  fi
+fi
 exit 0

@@ -79,10 +79,25 @@ def agents():
     return rows
 
 
+def turn_over(terminal):
+    # `mpane ready` passes a finished turn: idle/done, or `working` only on background shells/monitors with the
+    # turn over on screen (a session with its watches armed reads `working` for good).
+    try:
+        return subprocess.run(['mpane', 'ready', terminal], capture_output=True, text=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def idle(terminal, path):
     rows = agents()
     matches = [r for r in rows if r[0] == terminal]
-    if len(matches) != 1 or matches[0][1] not in ('idle', 'done'):
+    ok = len(matches) == 1 and matches[0][1] in ('idle', 'done')
+    # msweep (James 2026-12-02): a landed lane's doer often sits `working` on its own watches long after its last
+    # turn; MHYGIENE_TURN_OVER_OK=1 accepts that when `mpane ready` proves the turn is over. Never a blocked worker.
+    if (not ok and len(matches) == 1 and matches[0][1] == 'working'
+            and os.environ.get('MHYGIENE_TURN_OVER_OK') == '1' and turn_over(terminal)):
+        ok = True
+    if not ok:
         raise Blocked(f'{terminal}: worker must be observably idle/done before cleanup')
     if Path(matches[0][2]).resolve() != Path(path).resolve():
         raise Blocked(f'{terminal}: worker directory does not match the lane')
@@ -219,6 +234,31 @@ def record(path, source, landed, target):
         print(f'landing RECORDED {branch} {source[:12]} -> {landed[:12]}')
 
 
+def adopt(path, target):
+    """A lane that landed outside mtrain/mland (a cherry-pick, a PR, a repo's own land script) has no receipt, so
+    mdone could never remove it (James 2026-12-02: lanes were never closed). Write one when every patch of the lane
+    is already on the target: source = the lane's HEAD, landed = the target's tip, which carries them all."""
+    with lock(path):
+        clean(path)
+        branch = git(path, 'symbolic-ref', '--short', 'HEAD')
+        f = receipt_file(path, branch)
+        if f.exists():
+            raise Blocked(f'{branch} already has a landing receipt')
+        target_fetch(path, target)
+        unlanded = [l for l in git(path, 'cherry', target, 'HEAD').splitlines() if l.startswith('+')]
+        if unlanded:
+            raise Blocked(f'{len(unlanded)} commit(s) of {branch} are not on {target}; retain lane')
+        source = git(path, 'rev-parse', 'HEAD')
+        landed = git(path, 'rev-parse', f'{target}^{{commit}}')
+        data = dict(branch=branch, source=source, landed=landed, target=target, adopted=True)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', dir=f.parent, delete=False) as tmp:
+            json.dump(data, tmp)
+            temp = tmp.name
+        os.replace(temp, f)
+        print(f'landing ADOPTED {branch} {source[:12]} (every patch on {target} {landed[:12]})')
+
+
 def receipt(path):
     branch = git(path, 'symbolic-ref', '--short', 'HEAD')
     try:
@@ -255,7 +295,7 @@ def remove(path, data):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['status', 'sync', 'clean', 'record', 'verify', 'receipt', 'remove', 'idle', 'reviewed'])
+    p.add_argument('action', choices=['status', 'sync', 'clean', 'record', 'adopt', 'verify', 'receipt', 'remove', 'idle', 'reviewed'])
     p.add_argument('path')
     p.add_argument('--owner', default=os.environ.get('ORCHESTRATE_OWNER', os.environ.get('HERDR_PANE_ID', '')))
     p.add_argument('--source')
@@ -270,6 +310,7 @@ def main():
     elif a.action == 'clean': clean(path)
     elif a.action == 'idle': idle(a.terminal, path)
     elif a.action == 'reviewed': reviewed(path)
+    elif a.action == 'adopt': adopt(path, a.target)
     elif a.action == 'record':
         if not a.source or not a.landed:
             p.error('record requires --source and --landed')
