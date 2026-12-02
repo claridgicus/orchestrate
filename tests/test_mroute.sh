@@ -53,6 +53,9 @@ check "lead cache folder" "manifold-mfoo main-mbar" "$(cd "$T/.cache/orchestrate
 check "--repo wins over cwd" "manifold-mfoo main-mbar" "$(cd "$T/code/metro" && mfoo --repo "$T/code/manifold" | xargs)"
 check "ORCHESTRATE_REPO" "manifold-mfoo main-mbar" "$(cd /tmp && ORCHESTRATE_REPO=manifold mfoo | xargs)"
 check "ORCHESTRATE_SKILL wins" "manifold-mfoo main-mbar" "$(cd "$T/code/edmo" && ORCHESTRATE_SKILL=$S/orchestrate-manifold mfoo | xargs)"
+check "path: variant script" "$S/orchestrate-shopify-build/bin/mtheme" "$(cd "$T/code/edmo" && mroute path mtheme)"
+check "path: no variant → main" "$S/orchestrate/bin/mbar" "$(cd "$T/code/metro" && mroute path mbar)"
+check "path: none → 127" "127" "$(cd "$T/code/metro" && { mroute path mtheme >/dev/null; echo $?; })"
 echo main > "$T/.config/orchestrate/edmo/skill"
 check "skill file 'main'" "main-mfoo" "$(cd "$T/code/edmo" && mfoo)"
 
