@@ -184,13 +184,19 @@ for repo in "${repos[@]}"; do
 done
 # Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
 # repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
-# cleaned up. MWATCHDOG_SWEEP=0 turns it off.
+# cleaned up. MWATCHDOG_SWEEP=0 turns it off; MWATCHDOG_RETRO=0 turns off the retro scan that runs with it.
 sweep_every=$(( ${MWATCHDOG_SWEEP_MIN:-60} * 60 ))
 if [ "${MWATCHDOG_SWEEP:-1}" = 1 ] && [ $# = 0 ]; then
   last=$(cat "$state/sweep.last" 2>/dev/null || echo 0)
   if [ $(( now - last )) -ge "$sweep_every" ]; then
     if [ "$dry" = 1 ]; then "$(tool msweep)" --all --dry-run
     else echo "$now" > "$state/sweep.last"; timeout 1800 "$(tool msweep)" --all >> "$state/sweep.log" 2>&1; fi
+    # Retros (James 2026-12-02): lanes that went LIVE since the last scan and took longer than anticipated.
+    # Detached: a retro is a Claude run of up to 30 min, and the watchdog's pass must stay short.
+    if [ "${MWATCHDOG_RETRO:-1}" = 1 ]; then
+      if [ "$dry" = 1 ]; then "$(tool mretro)" scan --dry-run
+      else setsid nohup "$(tool mretro)" scan >> "$state/retro.log" 2>&1 < /dev/null & fi
+    fi
   fi
 fi
 exit 0
