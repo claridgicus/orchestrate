@@ -18,6 +18,9 @@ class SweepTest(test_hygiene.HygieneTest):
         self.script('mpane', '#!/bin/sh\nif [ "$1" = ready ]; then case " $MOCK_READY " in *" $2 "*) exit 0;; esac; '
                              'echo "turn in progress"; exit 1; fi\nprintf "%s\\n" "$MOCK_AGENTS"\n')
         self.env['MOCK_READY'] = ''
+        # hc: reads answer like herdr (no panels listed; a terminal reads finished); anything else is a close
+        self.script('hc', '#!/bin/sh\ncase "$1" in ls) echo \'{"terminals":[]}\'; exit 0;; '
+                          'get) echo \'{"state":"finished"}\'; exit 0;; esac\necho called >> "$HOME/closed"\n')
         self.cache = self.home / '.cache/orchestrate'
         self.records = self.cache / 'lanes'
         self.records.mkdir(parents=True)

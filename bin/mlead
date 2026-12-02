@@ -77,8 +77,7 @@ case "$verb" in
   close)
     b=${1:?branch}; [ -f "$reg/$b" ] || { echo "mlead: no manager for $b" >&2; exit 1; }
     read -r mt tab name < "$reg/$b"
-    hc kill "$mt" >/dev/null 2>&1 || true
-    herdr-app do tab.close --id "$tab" --confirmed true >/dev/null 2>&1 || echo "mlead: tab $tab still needs closing" >&2
+    "$skill/bin/mpanel-close" "$mt" "$tab" || echo "mlead: the manager's panel ($mt) is still open" >&2
     rm -f "$reg/$b"
     "$skill/bin/mevent" send "$name" mlead orch STATUS "lead:$b closed" ;;
   *) echo "mlead: unknown verb $verb" >&2; exit 2 ;;
