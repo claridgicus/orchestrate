@@ -94,12 +94,15 @@ def idle(terminal, path):
     ok = len(matches) == 1 and matches[0][1] in ('idle', 'done')
     # msweep (James 2026-12-02): a landed lane's doer often sits `working` on its own watches long after its last
     # turn; MHYGIENE_TURN_OVER_OK=1 accepts that when `mpane ready` proves the turn is over. Never a blocked worker.
-    if (not ok and len(matches) == 1 and matches[0][1] == 'working'
-            and os.environ.get('MHYGIENE_TURN_OVER_OK') == '1' and turn_over(terminal)):
+    sweep = os.environ.get('MHYGIENE_TURN_OVER_OK') == '1'
+    if not ok and sweep and len(matches) == 1 and matches[0][1] == 'working' and turn_over(terminal):
         ok = True
-    if not ok:
+    # msweep too: a doer whose terminal is gone (closed, crashed) left the lane; with panes visible at all (an empty
+    # list could be herdr down) and no other agent inside the lane, nobody is using it.
+    gone = not ok and sweep and not matches and rows
+    if not ok and not gone:
         raise Blocked(f'{terminal}: worker must be observably idle/done before cleanup')
-    if Path(matches[0][2]).resolve() != Path(path).resolve():
+    if not gone and Path(matches[0][2]).resolve() != Path(path).resolve():
         raise Blocked(f'{terminal}: worker directory does not match the lane')
     for other, state, cwd in rows:
         if other != terminal and Path(cwd).resolve().is_relative_to(Path(path).resolve()):

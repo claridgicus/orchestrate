@@ -114,6 +114,22 @@ class SweepTest(test_hygiene.HygieneTest):
         self.assertFalse(wt.exists())
         self.assertFalse(rec.exists())
 
+    def test_receipt_lane_whose_doer_is_gone_is_closed_unless_someone_else_is_in_it(self):
+        wt = self.add_lane('orphan')
+        source = self.land_by_cherry_pick(wt)
+        self.git('fetch', 'origin')
+        self.hygiene('record', wt, '--source', source, '--landed', 'origin/main')
+        self.register(wt, 'orphan')
+        self.agents(('t5', 'idle', str(wt / 'sub')))                             # another agent inside the lane
+        self.sweep('repo')
+        self.assertTrue(wt.exists())
+        self.agents()                                                           # no panes visible at all
+        self.sweep('repo')
+        self.assertTrue(wt.exists())
+        self.agents(('t5', 'idle', '/elsewhere'))
+        self.sweep('repo')
+        self.assertFalse(wt.exists())
+
     def test_receipt_lane_with_new_work_is_held_and_reported(self):
         wt = self.add_lane('more')
         source = self.land_by_cherry_pick(wt)
