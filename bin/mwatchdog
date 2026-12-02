@@ -33,8 +33,8 @@
 # (notify-send) and a line in ~/.cache/orchestrate/watchdog/<repo>.log; the same alert repeats at most every
 # MWATCHDOG_REPEAT_MIN (60). MWATCHDOG_DRY=1 prints what it would do and does nothing.
 #
-# The orchestrator's pane: ~/.cache/orchestrate/orch/<repo>/terminal when it exists, else the one agent pane
-# whose cwd is ~/code/<repo>. Test seams: MPANE_BIN, MMAIN_RED_BIN, MWATCHDOG_TRAIN_RUNNING (0/1 instead of
+# The orchestrator's pane: ~/.cache/orchestrate/orch/<repo>/terminal (orch writes it at setup), else the one Claude
+# process running in ~/code/<repo> or below it, else the one agent pane whose cwd is ~/code/<repo>. Test seams: MPANE_BIN, MMAIN_RED_BIN, MWATCHDOG_TRAIN_RUNNING (0/1 instead of
 # pgrep), MWATCHDOG_TRAIN_LOGS (train log dir, default /tmp), MWATCHDOG_NOW (epoch seconds).
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
@@ -110,7 +110,19 @@ pane_of() { # pane_of <repo> <role>
   if [ "$role" = merge ]; then f="$base/merge/$repo/terminal"; else f="$base/orch/$repo/terminal"; fi
   if [ -s "$f" ]; then cut -d' ' -f1 "$f"; return; fi
   [ "$role" = orch ] || return
-  local rows; rows=$(awk -F'\t' -v c="$HOME/code/$repo" '$3==c || $3==c"/" {print $1}' <<<"$agents")
+  # Unregistered: the one Claude whose real working directory is ~/code/<repo> or below it (James 2026-12-02: metro's
+  # orch ran in ~/code/metro/models and was taken for gone; herdr's own pane cwd can differ from the process's).
+  local rows="" p c tid
+  for p in $(pgrep -x claude 2>/dev/null); do
+    c=$(readlink "/proc/$p/cwd" 2>/dev/null) || continue
+    case "$c/" in "$HOME/code/$repo/"*) ;; *) continue ;; esac
+    tid=$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n 's/^HC_TERMINAL_ID=//p' | head -1)
+    [ -n "$tid" ] && rows+="$tid"$'\n'
+  done
+  rows=$(sort -u <<<"$rows" | grep .)
+  if [ "$(grep -c . <<<"$rows")" != 1 ]; then
+    rows=$(awk -F'\t' -v c="$HOME/code/$repo" '$3==c || $3==c"/" {print $1}' <<<"$agents")
+  fi
   [ "$(grep -c . <<<"$rows")" = 1 ] && echo "$rows"
 }
 
