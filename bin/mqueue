@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# mqueue: the merge queue between lanes and the merge orchestrator (James 2026-11-26). An entry means
+# "James approved this lane; land it". Only the orchestrator adds a first entry (it holds James's yes);
+# a lane manager re-adds its lane after fixing a merge drop (--refix). Only the merge orchestrator removes.
+# Entries: ~/.cache/orchestrate/merge-queue/<repo>/<branch>, one line:
+#   <worktree> <approved-sha> <ISO time> <by> <note…>
+#
+#   mqueue add <repo> <branch> <worktree> <by> [--refix] <note…>   (sha = the worktree's HEAD now)
+#   mqueue ls <repo>                                                 every entry, oldest first
+#   mqueue rm <repo> <branch>
+set -euo pipefail
+d="$HOME/.cache/orchestrate/merge-queue"
+verb=${1:?usage: mqueue add|ls|rm …}; shift
+case "$verb" in
+  add)
+    repo=${1:?repo}; branch=${2:?branch}; wt=${3:?worktree}; by=${4:?by}; shift 4
+    refix=""; [ "${1:-}" = --refix ] && { refix="refix: "; shift; }
+    mkdir -p "$d/$repo"
+    if [ -d "$wt" ]; then sha=$(git -C "$wt" rev-parse HEAD); else sha=remote; fi
+    printf '%s %s %s %s %s%s\n' "$wt" "$sha" "$(date -Is)" "$by" "$refix" "$(printf '%s' "$*" | tr '\n' ' ')" > "$d/$repo/$branch"
+    here=$(dirname "$(readlink -f "$0")")
+    "$here/mevent" send "$repo" "$by" merge QUEUED "$branch ${sha:0:9} $refix$*"
+    # Wake the merge orchestrator now rather than at its next watch (merge-watchdog, 2026-11-27), only when it can
+    # take text: text typed into a turn in progress, a blocked pane or over a draft would land wrong.
+    if [ -z "${MQUEUE_NO_NUDGE:-}" ] && [ -s "$HOME/.cache/orchestrate/merge/$repo/terminal" ]; then
+      t=$(cut -d' ' -f1 "$HOME/.cache/orchestrate/merge/$repo/terminal")
+      mp=${MPANE_BIN:-$here/mpane}
+      # `mpane ready`: its turn is over (watches armed keep it `working`) and its prompt box holds no draft
+      timeout 20 "$mp" ready "$t" >/dev/null 2>&1 && timeout 20 "$mp" send "$t" "mqueue: $branch was queued by $by (${sha:0:9}). Read \`mevent tail $repo 20 merge\` and \`mqueue ls $repo\`, then build the next batch." >/dev/null 2>&1 || true
+    fi
+    ;;
+  ls)
+    repo=${1:?repo}; mkdir -p "$d/$repo"
+    ls -tr "$d/$repo" 2>/dev/null | while read -r b; do printf '%s\t%s\n' "$b" "$(cat "$d/$repo/$b")"; done
+    ;;
+  rm) rm -f "$d/${1:?repo}/${2:?branch}" ;;
+  *) echo "mqueue: unknown verb $verb" >&2; exit 2 ;;
+esac

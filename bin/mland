@@ -13,8 +13,9 @@ if ! git rebase -q origin/main; then
   echo 'mland: rebase conflict; aborted, nothing pushed' >&2; exit 1
 fi
 "$helper" clean "$PWD"
-# Rebase can change the commit under review. Reuse mtrain's exact-SHA review policy.
-mreview "$PWD" >/dev/null
+# Rebase can change the commit; the review sticks to the diff (mreview-cache, James 2026-11-24): Codex is asked
+# only when no finished review covers this diff.
+"$(dirname "$(readlink -f "$0")")/mreview-cache" ensure "$PWD" >/dev/null
 "$helper" reviewed "$PWD" || { echo 'mland: review blocked; retain lane' >&2; exit 1; }
 source=$(git rev-parse HEAD)
 finish_landing() {

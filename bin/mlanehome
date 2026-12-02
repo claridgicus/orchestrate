@@ -2,7 +2,7 @@
 # mlanehome <branch>: bring a lane that runs on another machine (mjob --on mac) home for landing.
 # Fetches its branch from that machine's clone into this box's repo and checks it out in the usual local
 # worktree (~/code/<repo>-<branch>, made on first use, reset to the fetched commit after), copies its
-# ready marker, and prints the local worktree: give that to mreview/mtrain exactly like a local lane.
+# ready marker and its Codex review, and prints the local worktree: give that to mreview/mtrain exactly like a local lane.
 # Run it again after the worker pushes more commits (review fixes, a rebase): the local copy follows.
 set -euo pipefail
 branch=${1:?usage: mlanehome <branch>}
@@ -29,4 +29,9 @@ fi
 ssh -o BatchMode=yes "$target" "cat ~/.cache/orchestrate/ready/$branch 2>/dev/null" > "$HOME/.cache/orchestrate/ready/$branch.tmp" || true
 if [ -s "$HOME/.cache/orchestrate/ready/$branch.tmp" ]; then mv "$HOME/.cache/orchestrate/ready/$branch.tmp" "$HOME/.cache/orchestrate/ready/$branch"
 else rm -f "$HOME/.cache/orchestrate/ready/$branch.tmp"; fi
+# The lane's own Codex review (mready reviews before JOB READY, James 2026-11-24): bring it home too, so mtrain
+# reuses its verdict (mreview-cache keys it on the diff, which the fetched commit carries unchanged).
+rv="$HOME/.cache/orchestrate/review-$branch.md"
+ssh -o BatchMode=yes "$target" "cat ~/.cache/orchestrate/review-$branch.md 2>/dev/null" > "$rv.tmp" || true
+if [ -s "$rv.tmp" ]; then mv "$rv.tmp" "$rv"; else rm -f "$rv.tmp"; fi
 echo "$wt"

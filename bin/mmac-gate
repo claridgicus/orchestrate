@@ -10,60 +10,123 @@
 #   image manifold-gate:bun-<version> from ~/mheavy/image/Dockerfile, node_modules installed inside.
 # - On a pass, writes the same stamp the gate writes (<git-common-dir>/manifold-gates/merge/<sha>)
 #   in the LOCAL repo, so the pre-push hook lets main move. The output streams back.
-# - Exit 75 = Mac unreachable or unusable: the caller runs the gate locally.
+# - MANIFOLD_DEPLOYED_SHA (set by mtrain for the merge gate's N-1 step: the releases production may run, which the
+#   container cannot read from GitHub) is passed into the gate's container, and each named commit is pushed to the Mac
+#   beside mac-gate (refs/mac-gate/deployed/<sha>), so the gate has its objects. A malformed value refuses (exit 2).
+# - One gate at a time on the Mac: run-gate.sh holds ~/mheavy/gate.lock (a directory naming its pid) from checkout to
+#   exit, and a second run while it is held answers 75 (Mac busy), so it never checks out over a running gate's tree;
+#   the container also refuses a tree whose HEAD is not the sha it was asked to gate. The runner is installed by rename,
+#   never rewritten under a running copy.
+# - The gate judges the branch against origin/main as the Mac's repo sees it, so the caller's own origin/main goes with
+#   the push (refs/mac-gate/base/<sha>) and run-gate.sh sets the Mac's refs/remotes/origin/main to it under the lock.
+# - Exit 75 = Mac unreachable or unusable (an ssh timeout or dropped connection included): the caller runs the gate locally.
 set -uo pipefail
 wt=${1:-$PWD}
 host=${MMAC_HOST:-jamesclaridge@jamess-macbook-pro}
 sha=$(git -C "$wt" rev-parse HEAD) || exit 2
 [ -z "$(git -C "$wt" status --porcelain)" ] || { echo "mmac-gate: $wt has uncommitted changes" >&2; exit 2; }
+deployed=${MANIFOLD_DEPLOYED_SHA:-}
+[ -z "$deployed" ] || [[ "$deployed" =~ ^[0-9a-f]{40}(,[0-9a-f]{40})*$ ]] || { echo "mmac-gate: MANIFOLD_DEPLOYED_SHA is not <sha>[,<sha>…]: $deployed" >&2; exit 2; }
+for d in ${deployed//,/ }; do
+  git -C "$wt" cat-file -e "$d^{commit}" 2>/dev/null || { echo "mmac-gate: MANIFOLD_DEPLOYED_SHA names $d, which $wt does not have (fetch it first)" >&2; exit 2; }
+done
+base=$(git -C "$wt" rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}') || { echo "mmac-gate: $wt has no origin/main to gate against" >&2; exit 2; }
+shards=${MMAC_SHARDS:-6}
+[[ "$shards" =~ ^[1-9][0-9]?$ ]] || { echo "mmac-gate: MMAC_SHARDS is not a small positive number: $shards" >&2; exit 2; }
 bunv=$(git -C "$wt" show HEAD:.bun-version 2>/dev/null | tr -d '[:space:]')
+[[ "$bunv" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "mmac-gate: HEAD's .bun-version is not a bun version: $bunv" >&2; exit 2; }
 ssh_() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=30 "$host" "$@"; }
-ssh_ true 2>/dev/null || { echo "mmac-gate: Mac unreachable" >&2; exit 75; }
+timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" true 2>/dev/null || { echo "mmac-gate: Mac unreachable" >&2; exit 75; }
 # The Mac's disk ran full on 2026-11-12 (the gate's container and node_modules need ~25 GB): never start
 # with less than MMAC_MIN_FREE_GB free there.
-free=$(ssh_ "df -g ~ | awk 'NR==2{print \$4}'" 2>/dev/null)
-[ "${free:-0}" -ge "${MMAC_MIN_FREE_GB:-40}" ] || { echo "mmac-gate: Mac has ${free:-?} GB free (< ${MMAC_MIN_FREE_GB:-40}); gate runs locally" >&2; exit 75; }
+free=$(timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" "df -g ~ | awk 'NR==2{print \$4}'" 2>/dev/null)
+[ "${free:-0}" -ge "${MMAC_MIN_FREE_GB:-30}" ] || { echo "mmac-gate: Mac has ${free:-?} GB free (< ${MMAC_MIN_FREE_GB:-30}); gate runs locally" >&2; exit 75; }
 
-git -C "$wt" push -q -f "ssh://$host/~/code/manifold" "$sha:refs/heads/mac-gate" || { echo "mmac-gate: push to Mac failed" >&2; exit 75; }
+refspecs=("$sha:refs/heads/mac-gate" "$sha:refs/mac-gate/run/$sha" "$base:refs/mac-gate/base/$sha")
+for d in ${deployed//,/ }; do refspecs+=("$d:refs/mac-gate/deployed/$d"); done
+timeout 900 git -C "$wt" push -q -f "ssh://$host/~/code/manifold" "${refspecs[@]}" || { echo "mmac-gate: push to Mac failed" >&2; exit 75; }
 
-ssh_ 'mkdir -p ~/mheavy/image && cat > ~/mheavy/run-gate.sh' <<'RUNNER'
+ssh_ 'mkdir -p ~/mheavy/image && cat > ~/mheavy/run-gate.sh.$$ && mv -f ~/mheavy/run-gate.sh.$$ ~/mheavy/run-gate.sh' <<'RUNNER' || { echo "mmac-gate: could not install the runner on the Mac" >&2; exit 75; }
 #!/bin/bash
-# run-gate.sh <sha> <bun-version> <shards>   (installed by mmac-gate on the orchestrator's machine)
+# run-gate.sh <sha> <bun-version> <shards> <deployed sha>[,…]|'' <origin/main sha>   (installed by mmac-gate on the orchestrator's machine)
 set -uo pipefail
 export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH
-sha=$1; bunv=$2; shards=$3
+sha=$1; bunv=$2; shards=$3; deployed=${4:-}; base=${5:-}
 repo=$HOME/code/manifold; wt=$HOME/mheavy/gate
 cd "$repo" || exit 75
+# One gate at a time: the worktree, origin/main and the container's volumes are shared. A lock whose pid is gone
+# (the ssh dropped and the runner died) is taken over; a live one answers 75, Mac busy.
+lock=$HOME/mheavy/gate.lock
+# A lock with no pid yet is a runner between mkdir and writing it: held, unless it is over a minute old. A gate container
+# still running after its runner died (the ssh cut off) still holds the Mac.
+if ! mkdir "$lock" 2>/dev/null; then
+  holder=$(cat "$lock/pid" 2>/dev/null)
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then echo "run-gate: another gate (pid $holder) holds the Mac" >&2; exit 75; fi
+  if [ -z "$holder" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then echo "run-gate: another gate is taking the Mac" >&2; exit 75; fi
+  # Taken over by rename, so two runners finding the same stale lock cannot both take it.
+  mv "$lock" "$lock.stale.$$" 2>/dev/null && rm -rf "$lock.stale.$$" && mkdir "$lock" 2>/dev/null || { echo "run-gate: could not take the gate lock" >&2; exit 75; }
+fi
+if [ -n "$(docker ps -q --filter name='^mgate$' 2>/dev/null)" ]; then rmdir "$lock" 2>/dev/null; echo "run-gate: an earlier gate's container is still running" >&2; exit 75; fi
+echo $$ > "$lock/pid"
+# The run's refs go with it (the worktree's HEAD keeps the commit while it is checked out).
+trap 'git -C "$repo" update-ref -d "refs/mac-gate/run/$sha" 2>/dev/null; git -C "$repo" update-ref -d "refs/mac-gate/base/$sha" 2>/dev/null; rm -rf "$lock"' EXIT
+[ -n "$base" ] && { git update-ref refs/remotes/origin/main "$base" || exit 75; }
 [ -d "$wt" ] || git worktree add -q --detach "$wt" "$sha" || exit 75
 cd "$wt" && git checkout -q --detach -f "$sha" && git clean -qfdx || exit 75
-img=manifold-gate:bun-$bunv
+# Bump recipe when the image's contents change, so the Mac rebuilds it (the tag used to carry only the bun version,
+# and a 2026-11-12 image with Debian's Node 20 failed every Angular typecheck). The gate needs what this box has:
+# Node >= 22 (Angular CLI), python3 (agent-runner's Hermes plugin suite, stdlib only), zstd (seed snapshots),
+# jq (infra ops scripts). The tests fake aws, so no awscli.
+recipe=2
+img=manifold-gate:bun-$bunv-r$recipe
 if ! docker image inspect "$img" >/dev/null 2>&1; then
   cat > "$HOME/mheavy/image/Dockerfile" <<EOF
 FROM oven/bun:$bunv
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git docker.io docker-cli iptables ca-certificates curl procps dash nodejs >/dev/null && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git docker.io docker-cli iptables ca-certificates curl procps dash python3 zstd jq xz-utils >/dev/null && rm -rf /var/lib/apt/lists/*
+COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:24-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && node --version && python3 --version && zstd --version && jq --version
 EOF
   docker build -q -t "$img" "$HOME/mheavy/image" >/dev/null || exit 75
 fi
 cat > "$wt/.mmac-inner.sh" <<'EOF'
 #!/bin/sh
+# The checkout arrives read-only at /mnt/gate-src and is copied to its own path in the container's filesystem
+# (lane mac-infra-tests, 2026-11-26): over Docker Desktop's bind mount every whole-tree read was several times
+# slower than on Linux — the infra suite took ~924s against ~395s — and node_modules was written through it too.
+# The common git dir stays bind-mounted at its recorded path, so the worktree's .git file still resolves.
+mkdir -p "$GATE_WT" && cp -a /mnt/gate-src/. "$GATE_WT"/ || exit 75
+cd "$GATE_WT" || exit 75
+# git refuses a tree owned by another user (the Mac's) until it is trusted, so trust it before asking git anything.
+git config --global --add safe.directory '*'
+[ "$(git rev-parse HEAD)" = "$GATE_SHA" ] || { echo "run-gate: the tree is $(git rev-parse HEAD), not $GATE_SHA" >&2; exit 75; }
 dockerd >/tmp/dockerd.log 2>&1 &
 i=0; until docker info >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 60 ] && { tail -20 /tmp/dockerd.log; exit 75; }; sleep 1; done
-git config --global --add safe.directory '*'
 bun install --frozen-lockfile --silent || exit 75
 exec bun run gate:merge
 EOF
 chmod +x "$wt/.mmac-inner.sh"
+# The worktree's .git names the common dir in its on-disk case (~/Code/manifold/.git), but macOS paths are
+# case-insensitive and the Linux container's are not: mount the common dir at exactly the path git recorded.
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 75
 # The inner script is untracked: keep it out of the gate's clean-tree check.
-ex="$(git rev-parse --git-common-dir)/info/exclude"; mkdir -p "$(dirname "$ex")"
+ex="$common/info/exclude"; mkdir -p "$(dirname "$ex")"
 grep -qx '.mmac-inner.sh' "$ex" 2>/dev/null || echo .mmac-inner.sh >> "$ex"
-docker run --rm --privileged \
-  -v "$repo:$repo" -v "$wt:$wt" -w "$wt" \
+docker run --rm --privileged --name mgate \
+  -v "$repo:$repo" -v "$common:$common" -v "$wt:/mnt/gate-src:ro" -w /mnt/gate-src -e GATE_WT="$wt" -e GATE_SHA="$sha" \
   -v mgate-docker:/var/lib/docker -v mgate-bun:/root/.bun/install/cache \
-  -e MANIFOLD_TEST_SHARDS="$shards" "$img" ./.mmac-inner.sh
+  -e MANIFOLD_TEST_SHARDS="$shards" ${deployed:+-e MANIFOLD_DEPLOYED_SHA="$deployed"} "$img" ./.mmac-inner.sh
+rc=$?
+# docker run's own failure (125: the daemon, or a container it could not start) is the Mac's, not the gate's.
+[ $rc -eq 125 ] && { echo "run-gate: docker run failed (rc 125)" >&2; exit 75; }
+exit $rc
 RUNNER
-ssh_ "bash ~/mheavy/run-gate.sh $sha $bunv ${MMAC_SHARDS:-6}"
+ssh_ "bash ~/mheavy/run-gate.sh '$sha' '$bunv' '$shards' '$deployed' '$base'"
 rc=$?
 [ $rc -eq 75 ] && { echo "mmac-gate: Mac setup failed" >&2; exit 75; }
+# ssh itself exits 255 when the connection times out or drops (ServerAliveInterval, a sleeping Mac, Tailscale
+# down) — the gate's own failure is 1. James 2026-11-24: treat that as "Mac unavailable", exactly like 75.
+[ $rc -eq 255 ] && { echo "mmac-gate: ssh to the Mac failed or timed out (rc 255); Mac unavailable" >&2; exit 75; }
 [ $rc -ne 0 ] && exit $rc
 
 common=$(cd "$wt" && cd "$(git rev-parse --git-common-dir)" && pwd)

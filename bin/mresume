@@ -11,7 +11,7 @@ sid=$(hc read "$old" --lines 400 2>/dev/null | grep -oE 'claude --dangerously-sk
 repo=$(dirname "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir)"); name=$(basename "$repo")
 conf="$HOME/.config/orchestrate/$name"; launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
 [ -n "$tab" ] && herdr-app do tab.close --id "$tab" --confirmed true >/dev/null 2>&1 || true
-cmd="cd $path && $launcher --dangerously-skip-permissions --resume $sid; exec bash -l"
+cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $path && $launcher --dangerously-skip-permissions --resume $sid; exec bash -l"
 # mtab finds (or remakes, if its last tab closed) the space and opens the tab without taking James's view.
 out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$path" "$cmd")
 term=$(jq -r '.terminal' <<<"$out"); printf '%s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$path" "$task" > "$rec"

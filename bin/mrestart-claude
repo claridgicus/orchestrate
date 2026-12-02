@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# mrestart-claude <terminal> <folder> <launcher> <note>: end the Claude in <terminal> (cwd <folder>) and
+# resume the same conversation (--continue), so it picks up config changes such as MCP servers
+# (James 2026-11-26: managers and the merge orchestrator started without Brainz). Refuses a working
+# session unless MRESTART_FORCE=1. Background processes the session started detached (setsid nohup
+# trains) keep running; its Monitor watches end and the resumed session re-arms them from its brief.
+set -euo pipefail
+t=${1:?terminal} dir=${2:?folder} launcher=${3:?launcher} note=${4:?note}
+st=$(mpane agents | awk -F'\t' -v t="$t" '$1==t {print $2}')
+# A terminal herdr lost track of (no status reported) is still restartable if it is live: that's one fix for it.
+[ -n "$st" ] || [ "$(hc get "$t" 2>/dev/null | jq -r '.state // empty')" = live ] || { echo "mrestart-claude: $t is not a live terminal" >&2; exit 1; }
+# herdr shows "working" while a session merely has Monitor watches running; mid-turn is "esc to interrupt".
+if mpane read "$t" | tail -8 | grep -q 'esc to interrupt' && [ "${MRESTART_FORCE:-0}" != 1 ]; then echo "busy: $t is mid-turn" >&2; exit 75; fi
+claude_in() { for p in $(pgrep -x claude); do [ "$(readlink /proc/$p/cwd 2>/dev/null)" = "$dir" ] && return 0; done; return 1; }
+mpane send "$t" "/exit"
+for _ in $(seq 1 30); do
+  claude_in || break
+  # With watches running, /exit asks "Exit and stop tasks / Move to background / Stay": stop them (the brief re-arms).
+  if mpane read "$t" | tail -12 | grep -q 'Exit and stop tasks'; then mpane keys "$t" 1; fi
+  sleep 1
+done
+claude_in && { echo "mrestart-claude: Claude in $t did not exit" >&2; exit 1; }
+sleep 1
+mpane send "$t" "export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; $launcher --dangerously-skip-permissions --continue \"$note\""
+echo "restarted $t"

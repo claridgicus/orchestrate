@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# mmerge start <repo-name>: start the repo's merge orchestrator (James 2026-11-26), one per repo, in its own
+# tab and folder (~/.cache/orchestrate/merge/<repo>/, never the parent checkout, so the orchestrator's
+# parent sync is not blocked by a second agent there). It is the only role that runs mtrain/mland and
+# pushes to main. Registry: ~/.cache/orchestrate/merge/<repo>/terminal.
+#   mmerge start <repo-name> | mmerge where <repo-name>
+set -euo pipefail
+skill=$(dirname "$(dirname "$(readlink -f "$0")")")
+verb=${1:?usage: mmerge start|where <repo-name>}; name=${2:?repo-name}
+dir="$HOME/.cache/orchestrate/merge/$name"; mkdir -p "$dir"
+case "$verb" in
+  where) cat "$dir/terminal" 2>/dev/null || { echo "no merge orchestrator for $name" >&2; exit 1; } ;;
+  start)
+    if [ -f "$dir/terminal" ] && mpane agents | awk -F'\t' -v t="$(cut -d' ' -f1 "$dir/terminal")" '$1==t {f=1} END {exit !f}'; then
+      echo "mmerge: already running in $(cut -d' ' -f1 "$dir/terminal")"; exit 0; fi
+    repo="$HOME/code/$name"; [ -d "$repo" ] || { echo "mmerge: no checkout $repo" >&2; exit 1; }
+    brief="$HOME/.config/orchestrate/$name/merge-prompt.md"; [ -f "$brief" ] || brief="$skill/merge-prompt.md"
+    sed -e "s|{{NAME}}|$name|g" -e "s|{{REPO}}|$repo|g" "$brief" > "$dir/brief.md"
+    launcher=${MMERGE_CLAUDE:-$( [ -f "$HOME/.config/orchestrate/$name/launcher" ] && head -1 "$HOME/.config/orchestrate/$name/launcher" || echo claude-proxy)}
+    f=~/.claude.json; [ -f "$f" ] && jq --arg p "$dir" '.projects[$p] = ((.projects[$p] // {}) + {hasTrustDialogAccepted: true})' "$f" > "$f.mmerge" && mv "$f.mmerge" "$f"
+  # Brainz (James 2026-11-26): these folders sit under ~, a git repo, so Claude Code reads ~'s project config, not
+  # the repo's. Pass the repo's Brainz servers explicitly.
+  mcpf="$HOME/.cache/orchestrate/mcp-$name.json"
+  jq --arg r "$repo" '{mcpServers: (.projects[$r].mcpServers // {} | with_entries(select(.key|startswith("brainz"))))}' ~/.claude.json > "$mcpf.tmp" && mv "$mcpf.tmp" "$mcpf"
+  launcher="$launcher --mcp-config $mcpf"
+    cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $dir && ${launcher} --dangerously-skip-permissions \"\$(cat $dir/brief.md)\"; exec bash -l"
+    out=$("$skill/bin/mtab" "$name" "$repo" "merge" "$dir" "$cmd")
+    t=$(jq -r '.terminal // empty' <<<"$out"); [ -n "$t" ] || { echo "mmerge: did not start: $out" >&2; exit 1; }
+    echo "$t $(jq -r '.tab' <<<"$out")" > "$dir/terminal"
+    "$skill/bin/mevent" send "$name" mmerge orch STATUS "merge orchestrator started in $t"
+    echo "$t" ;;
+  restart) # resume the merge orchestrator so it loads new config; refuses while it is working (MRESTART_FORCE=1 overrides)
+    read -r t _ < "$dir/terminal"
+    launcher=${MMERGE_CLAUDE:-$( [ -f "$HOME/.config/orchestrate/$name/launcher" ] && head -1 "$HOME/.config/orchestrate/$name/launcher" || echo claude-proxy)}
+    msg="Restarted (James 2026-11-26) so this session has Brainz. Re-read your brief (brief.md in this folder): it has new rules (shared tools change only through a lane; re-arming watches is silent). Re-arm your watches as the brief says, then carry on where you were."
+    if [ -f "$HOME/.config/orchestrate/$name/merge-prompt.md" ]; then msg="$msg Check any ship or landing still running the way your brief says and re-arm its watch."
+    else msg="$msg Check any train still running (pgrep -af mtrain, /tmp/train-*.log) and re-arm its watch."; fi
+    "$skill/bin/mrestart-claude" "$t" "$dir" "$launcher --mcp-config $HOME/.cache/orchestrate/mcp-$name.json" "$msg" ;;
+  *) echo "mmerge: unknown verb $verb" >&2; exit 2 ;;
+esac

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# mevent: the team's event bus (James 2026-11-26: orchestrator -> lane managers -> doers/testers/reviewers,
+# plus one merge orchestrator). Roles talk through this log, not by typing into each other's panes.
+# One append-only log per repo: ~/.cache/orchestrate/events/<repo>.log, one line per event:
+#   <ISO time> from=<who> to=<who> <KIND> <text>
+# Names: orch (the orchestrator), merge (the merge orchestrator), lead:<branch> (a lane's manager), all.
+#
+#   mevent send <repo> <from> <to> <KIND> <text…>   append one event (text is flattened to one line;
+#                                                    put long content in a file and send its path)
+#   mevent watch <repo> <me>                          stream events addressed to <me> or to all, forever
+#                                                    (run under Monitor; re-arm on expiry). It first
+#                                                    replays what arrived since this name's last watch
+#                                                    (a per-name cursor), so an expired or never re-armed
+#                                                    watch loses nothing. The newest watch for a name wins:
+#                                                    an older one still running for it exits.
+#   mevent unread <repo> <me>                         the events to <me> or all that no watch has delivered
+#                                                    yet (exit 0; nothing printed when none or no cursor)
+#   mevent tail <repo> [n] [who]                      the last n events (default 30), optionally only to/from <who>
+#
+# Cursors: ~/.cache/orchestrate/events/cursors/<repo>.<me> (a byte offset into the log, written after each
+# line is delivered). A name with no cursor starts at the end of the log, as before (no history flood).
+# 2026-11-27 (merge-watchdog): the orchestrator's watch expired while it sat in a question for 6 h, and
+# re-arming with `tail -n0` dropped the 05:00 main-red APPROVE-ME it had missed.
+#
+# Kinds in use: QUESTION ANSWER APPROVE-ME APPROVED QUEUED DROPPED LANDED LIVE STUCK STATUS HELD NOTE STALE.
+set -euo pipefail
+export LC_ALL=C   # byte offsets: ${#line} counts bytes, not characters
+d="$HOME/.cache/orchestrate/events"; mkdir -p "$d"
+verb=${1:?usage: mevent send|watch|unread|tail …}; shift
+
+# The events after byte <off> of <f> addressed to <me> or all.
+mine() { local f=$1 off=$2 me=$3; tail -c +$((off + 1)) "$f" | awk -v me="$me" 'index($0, " to=" me " ") || index($0, " to=all ")'; }
+
+case "$verb" in
+  send)
+    repo=${1:?repo}; from=${2:?from}; to=${3:?to}; kind=${4:?kind}; shift 4
+    text=$(printf '%s' "$*" | tr '\n\r\t' '   ')
+    f="$d/$repo.log"
+    { flock 9; printf '%s from=%s to=%s %s %s\n' "$(date -Is)" "$from" "$to" "$kind" "$text" >> "$f"; } 9>"$f.lock"
+    ;;
+  watch)
+    repo=${1:?repo}; me=${2:?me}; f="$d/$repo.log"; touch "$f"
+    mkdir -p "$d/cursors"; cur="$d/cursors/$repo.$me"
+    size=$(stat -c %s "$f")
+    # A cursor that isn't a plain offset inside the log (corrupt, or the log was replaced) starts at the end,
+    # as a new name does: replaying a whole log is a flood, not a recovery.
+    off=$(cat "$cur" 2>/dev/null || true)
+    [[ "$off" =~ ^[0-9]+$ ]] && [ "$off" -le "$size" ] || off=$size
+    # One watch per name: this one owns the cursor until a newer watch for the name takes it.
+    me_id="$$.$RANDOM.$(date +%s%N)"; printf '%s\n' "$me_id" > "$cur.owner.tmp.$$"; mv "$cur.owner.tmp.$$" "$cur.owner"
+    printf '%s\n' "$off" > "$cur.tmp.$$"; mv "$cur.tmp.$$" "$cur"
+    owns() { [ "$(cat "$cur.owner" 2>/dev/null)" = "$me_id" ]; }
+    # tail runs beside us, not in a pipeline, so we can end it: a killed or superseded watch leaves no tail.
+    exec 3< <(exec tail -c +$((off + 1)) -F "$f" 2>/dev/null); tpid=$!
+    trap 'kill "$tpid" 2>/dev/null' EXIT; trap 'exit 0' TERM INT HUP
+    partial=""
+    while :; do
+      if IFS= read -r -t 30 -u 3 line; then
+        line="$partial$line"; partial=""
+        owns || exit 0
+        off=$((off + ${#line} + 1))
+        case "$line" in *" to=$me "*|*" to=all "*) printf '%s\n' "$line" ;; esac
+        printf '%s\n' "$off" > "$cur.tmp.$$"; mv "$cur.tmp.$$" "$cur"
+      else
+        rc=$?; [ "$rc" -gt 128 ] || exit 0   # end of input (tail gone)
+        partial="$partial$line"               # a timeout keeps what it read of an unfinished line
+        owns || exit 0
+      fi
+    done
+    ;;
+  unread)
+    repo=${1:?repo}; me=${2:?me}; f="$d/$repo.log"; cur="$d/cursors/$repo.$me"; touch "$f"
+    [ -s "$cur" ] || exit 0
+    off=$(cat "$cur"); size=$(stat -c %s "$f")
+    [[ "$off" =~ ^[0-9]+$ ]] && [ "$off" -le "$size" ] || exit 0
+    mine "$f" "$off" "$me"
+    ;;
+  tail)
+    repo=${1:?repo}; n=${2:-30}; who=${3:-}; f="$d/$repo.log"; touch "$f"
+    if [ -n "$who" ]; then grep -E " (to|from)=$who " "$f" | tail -n "$n"; else tail -n "$n" "$f"; fi
+    ;;
+  *) echo "mevent: unknown verb $verb" >&2; exit 2 ;;
+esac

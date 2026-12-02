@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# mlead: one lane manager per lane (James 2026-11-26). The manager is a Claude in its own tab beside the
+# lane's doer. It owns the lane until it is live in production: it watches the doer, answers or escalates
+# its questions, gets the work tested and reviewed independently, asks the orchestrator for James's
+# approval and hands the branch to the merge orchestrator.
+# The manager runs on this box even for a Mac lane, in its own folder (not the worktree, so lane watchers
+# never mistake it for a doer): ~/.cache/orchestrate/leads/<repo>/<branch>/.
+# Registry: ~/.cache/orchestrate/leads/<branch>: "<manager terminal> <tab> <repo-name>".
+#
+#   mlead start <branch>          start a manager for a lane that mjob registered (lanes/<branch>)
+#   mlead start-all <repo-name>   start one for every open lane of the repo whose doer is still alive
+#   mlead ls [repo-name]          branch, manager terminal, doer terminal
+#   mlead close <branch>          end the manager and close its tab (after the lane is LIVE or abandoned)
+#   mlead restart <branch> | --all <repo-name>   resume managers on --continue so they load new config (skips working ones)
+set -euo pipefail
+skill=$(dirname "$(dirname "$(readlink -f "$0")")")
+c="$HOME/.cache/orchestrate"; reg="$c/leads"; mkdir -p "$reg"
+verb=${1:?usage: mlead start|start-all|ls|close …}; shift
+
+alive() { # <terminal>: the doer's terminal is still listed (local or mac/tN)
+  mpane agents 2>/dev/null | awk -F'\t' -v t="$1" '$1==t {f=1} END {exit !f}'
+}
+start() {
+  local branch=$1 rec term tab path task machine name repo dir prompt launcher cmd out mt
+  rec="$c/lanes/$branch"; [ -f "$rec" ] || { echo "mlead: no lane record for $branch" >&2; return 1; }
+  if [ -f "$reg/$branch" ]; then echo "mlead: $branch already has a manager ($(cut -d' ' -f1 "$reg/$branch"))" >&2; return 0; fi
+  read -r term tab path task machine < "$rec" || true
+  name=$(basename "$path"); name=${name%-"$branch"}
+  repo="$HOME/code/$name"; [ -d "$repo" ] || { echo "mlead: no parent checkout $repo" >&2; return 1; }
+  dir="$reg/$name/$branch"; mkdir -p "$dir"
+  prompt="$dir/brief.md"
+  sed -e "s|{{BRANCH}}|$branch|g" -e "s|{{TASK}}|$task|g" -e "s|{{DOER}}|$term|g" -e "s|{{PATH}}|$path|g" \
+      -e "s|{{REPO}}|$repo|g" -e "s|{{NAME}}|$name|g" -e "s|{{MACHINE}}|${machine:-this box}|g" \
+      <(cat "$skill/lead-prompt.md"; [ -f "$HOME/.config/orchestrate/$name/lead-extra.md" ] && { echo; cat "$HOME/.config/orchestrate/$name/lead-extra.md"; }) > "$prompt"
+  launcher=${MLEAD_CLAUDE:-$( [ -f "$HOME/.config/orchestrate/$name/launcher" ] && head -1 "$HOME/.config/orchestrate/$name/launcher" || echo claude-proxy)}
+  # New folders stop at "Do you trust this folder?": pre-trust the manager's folder.
+  f=~/.claude.json; [ -f "$f" ] && jq --arg p "$dir" '.projects[$p] = ((.projects[$p] // {}) + {hasTrustDialogAccepted: true})' "$f" > "$f.mlead" && mv "$f.mlead" "$f"
+  # Brainz (James 2026-11-26): these folders sit under ~, a git repo, so Claude Code reads ~'s project config, not
+  # the repo's. Pass the repo's Brainz servers explicitly.
+  mcpf="$HOME/.cache/orchestrate/mcp-$name.json"
+  jq --arg r "$repo" '{mcpServers: (.projects[$r].mcpServers // {} | with_entries(select(.key|startswith("brainz"))))}' ~/.claude.json > "$mcpf.tmp" && mv "$mcpf.tmp" "$mcpf"
+  launcher="$launcher --mcp-config $mcpf"
+  cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $dir && ${launcher} --dangerously-skip-permissions \"\$(cat $prompt)\"; exec bash -l"
+  out=$("$skill/bin/mtab" "$name" "$repo" "lead·$branch" "$dir" "$cmd")
+  mt=$(jq -r '.terminal // empty' <<<"$out")
+  [ -n "$mt" ] || { echo "mlead: herdr-app did not start the manager: $out" >&2; return 1; }
+  echo "$mt $(jq -r '.tab' <<<"$out") $name" > "$reg/$branch"
+  "$skill/bin/mevent" send "$name" mlead orch STATUS "lead:$branch started in $mt for doer $term (task $task)"
+  echo "$branch $mt $term"
+}
+case "$verb" in
+  start) start "${1:?branch}" ;;
+  start-all)
+    name=${1:?repo-name}
+    for rec in "$c"/lanes/*; do
+      branch=$(basename "$rec"); read -r term _ path _ _ < "$rec" || true
+      [ "$(basename "$path")" = "$name-$branch" ] || continue
+      [ -f "$reg/$branch" ] && continue
+      alive "$term" || continue
+      start "$branch" || echo "mlead: could not start $branch" >&2
+      sleep 2
+    done ;;
+  ls)
+    for f in "$reg"/*; do
+      [ -f "$f" ] || continue; read -r mt _ name < "$f"
+      [ -z "${1:-}" ] || [ "$name" = "$1" ] || continue
+      b=$(basename "$f"); printf '%s\t%s\t%s\n' "$b" "$mt" "$(cut -d' ' -f1 "$c/lanes/$b" 2>/dev/null)"
+    done ;;
+  restart) # mlead restart <branch>|--all <repo-name>: resume managers so they load new config (refuses working ones)
+    if [ "${1:-}" = --all ]; then
+      for f in "$reg"/*; do [ -f "$f" ] || continue; read -r _ _ n < "$f"; [ "$n" = "${2:?repo-name}" ] || continue
+        "$0" restart "$(basename "$f")" || true; done; exit 0; fi
+    b=${1:?branch}; [ -f "$reg/$b" ] || { echo "mlead: no manager for $b" >&2; exit 1; }
+    read -r mt _ name < "$reg/$b"
+    launcher=${MLEAD_CLAUDE:-$( [ -f "$HOME/.config/orchestrate/$name/launcher" ] && head -1 "$HOME/.config/orchestrate/$name/launcher" || echo claude-proxy)}
+    out=$("$skill/bin/mrestart-claude" "$mt" "$reg/$name/$b" "$launcher --mcp-config $HOME/.cache/orchestrate/mcp-$name.json" "Restarted (James 2026-11-26) so this session has Brainz. Re-read your brief (brief.md in this folder): it has new rules (shared tools change only through a lane; re-arming watches is silent). Re-arm your watches as the brief says, then carry on where you were." 2>&1) && echo "$b: $out" || echo "$b: $out" >&2 ;;
+  close)
+    b=${1:?branch}; [ -f "$reg/$b" ] || { echo "mlead: no manager for $b" >&2; exit 1; }
+    read -r mt tab name < "$reg/$b"
+    hc kill "$mt" >/dev/null 2>&1 || true
+    herdr-app do tab.close --id "$tab" --confirmed true >/dev/null 2>&1 || echo "mlead: tab $tab still needs closing" >&2
+    rm -f "$reg/$b"
+    "$skill/bin/mevent" send "$name" mlead orch STATUS "lead:$b closed" ;;
+  *) echo "mlead: unknown verb $verb" >&2; exit 2 ;;
+esac

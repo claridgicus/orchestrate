@@ -1,7 +1,10 @@
 """Real Git regression tests; only pane/compute tools are faked, all remotes are local."""
 import fcntl
 import json
+import base64
 import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,6 +29,10 @@ class HygieneTest(unittest.TestCase):
                     'PATH': f'{self.fake}:{BIN}:/usr/bin:/bin',
                     'ORCHESTRATE_OWNER': 't0', 'MTRAIN_GATE_LOCAL': '1',
                     'MTRAIN_NO_REVIEW': '0'}
+        # The deployed-commit resolution reads these; the developer's own must not leak into a test.
+        for name in ('GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_REPOSITORY', 'MANIFOLD_DEPLOYED_SHA', 'MREMOTE_FLEET',
+                     'MREMOTE_REV', 'MREMOTE_HISTORY'):
+            self.env.pop(name, None)
         self.script('mpane', '#!/bin/sh\nprintf "%s\\n" "$MOCK_AGENTS"\n')
         self.script('hc', '#!/bin/sh\necho called >> "$HOME/closed"\n')
         self.script('herdr-app', '#!/bin/sh\necho called >> "$HOME/closed"\n')
@@ -313,6 +320,198 @@ git -C "$1" commit --allow-empty -m 'changed during review' >/dev/null
         self.call('git', 'clone', '-b', 'main', str(self.remote), str(other))
         self.call(BIN / 'mtrain', wt, other, ok=False)
         self.assertEqual(list(self.root.glob('repo-train-*')), [])
+
+
+    # The merge gate's N-1 step (James 2026-12-01): mtrain hands the gate the deployed commit, or stops the train.
+    FAKE_READER = """export const githubApi = (repo: string, token: string) => ({ repo, token });
+export const deployRuns = (api: unknown) => api;
+export const githubJobLog = (repo: string, token: string) => ({ repo, token });
+export const liveReleasesBefore = async (_api: unknown, _runs: unknown, _own: unknown, _log: unknown) => [process.env["FAKE_DEPLOYED"]!];
+"""
+
+    def n1_lane(self, reader):
+        wt = self.root / 'n1'
+        self.git('worktree', 'add', '-b', 'n1', str(wt), 'origin/main')
+        (wt / 'scripts').mkdir()
+        (wt / 'scripts/migration-n1.ts').write_text('// the N-1 step\n')
+        if reader is not None:
+            (wt / 'infra/alchemy/src').mkdir(parents=True)
+            (wt / 'infra/alchemy/src/deploy-target.ts').write_text(reader)
+        self.git('add', '.', path=wt)
+        self.git('commit', '-m', 'n1', path=wt)
+        return wt
+
+    def gate_recording_env(self):
+        self.env['MTRAIN_GATE_CMD'] = str(self.fake / 'gate')
+        self.script('gate', '#!/bin/sh\necho "deployed=${MANIFOLD_DEPLOYED_SHA:-}" > "$HOME/gate-env"\n')
+
+    def test_train_without_n1_step_hands_no_deployed_commit(self):
+        self.gate_recording_env()
+        self.call(BIN / 'mtrain', self.lane())
+        self.assertEqual((self.home / 'gate-env').read_text(), 'deployed=\n')
+
+    def test_train_with_n1_step_and_no_reader_stops_before_the_gate(self):
+        self.gate_recording_env()
+        p = self.call(BIN / 'mtrain', self.n1_lane(None), ok=False)
+        self.assertIn('cannot be resolved', p.stderr)
+        self.assertFalse((self.home / 'gate-env').exists())
+        self.assertEqual(self.git('rev-parse', 'origin/main').stdout.strip(), self.base)
+
+    def test_train_with_n1_step_and_no_token_stops_before_the_gate(self):
+        self.gate_recording_env()
+        self.script('gh', '#!/bin/sh\nexit 1\n')
+        p = self.call(BIN / 'mtrain', self.n1_lane(self.FAKE_READER), ok=False)
+        self.assertIn('no GH_TOKEN', p.stderr)
+        self.assertFalse((self.home / 'gate-env').exists())
+
+    def test_train_with_n1_step_hands_the_gate_the_readers_answer(self):
+        self.gate_recording_env()
+        bun = shutil.which('bun')
+        if bun is None:
+            self.skipTest('bun is not installed')
+        self.env.update({'GH_TOKEN': 't', 'GITHUB_REPOSITORY': 'o/r', 'FAKE_DEPLOYED': self.base,
+                         'PATH': self.env['PATH'] + ':' + os.path.dirname(bun)})
+        self.call(BIN / 'mtrain', self.n1_lane(self.FAKE_READER))
+        self.assertEqual((self.home / 'gate-env').read_text(), f'deployed={self.base}\n')
+
+    def test_train_with_n1_step_refuses_a_deployed_commit_it_cannot_have(self):
+        self.gate_recording_env()
+        self.env['MANIFOLD_DEPLOYED_SHA'] = 'f' * 40
+        p = self.call(BIN / 'mtrain', self.n1_lane(None), ok=False)
+        self.assertIn('cannot fetch', p.stderr)
+        self.assertFalse((self.home / 'gate-env').exists())
+
+    def test_mremote_refuses_a_gate_whose_deployed_commit_cannot_be_resolved(self):
+        wt = self.n1_lane(None)
+        self.env.update({'MREMOTE_HISTORY': '1', 'MREMOTE_REV': 'HEAD'})
+        (self.home / '.config/orchestrate').mkdir(parents=True)
+        (self.home / '.config/orchestrate/mremote.env').write_text('')
+        self.script('aws', '#!/bin/sh\necho i-1\n')
+        self.script('flock', '#!/bin/sh\nexit 0\n')
+        p = subprocess.run([str(BIN / 'mremote'), '--', 'true'], cwd=wt, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("N-1 step and the deployed commit cannot be resolved", p.stderr)
+
+
+    # mremote's success path, against a stubbed AWS: what it uploads and the script it sends the instance.
+    def fake_aws(self):
+        bucket = self.root / 'bucket'
+        bucket.mkdir()
+        (self.home / '.config/orchestrate').mkdir(parents=True)
+        (self.home / '.config/orchestrate/mremote.env').write_text('MREMOTE_BUCKET=b\nMREMOTE_PROFILE_NAME=p\nMREMOTE_SG=sg\n')
+        self.script('aws', f"""#!/bin/bash
+args="$*"
+case "$args" in
+  *"ec2 describe-instances"*"--instance-ids"*) echo running ;;
+  *"ec2 describe-instances"*) printf 'i-1\\trunning\\t1\\t%s\\t2026-01-01T00:00:00Z\\n' "$MOCK_LANE" ;;
+  *"describe-instance-information"*) echo Online ;;
+  *"s3api head-object"*) exit 1 ;;
+  *"s3 cp"*)
+    pos=(); while [ $# -gt 0 ]; do case "$1" in --profile|--region) shift 2 ;; --*|s3|cp) shift ;; *) pos+=("$1"); shift ;; esac; done
+    src=${{pos[0]}}; dst=${{pos[1]}}
+    [ "$dst" = - ] && exit 0
+    case "$src" in s3://*) src="{bucket}/${{src#s3://b/}}" ;; esac
+    case "$dst" in s3://*) dst="{bucket}/${{dst#s3://b/}}" ;; esac
+    mkdir -p "$(dirname "$dst")"; cp "$src" "$dst" ;;
+  *"send-command"*)
+    while [ $# -gt 0 ]; do [ "$1" = --parameters ] && printf '%s' "$2" > "{bucket}/params.json"; shift; done; echo cmd-1 ;;
+  *"get-command-invocation"*"ResponseCode"*) echo 0 ;;
+  *"get-command-invocation"*) echo Success ;;
+  *) : ;;
+esac
+""")
+        return bucket
+
+    def remote_work_script(self, bucket):
+        command = json.loads((bucket / 'params.json').read_text())['commands'][0]
+        run = base64.b64decode(re.search(r'echo (\S+) \| base64 -d', command).group(1)).decode()
+        work = base64.b64decode(re.search(r'echo (\S+) \| base64 -d > /tmp/mremote-work.sh', run).group(1)).decode()
+        self.call('bash', '-n', '-c', work)
+        return work
+
+    def mremote(self, wt, **env):
+        self.env.update({'MOCK_LANE': wt.name, 'MREMOTE_HISTORY': '1', 'MREMOTE_REV': 'HEAD', **env})
+        state = self.home / '.cache/orchestrate/remote'
+        state.mkdir(parents=True, exist_ok=True)
+        (state / f'{wt.name}.id').write_text('i-1\n')  # the lane's own (stubbed) instance
+        return subprocess.run([str(BIN / 'mremote'), '--', 'true'], cwd=wt, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def test_mremote_ships_the_deployed_commit_and_exports_it(self):
+        bucket = self.fake_aws()
+        wt = self.n1_lane(None)
+        p = self.mremote(wt, MANIFOLD_DEPLOYED_SHA=self.base)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        work = self.remote_work_script(bucket)
+        self.assertIn(f'export MANIFOLD_DEPLOYED_SHA={self.base}', work)
+        packs = list((bucket / 'bundles').glob('*-deployed-*.pack'))
+        bundles = list((bucket / 'bundles').glob('*.bundle'))
+        self.assertEqual((len(packs), len(bundles)), (1, 1))
+        # What the instance does with them, run as shipped: the bundle fetched, then the generated block (the pack
+        # indexed, the commit grafted shallow and checked whole, the variable exported).
+        inst = self.root / 'instance'
+        self.call('git', 'init', '-q', str(inst))
+        self.call('git', '-C', inst, 'fetch', '-q', bundles[0], f'+refs/mremote/{wt.name}/head:refs/mremote/head')
+        block = work[work.index('aws s3 cp --quiet s3://b/bundles/'):work.index('bun install --silent')]
+        out = self.call('bash', '-c', 'set -o pipefail\n' + block + 'echo "deployed=$MANIFOLD_DEPLOYED_SHA"', cwd=inst).stdout
+        self.assertIn(f'deployed={self.base}', out)
+        self.assertEqual((inst / '.git/shallow').read_text(), self.base + '\n')
+        self.assertEqual(self.call('git', '-C', inst, 'rev-parse', f'refs/mremote/deployed/{self.base}').stdout.strip(), self.base)
+        self.assertEqual(self.call('git', '-C', inst, 'show', f'{self.base}:base').stdout, 'base\n')
+
+    def test_mremote_gate_without_n1_step_ships_and_exports_nothing(self):
+        bucket = self.fake_aws()
+        wt = self.lane()
+        p = self.mremote(wt)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn('MANIFOLD_DEPLOYED_SHA', self.remote_work_script(bucket))
+        self.assertEqual(list((bucket / 'bundles').glob('*-deployed-*.pack')), [])
+
+
+    # mmac-gate (the default gate path): the deployed commits pushed to the Mac and passed into the gate's container.
+    def fake_mac(self):
+        mac = self.root / 'mac.git'
+        self.call('git', 'init', '--bare', '-q', str(mac))
+        calls = self.root / 'ssh-calls'
+        calls.mkdir()
+        # git push over ssh:// lands in the local bare repo; every other ssh call is recorded (stdin too).
+        self.script('fake-git-ssh', f'#!/bin/sh\nshift\nexec git-receive-pack {mac}\n')
+        self.env['GIT_SSH_COMMAND'] = str(self.fake / 'fake-git-ssh')
+        self.script('ssh', f"""#!/bin/bash
+cmd="${{@: -1}}"
+n=$(ls {calls} | wc -l); printf '%s' "$cmd" > {calls}/$n.cmd
+case "$cmd" in
+  *"df -g"*) echo 100 ;;
+  *"cat > ~/mheavy/run-gate.sh"*) cat > {calls}/run-gate.sh ;;
+  *) : ;;
+esac
+""")
+        return mac, calls
+
+    def test_mmac_gate_pushes_and_passes_the_deployed_commit(self):
+        mac, calls = self.fake_mac()
+        wt = self.lane()
+        self.env['MANIFOLD_DEPLOYED_SHA'] = self.base
+        self.call(BIN / 'mmac-gate', wt)
+        self.assertEqual(self.call('git', '-C', mac, 'rev-parse', f'refs/mac-gate/deployed/{self.base}').stdout.strip(), self.base)
+        runner = (calls / 'run-gate.sh').read_text()
+        self.call('bash', '-n', '-c', runner)
+        self.assertIn('${deployed:+-e MANIFOLD_DEPLOYED_SHA="$deployed"}', runner)
+        run = [c.read_text() for c in calls.glob('*.cmd') if 'run-gate.sh' in c.read_text() and 'cat >' not in c.read_text()]
+        self.assertEqual(len(run), 1)
+        self.assertTrue(run[0].endswith(f"'{self.base}'"), run[0])
+
+    def test_mmac_gate_without_deployed_commit_passes_none(self):
+        mac, calls = self.fake_mac()
+        self.call(BIN / 'mmac-gate', self.lane())
+        self.assertEqual(self.call('git', '-C', mac, 'for-each-ref', 'refs/mac-gate/').stdout, '')
+        run = [c.read_text() for c in calls.glob('*.cmd') if 'run-gate.sh' in c.read_text() and 'cat >' not in c.read_text()]
+        self.assertTrue(run[0].endswith("''"), run[0])
+
+    def test_mmac_gate_refuses_a_malformed_deployed_commit(self):
+        self.fake_mac()
+        self.env['MANIFOLD_DEPLOYED_SHA'] = 'main; rm -rf ~'
+        p = self.call(BIN / 'mmac-gate', self.lane(), ok=False)
+        self.assertEqual(p.returncode, 2, p.stderr)
 
 
 if __name__ == '__main__':

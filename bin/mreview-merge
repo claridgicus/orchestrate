@@ -7,7 +7,12 @@ b=${1:?branch}; cd "${MREVIEW_WT:-$HOME/code/manifold-review}" || exit 2
 export MANIFOLD_PRECOMMIT=light
 git fetch -q origin "$b" || { echo "MISSING $b"; exit 3; }
 git merge-base --is-ancestor FETCH_HEAD HEAD && { echo "ALREADY $b"; exit 0; }
-git merge -q --no-ff -m "review: merge $b" FETCH_HEAD >/dev/null 2>&1 && { echo "MERGED $b"; exit 0; }
+# A branch whose commits carry James's limits approval passes it to the merge commit, or the
+# commit-msg hook (lint:limits) refuses the merge; the trailer is copied, never invented.
+msg=(-m "review: merge $b")
+t=$(git log "origin/main..FETCH_HEAD" --format=%B | grep -m1 '^Limits-Approved-By:')
+[ -n "$t" ] && msg+=(-m "$t")
+git merge -q --no-ff "${msg[@]}" FETCH_HEAD >/dev/null 2>&1 && { echo "MERGED $b"; exit 0; }
 u=$(git diff --name-only --diff-filter=U)
 if [ "$u" = ".impeccable/config.json" ] && python3 - <<'PY'
 import json,re,sys

@@ -11,6 +11,11 @@
 #   ORCH_HEAVY_CPUS overrides the block for whatever slot is taken.
 case "${1:-}" in -h|--help|"") sed -n '2,/^[^#]/{/^#/s/^# \{0,1\}//p}' "$0"; echo "See also: mhost --status (the Mac), MHOST=0|1, MHEAVY_LANDING=1."; exit 0 ;; esac
 dir="$HOME/.cache/manifold-heavy"; mkdir -p "$dir"
+# Image builds (James 2026-11-24): dockerd's own BuildKit ignores taskset, so a build command runs through
+# mbuild-pin, which pins the capped `heavy-builder` buildx builder to whatever block this slot gets.
+if [[ "$*" =~ (^|[\ /])(stack\ (up|dev|build|create|run|watch)|docker\ (build|buildx\ (build|bake))|compose\ (up|build|create|run|watch))(\ |$) ]]; then
+  set -- "$(dirname "$(realpath "$0")")/mbuild-pin" "$@"
+fi
 if [ "${MHEAVY_LANDING:-0}" = 1 ]; then
   exec 9>"$dir/landing"
   # James 2026-11-12: other repos' gates hold this lock for 15+ min. A manifold LANE (not mtrain's own
@@ -26,6 +31,46 @@ if [ "${MHEAVY_LANDING:-0}" = 1 ]; then
   fi
   exec taskset -c "${ORCH_HEAVY_CPUS:-24-31}" env MANIFOLD_TEST_SHARDS=4 "$@"
 fi
+# Lane ready checks (James 2026-11-24): mready's typecheck and docs:check run IN the lane, before JOB READY, so
+# their errors stop sinking trains. MHEAVY_READY_CHECK=1 lets exactly those through the no-tests-in-lanes rule
+# below (a typecheck/tsc/tsgo/docs:check command, or one of mready's own mready-*.sh check scripts: its
+# typecheck and, since James 2026-11-26, mready-tests.sh, the lane's changed-file tests only) and pins
+# them to a worker block (MREADY_CPUS overrides), or, when neither is free at once, to the Mac (mmac-ready).
+if [ "${MHEAVY_READY_CHECK:-0}" = 1 ] && [ "${MHEAVY_LANDING:-0}" != 1 ]; then
+  if [[ "$*" =~ (typecheck|(^|[\ /])tsc(\ |$)|tsgo|docs:check|mready-tests\.sh|mready-[a-z-]+\.sh) ]]; then
+    # Either worker block (8-15 slot0, 16-23 slot1), whichever frees first (2026-11-24: one block queued 19 lanes).
+    w=0
+    while :; do
+      exec 9>"$dir/slot0"; if flock -n 9; then exec taskset -c "${MREADY_CPUS:-8-15}" env MANIFOLD_TEST_SHARDS=4 "$@"; fi
+      # Dota owns 16-23 while it runs (dota.running).
+      exec 9>"$dir/slot1"; if [ ! -e "$dir/dota.running" ] && flock -n 9; then exec taskset -c "${MREADY_CPUS:-16-23}" env MANIFOLD_TEST_SHARDS=4 "$@"; fi
+      exec 9>&-
+      # Neither block free: the Mac (James 2026-11-24 "yep use the mac"), at most MMAC_READY_SLOTS (3) ready
+      # checks there at once (locks mac-ready0..2 here). mmac-ready runs it on the lane's exact tree through
+      # mhost and copies its logs back; 75 = Mac unavailable, so release the slot and keep queueing here.
+      # Not from a lane running ON the Mac (ORCH_LANE_HOST), never with MMAC_READY=0.
+      if [ ! -e "$dir/mac-gate.running" ] && [ "${MMAC_READY:-1}" != 0 ] && [ "${mac_off:-0}" != 1 ] && [ -z "${ORCH_LANE_HOST:-}" ] && command -v mmac-ready >/dev/null; then
+        for m in $(seq 0 $(( ${MMAC_READY_SLOTS:-3} - 1 ))); do
+          exec 7>"$dir/mac-ready$m"; flock -n 7 || { exec 7>&-; continue; }
+          mmac-ready "$@" 7>&- 9>&- & mp=$!
+          trap 'kill -TERM $mp 2>/dev/null; wait $mp 2>/dev/null; exit 143' TERM INT HUP
+          wait $mp; rc=$?
+          trap - TERM INT HUP
+          exec 7>&-
+          # 76: the Mac's result was untrusted (module resolution); this check stays local from now on.
+          [ $rc = 76 ] && { mac_off=1; echo "mheavy: Mac result untrusted (module/file resolution); queueing this check for a local block" >&2; break; }
+          [ $rc != 75 ] && exit $rc
+          [ "${mac_said:-0}" = 1 ] || { echo "mheavy: Mac unavailable for the ready check ($(cat "$HOME/.cache/orchestrate/hosts/lane-$(basename "$(git rev-parse --show-toplevel 2>/dev/null)").why" 2>/dev/null || echo no reason recorded)); queueing for a local block" >&2; mac_said=1; }
+          break
+        done
+      fi
+      [ $((w % 60)) = 0 ] && [ "$w" -gt 0 ] && echo "mheavy: ready check queued ${w}s for a worker block" >&2
+      sleep 5; w=$((w + 5))
+    done
+  fi
+  echo "mheavy: MHEAVY_READY_CHECK=1 admits only typecheck, docs:check and mready's check scripts (mready-typecheck.sh, mready-tests.sh); '$*' is not one" >&2
+  exit 78
+fi
 # No tests in lanes (James 2026-11-10): a manifold lane worktree doesn't run tests, lint, typecheck or
 # coverage; the merge gate (mtrain, MHEAVY_LANDING=1) runs them. Commits (the light hook), docs:generate,
 # installs, stack bring-ups and demo recordings still run. Off with ~/.cache/orchestrate/lanes-test-locally.
@@ -38,6 +83,15 @@ lane_check_refused() {
   local a=("$@")
   while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ] || [[ "${a[0]:-}" =~ ^[A-Z_]+= ]]; do a=("${a[@]:1}"); done
   local s="${a[*]}"
+  # James 2026-11-26: lanes run the tests for exactly the files they changed. `bun test` naming only explicit
+  # *.test/*.spec files (no bare suite, no directory) is allowed; whole suites stay refused.
+  if [ "${a[0]:-}" = bun ] && [ "${a[1]:-}" = test ]; then
+    local x files=0 other=0
+    for x in "${a[@]:2}"; do
+      case "$x" in --*|-t) ;; *.test.ts|*.test.tsx|*.spec.ts|*.test.mts) files=$((files+1)) ;; *) [[ "$x" =~ ^[0-9]+$ ]] || other=$((other+1)) ;; esac
+    done
+    [ $files -gt 0 ] && [ $other -eq 0 ] && return 1
+  fi
   [[ "$s" =~ (^|[\ /;\(\&])(bun\ test|bun\ run\ (test|lint|typecheck|check|test:[a-z:-]+)|bunx\ (tsc|tsgo|vitest)|tsc\ |scripts/coverage-gate\.ts|e2e/run\.sh) ]]
 }
 if [ "${MHEAVY_LANDING:-0}" != 1 ] && lane_check_refused "$@"; then
@@ -153,7 +207,7 @@ host_eligible() {
   if [[ "$s" =~ $builds ]]; then export MHOST_SYNC_BACK=1; return 0; fi
   [[ "$s" =~ $allow ]]
 }
-onhost=0; [ "${MHEAVY_LANDING:-0}" != 1 ] && host_eligible "$@" && onhost=1
+onhost=0; [ "${MHEAVY_LANDING:-0}" != 1 ] && [ ! -e "$HOME/.cache/manifold-heavy/mac-gate.running" ] && host_eligible "$@" && onhost=1  # 2026-11-26: no lane checks on the Mac while a landing gate runs there
 [ "$onhost" = 1 ] || unset MHOST_SCRIPT MHOST_LOCAL_INSTALL MHOST_SYNC_BACK
 if [ "$onhost" = 1 ] && [ "${MHOST_LOCAL_INSTALL:-0}" = 1 ]; then
   ( cd "$(git rev-parse --show-toplevel)" || exit 0
@@ -264,11 +318,12 @@ while :; do
     fi
   fi
   # The whole-repo typecheck (which lanes now run before JOB READY) gets the same after 5 min.
-  if [ "$waited" -ge 300 ] && [[ "$*" =~ bun\ run\ typecheck ]] && [[ "$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")" == manifold-* ]]; then
+  # Never onto 24-31 while a train runs (2026-11-26: lanes there pushed gate load to 150+ and timed CPU-bound tests out).
+  if train_idle && [ "$waited" -ge 300 ] && [[ "$*" =~ bun\ run\ typecheck ]] && [[ "$(basename "$(git rev-parse --show-toplevel 2>/dev/null)")" == manifold-* ]]; then
     echo "mheavy: no slot for ${waited}s; running the typecheck on 24-31" >&2
     exec taskset -c 24-31 env MANIFOLD_TEST_SHARDS=4 "$@"
   fi
-  if [ "$waited" -ge 60 ] && manifold_short "$@"; then
+  if train_idle && [ "$waited" -ge 60 ] && manifold_short "$@"; then
     echo "mheavy: no slot for ${waited}s; running this short manifold check on 24-31" >&2
     exec taskset -c 24-31 env MANIFOLD_TEST_SHARDS=4 "$@"
   fi

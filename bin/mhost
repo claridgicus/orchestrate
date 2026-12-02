@@ -25,7 +25,7 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=15 -o Serve
   -o ControlMaster=auto -o "ControlPath=$st/ssh-%C" -o ControlPersist=10m)
 # Every ssh/git-push drops the lock fds (5 push, 6 lane, 9 slot): ssh forks a ControlPersist master that
 # lives 10 min, and it must not keep a host slot locked after the job ends. rssh <timeout|0> <args…>
-rssh() { local t=$1; shift; timeout "$t" "${SSH[@]}" "$@" 5>&- 6>&- 9>&-; }
+rssh() { local t=$1; shift; timeout "$t" "${SSH[@]}" "$@" 5>&- 6>&- 7>&- 9>&-; }
 
 # Remote PATH: the host's own toolchains (Homebrew, bun, cargo, nvm's newest node).
 RPATH='export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; n=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1); [ -n "$n" ] && export PATH="$n:$PATH"'
@@ -113,10 +113,15 @@ gc_space() { # <name> <target>: below 40 GB free, drop least-recently-used lane 
   exec 4>"$st/$name.gcspace"; flock -n 4 || return 0
   # Over 12 lane copies, or under 40 GB free: oldest first (headless 2026-11-12: copies re-synced as fast as they were evicted).
   for k in $(rssh 30 -n "$target" 'cd ~/mhost/lanes 2>/dev/null || exit 0; n=$(ls | wc -l); f=$(df -Pk "$HOME" | awk "NR==2{print int(\$4/1048576)}"); if [ "$f" -lt 40 ]; then ls -t -r; elif [ "$n" -gt 12 ]; then ls -t -r | head -n $((n - 12)); fi'); do
-    ( exec 7>>"$st/lane-$k.lock"; flock -n 7 ) 2>/dev/null || continue     # a job is using it
+    # Hold the lane's lock for the whole eviction, not just a probe (2026-11-24: a ready check started while
+    # an eviction was still deleting node_modules, skipped the install on the unchanged lockfile and failed
+    # with "unable to resolve effect/unstable/httpapi"). And move the copy aside first (atomic), so a run
+    # after a timed-out eviction never sees a half-deleted tree: it finds no copy and makes a fresh one.
+    exec 7>>"$st/lane-$k.lock"; flock -n 7 || { exec 7>&-; continue; }     # a job is using it
     rssh 300 -n "$target" "$RPATH; f=\$(df -Pk \$HOME | awk 'NR==2{print int(\$4/1048576)}'); n=\$(ls ~/mhost/lanes | wc -l); [ \$f -ge 60 ] && [ \$n -le 12 ] && exit 3
-      w=~/mhost/lanes/$k; g=\$(cat \$w/.mhost-repo 2>/dev/null); rm -rf \$w ~/mhost/tmp/$k.*; [ -n \"\$g\" ] && git --git-dir=\$g worktree prune; exit 0"
-    [ $? = 3 ] && break
+      [ -n \"\$ZSH_VERSION\" ] && setopt nonomatch; w=~/mhost/lanes/$k; g=\$(cat \$w/.mhost-repo 2>/dev/null); d=~/mhost/tmp/evict.$k.\$\$; mkdir -p ~/mhost/tmp; mv \$w \$d 2>/dev/null; rm -f ~/mhost/tmp/$k.*; [ -n \"\$g\" ] && git --git-dir=\$g worktree prune; rm -rf \$d ~/mhost/tmp/evict.*; exit 0"
+    r=$?; exec 7>&-
+    [ $r = 3 ] && break
     log "gc: evicted lane copy $k from $name (disk)"
   done
 }

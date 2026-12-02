@@ -53,6 +53,8 @@ api "$base?status=new" | jq -c '.items[]?' | while read -r r; do
   if [ ! -s "$state/$id.task" ]; then echo "NEEDS-TASK $id $kind $brief"; continue; fi
   task=$(tr -d '\n' < "$state/$id.task")
   ( cd "$repo" && mjob "$task" "$branch" >/dev/null 2>&1 ) || true
+  # James 2026-11-26: every lane gets its own lane manager.
+  [ -f "$HOME/.cache/orchestrate/lanes/$branch" ] && { mlead start "$branch" >/dev/null 2>&1 || true; }
   term=$(awk '{print $1}' "$HOME/.cache/orchestrate/lanes/$branch" 2>/dev/null || true)
   if [ -n "$term" ]; then
     hc wait "$term" --timeout 90 >/dev/null 2>&1 || true

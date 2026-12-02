@@ -13,10 +13,15 @@
 #   QUEUED  <branch>        a background job of the lane has waited 10+ min for an mheavy slot
 #   LONG    <branch>        the lane has been busy on a background job 60+ min at the same HEAD
 # Each event is printed once per (branch, state, sha); state persists in ~/.cache/orchestrate/watch/.
-once=0; prefix=manifold-
-while [ $# -gt 0 ]; do case $1 in --once) once=1; shift;; --repo-prefix) prefix=$2; shift 2;; *) shift;; esac; done
+# --branch <b> (James 2026-11-26, lane managers): watch only that lane, with its own event state, so a
+# lane manager sees every event of its lane. Without --branch, lanes that have a manager
+# (~/.cache/orchestrate/leads/<branch>) are skipped: their manager owns them, not the orchestrator.
+once=0; prefix=manifold-; only=""
+while [ $# -gt 0 ]; do case $1 in --once) once=1; shift;; --repo-prefix) prefix=$2; shift 2;; --branch) only=$2; shift 2;; *) shift;; esac; done
 self=${HERDR_PANE_ID:-}
-st="$HOME/.cache/orchestrate/watch"; rd="$HOME/.cache/orchestrate/ready"; mkdir -p "$st" "$rd"
+st="$HOME/.cache/orchestrate/watch"; rd="$HOME/.cache/orchestrate/ready"; leads="$HOME/.cache/orchestrate/leads"
+[ -n "$only" ] && st="$HOME/.cache/orchestrate/watch-lead/$only"
+mkdir -p "$st" "$rd"
 announce() { # <key> <line>: print once per key
   local f="$st/$(printf '%s' "$1" | tr '/ ' '__')"
   [ -f "$f" ] && return 0
@@ -37,6 +42,7 @@ while :; do
   mpane agents | awk -F'\t' -v self="$self" '$1 != self' |
   while IFS=$'\t' read -r pane status cwd; do
     case "$(basename "$cwd")" in "$prefix"*) ;; *) continue ;; esac
+    if [ -n "$only" ]; then case "$(basename "$cwd")" in *"-$only") ;; *) continue ;; esac; fi
     rhost=""; case "$pane" in */*) rhost=${pane%%/*} ;; esac
     if [ -n "$rhost" ]; then
       snap=$(lane_remote "$rhost" "$cwd") || continue
@@ -52,6 +58,8 @@ while :; do
       dirty=$(git -C "$cwd" status --porcelain 2>/dev/null | grep -vc '^??')
     fi
     case "$branch" in main|master|integrate) continue ;; esac
+    if [ -n "$only" ]; then [ "$branch" = "$only" ] || continue
+    else [ -f "$leads/$branch" ] && continue; fi
     # A branch whose every commit is already on main (landed, possibly as a cherry-pick) is done: skip it.
     # …but a lane with no commits of its own yet (just started) is not landed: never skip that one, or
     # its rate-limit stalls go unseen (two lanes sat 12 h on a 429 on 2026-11-06).

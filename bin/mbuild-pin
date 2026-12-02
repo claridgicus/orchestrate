@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# mbuild-pin <cmd…>: run an image-building command (./stack up/dev/build, docker compose build,
+# docker build/buildx) on the capped `heavy-builder` buildx builder, its BuildKit container pinned to
+# the core block this process was given (James 2026-11-24: the review stack's ~10 parallel `ng build`s
+# ran in dockerd's own BuildKit on every core, 0-7 included). mheavy prefixes build commands with this,
+# after taking a slot, so the build lands on the same 8-core block as the slot it holds.
+#   heavy-builder: docker-container driver, cpuset 24-31 by default (also the machine's default builder,
+#   `docker buildx use --global`), default-load=true (images land in `docker images`),
+#   ~/.docker/buildkit/heavy-builder.toml: max-parallelism 3, cache GC at 30GB / 60GB free.
+# Two builds at once on different blocks share the builder; the last pin wins, so both stay on one block.
+# MBUILD_PIN=0 leaves the builder alone.
+set -u
+name=heavy-builder ctr=buildx_buildkit_heavy-builder0 cfg="$HOME/.docker/buildkit/heavy-builder.toml"
+if [ "${MBUILD_PIN:-1}" != 0 ]; then
+  cpus=$(taskset -cp $$ 2>/dev/null | sed 's/.*: //')
+  # Only a block wholly inside 8-31 is a pin; anything touching 0-7 falls back to 24-31.
+  # More than 8 cores (an unpinned caller, or two blocks) is not a pin either.
+  ok=1 n=0
+  for part in ${cpus//,/ }; do lo=${part%-*} hi=${part#*-}
+    [ "$lo" -ge 8 ] 2>/dev/null || ok=0; n=$((n + hi - lo + 1)); done
+  [ "$ok" = 1 ] && [ -n "$cpus" ] && [ "$n" -le 8 ] || cpus=24-31
+  if ! docker buildx inspect "$name" >/dev/null 2>&1; then
+    docker buildx create --name "$name" --driver docker-container \
+      --driver-opt cpuset-cpus="$cpus" --driver-opt default-load=true \
+      --buildkitd-config "$cfg" >/dev/null 2>&1 || echo "mbuild-pin: could not create $name" >&2
+  fi
+  docker buildx inspect --bootstrap "$name" >/dev/null 2>&1
+  if [ "$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$ctr" 2>/dev/null)" != "$cpus" ]; then
+    docker update --cpuset-cpus "$cpus" "$ctr" >/dev/null 2>&1 || echo "mbuild-pin: could not pin $ctr to $cpus" >&2
+  fi
+  export BUILDX_BUILDER=$name
+fi
+exec "$@"

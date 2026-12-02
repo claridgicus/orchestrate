@@ -52,7 +52,7 @@ if [ -n "$on" ]; then
   R "mkdir -p ~/.cache/orchestrate && cat > $rprompt" < "$prompt"
   launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
   setup=""; [ -x "$conf/setup.sh" ] && setup="$rhome/.config/orchestrate/$name/setup.sh; "
-  cmd="source ~/.config/orchestrate/lane-env.sh; cd $path && ${setup}${launcher} --dangerously-skip-permissions \"\$(cat $rprompt)\"; exec bash -l"
+  cmd="source ~/.config/orchestrate/lane-env.sh; export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $path && ${setup}${launcher} --dangerously-skip-permissions \"\$(cat $rprompt)\"; exec bash -l"
   out=$(MTAB_MACHINE=$on "$(dirname "$(readlink -f "$0")")/mtab" "$name" "$rhome/code" "$branch" "$path" "$cmd")
   term=$(jq -r '.terminal // empty' <<<"$out")
   [ -n "$term" ] || { echo "mjob: herdr-app did not start the worker on $on: $out" >&2; exit 1; }
@@ -80,7 +80,7 @@ launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" |
 setup=""; [ -x "$conf/setup.sh" ] && setup="$conf/setup.sh; "
 # The tab outlives the worker: when Claude exits (a crash, a full disk), a login shell stays in the
 # worktree, so the session can be resumed in place (`claude --resume <id>`, printed on exit).
-cmd="cd $path && ${setup}${launcher} --dangerously-skip-permissions \"\$(cat $prompt)\"; exec bash -l"
+cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $path && ${setup}${launcher} --dangerously-skip-permissions \"\$(cat $prompt)\"; exec bash -l"
 # The repo's lanes space (made on first use; James 2026-11-10: lanes live in the repo's own space beside
 # the orchestrator). mtab opens the tab without taking James's view.
 out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$path" "$cmd")

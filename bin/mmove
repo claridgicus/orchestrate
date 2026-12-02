@@ -26,7 +26,7 @@ if mpane agents | awk -F'\t' -v a="$src" '$1==a {f=1} END {exit !f}'; then echo 
 conf="$HOME/.config/orchestrate/$name"; launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
 # A herdr-app source's own tab goes; an old herdr pane is left for mdone (it owns the worktree there).
 [[ "$src" == *:p* ]] || { t=$(mpane tab "$src"); [ -n "$t" ] && herdr-app do tab.close --id "$t" --confirmed true >/dev/null 2>&1 || true; }
-cmd="cd $cwd && $launcher --dangerously-skip-permissions --resume $sid; exec bash -l"
+cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $cwd && $launcher --dangerously-skip-permissions --resume $sid; exec bash -l"
 out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$cwd" "$cmd")  # without taking James's view
 term=$(jq -r '.terminal // empty' <<<"$out"); [ -n "$term" ] || { echo "mmove: tab.new failed: $out" >&2; exit 1; }
 mkdir -p "$HOME/.cache/orchestrate/lanes"; rec="$HOME/.cache/orchestrate/lanes/$branch"

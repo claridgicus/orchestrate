@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# mmain-red: stop on red (James 2026-11-24: the pipeline was red so long that red meant nothing).
+#   mmain-red status [repo]      origin/main's latest finished deploy.yml run: prints "green …", "red: <jobs> …"
+#                                or "unknown: <why>"; exit 0 green, 1 red, 2 unknown. Red means a job matching
+#                                MMAIN_RED_JOBS (default: stack and e2e jobs) failed. The `shopify-config` job's
+#                                failure never counts (a known 403; the real fix is moving that job out of
+#                                deploy.yml or fixing its 403), nor does `deploy` failing behind a red stack alone.
+#   mmain-red tagged <worktree>  exit 0 when the lane's Brainz task carries the `main-red` tag (it fixes main), 1
+#                                when not, 2 when it cannot tell. The task is the lane record's
+#                                (~/.cache/orchestrate/lanes/<branch>), or the open/taken task herdr:<branch> holds.
+#                                MTRAIN_MAIN_RED_LANES="<lane-or-branch>,…" names lanes by hand.
+# Test seams: GH_BIN (gh), MMAIN_RED_TASKS_JSON (a list_tasks answer instead of asking Brainz).
+set -uo pipefail
+cmd=${1:-}; shift || true
+gh=${GH_BIN:-gh}
+
+case "$cmd" in
+status)
+  repo=${1:-$PWD}; cd "$repo" || exit 2
+  run=$(timeout 60 "$gh" run list --workflow deploy.yml --branch main --status completed --limit 1 --json databaseId,conclusion,headSha 2>/dev/null) \
+    || { echo "unknown: gh run list failed"; exit 2; }
+  id=$(jq -r '.[0].databaseId // empty' <<<"$run"); sha=$(jq -r '.[0].headSha // "" | .[0:9]' <<<"$run")
+  [ -n "$id" ] || { echo "unknown: no finished deploy run on main"; exit 2; }
+  jobs=$(timeout 60 "$gh" run view "$id" --json jobs --jq '.jobs[] | [.name, (.conclusion // "")] | @tsv' 2>/dev/null) \
+    || { echo "unknown: gh run view $id failed"; exit 2; }
+  red=$(awk -F'\t' -v re="${MMAIN_RED_JOBS:-^(stack|e2e)}" 'tolower($1) !~ /shopify-config/ && tolower($1) ~ re && ($2 == "failure" || $2 == "timed_out") {print $1}' <<<"$jobs" | paste -sd, -)
+  if [ -n "$red" ]; then echo "red: $red failed in deploy run $id ($sha)"; exit 1; fi
+  echo "green: deploy run $id ($sha)"; exit 0 ;;
+tagged)
+  wt=${1:?usage: mmain-red tagged <worktree>}
+  br=$(git -C "$wt" symbolic-ref --short -q HEAD) || exit 2
+  name=$(basename "$(git -C "$wt" rev-parse --show-toplevel)")
+  IFS=, read -ra by_hand <<<"${MTRAIN_MAIN_RED_LANES:-}"
+  for l in "${by_hand[@]}"; do [ -n "$l" ] && { [ "$l" = "$br" ] || [ "$l" = "$name" ]; } && exit 0; done
+  task=""; rec="$HOME/.cache/orchestrate/lanes/$br"; [ -f "$rec" ] && task=$(awk '{print $4}' "$rec")
+  if [ -n "${MMAIN_RED_TASKS_JSON:-}" ]; then tasks=$(cat "$MMAIN_RED_TASKS_JSON")
+  else
+    repo=$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
+    # The repo's own Brainz vault (each project's MCP config carries its vault's token); never printed.
+    cfg=$(jq -c --arg p "${MMAIN_RED_VAULT_REPO:-$repo}" '.projects[$p].mcpServers.brainz // .mcpServers.brainz // empty' "$HOME/.claude.json" 2>/dev/null)
+    [ -n "$cfg" ] || exit 2
+    url=$(jq -r .url <<<"$cfg"); hdr=()
+    while IFS=$'\t' read -r k v; do hdr+=(-H "$k: $v"); done < <(jq -r '.headers // {} | to_entries[] | [.key,.value] | @tsv' <<<"$cfg")
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    for st in taken open; do
+      curl -s -m 30 "$url" "${hdr[@]}" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tasks\",\"arguments\":{\"taskStatus\":\"$st\"}}}" \
+        | sed -n 's/^data: //p' | jq -c '.result.content[0].text | fromjson | .tasks' > "$tmp/$st.json" 2>/dev/null
+      [ -s "$tmp/$st.json" ] || exit 2
+    done
+    tasks=$(jq -cs 'add' "$tmp/taken.json" "$tmp/open.json") || exit 2
+  fi
+  jq -e --arg task "$task" --arg br "$br" '
+    (if type == "object" then .tasks else . end)
+    | map(select((.id == $task and $task != "") or .takenBy == ("herdr:" + $br) or ($task != "" and .takenBy == ("herdr:" + $task))))
+    | any(.tags // [] | index("main-red"))' <<<"$tasks" >/dev/null && exit 0
+  exit 1 ;;
+*) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 2 ;;
+esac
