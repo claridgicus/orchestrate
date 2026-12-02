@@ -1,6 +1,6 @@
 ---
-name: orchestrate
-description: Run this Claude pane as a herdr orchestrator - the head of a team (orchestrator, one lane manager per lane, one merge orchestrator) that tracks work as brainz tasks, launches each task as a Claude worker in its own herdr git worktree (mjob), throttles heavy steps (mheavy), watches jobs (mwatch), relays their questions, reviews and lands their branches. Use when the user says /orchestrate, "be the orchestrator", "manage the jobs", "launch a job for X", or wants to collapse many agent panes into one managing thread.
+name: orchestrate-manifold
+description: The herdr orchestrator for the manifold repo (~/code/manifold) - this project's branch (project/manifold) of the orchestrate foundation. Runs this Claude pane as the head of a team (orchestrator, one lane manager per lane, one merge orchestrator) that tracks work as brainz tasks, launches each task as a Claude worker in its own herdr git worktree (mjob), throttles heavy steps (mheavy), watches jobs, relays their questions, reviews and lands their branches. Use instead of /orchestrate when orchestrating manifold: /orchestrate-manifold, or "be the orchestrator" / "manage the jobs" in manifold.
 ---
 
 # herdr orchestrator
