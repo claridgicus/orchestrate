@@ -36,10 +36,8 @@ else
   "$helper" remove "$path" --terminal "$term"
 fi
 # Only close the terminal once Git removal has succeeded. Never close a worker on a dirty refusal.
-hc kill "$term" >/dev/null 2>&1 || echo "mdone: lane removed; terminal $term still needs closing" >&2
-if [ -n "$tab" ] && [ "$tab" != - ]; then
-  herdr-app do tab.close --id "$tab" --confirmed true >/dev/null 2>&1 || echo "mdone: lane removed; tab $tab still needs closing" >&2
-fi
+# Its herdr panel goes with it (James 2026-12-03): the tab, not just the program (keep would leave a shell).
+"$bin/mpanel-close" "$term" "$tab" || echo "mdone: lane removed; its panel ($term) is still open" >&2
 if [ -z "${machine:-}" ]; then
   "$HOME/.local/bin/stack-teardown" "$path" || true
 fi

@@ -12,6 +12,9 @@ of a repo, every time it runs, until nothing is left to close:
   adopted    no receipt, no manager, not queued, clean, its own commits, and every patch on the land branch
              (`git cherry`): `mhygiene adopt` writes the receipt, then mdone as above.
   held       anything mdone or adopt refuses (dirty files, HEAD moved after landing, a busy doer): reported.
+  panels     every close takes its herdr panel with it (mpanel-close: the tab, not just the program), and panels
+             left by lanes closed some other way are closed: a lane manager's with no record, a replaced merge
+             orchestrator's, one in a worktree that is gone; only while nothing runs there.
   abandoned  not landed, no manager, not queued, no ready marker, nothing for 7 days: reported to orch as
              ABANDONED? (orch asks James: resume, or `msweep archive <branch>`). Never removed by the sweep.
 
@@ -178,10 +181,16 @@ class Sweep:
                 self.note(lane, 'gone-busy', f'{lane.branch}: worktree gone but doer {lane.term} is {state}; '
                           f'msweep closes it once its turn is over')
                 return False
-            self.act('hc', 'kill', lane.term)
-        if lane.tab not in ('', '-'):
-            self.act('herdr-app', 'do', 'tab.close', '--id', lane.tab, '--confirmed', 'true')
+        self.close_panel(lane.term, lane.tab)
         return True
+
+    def close_panel(self, term, tab='-'):
+        """Close a herdr panel for good through mpanel-close (the tab, not just the program; keep would leave a
+        shell behind). True when it is gone."""
+        rc, out, err = self.act(HERE / 'mpanel-close', term, tab or '-')
+        if rc:
+            print(f'warning   panel {term} still open: {last_line(err)}', file=sys.stderr)
+        return rc == 0
 
     def gone(self, lane, rows):
         if not self.close_terminal_and_tab(lane, rows):
@@ -292,6 +301,45 @@ class Sweep:
             print(f'{"would" if self.dry else "closed":9} {repo}/{f.name}: lane manager of a lane that no longer exists')
             self.act(HERE / 'mlead', 'close', f.name)
 
+    def orphan_panels(self, repos, rows):
+        """Panels left open by lanes closed some other way (James 2026-12-03): a lane manager's panel with no lane
+        or manager record, a replaced merge orchestrator's panel, a lane panel whose worktree is gone. Closed only
+        when nothing runs there: a bare shell (its Claude exited) or a Claude idle/done."""
+        rc, out, _ = run('hc', 'ls', '--json', timeout=60)
+        if rc or rows is None:
+            return
+        try:
+            terms = json.loads(out).get('terminals', [])
+        except ValueError:
+            return
+        code, leads, merge = HOME / 'code', CACHE / 'leads', CACHE / 'merge'
+        for t in terms:
+            addr, cwd = t.get('address', ''), Path(t.get('cwd') or '/')
+            if t.get('state') != 'live' or '/' in addr:
+                continue                                     # finished, or on another machine
+            quiet = t.get('agent') in ('zsh', 'bash', 'sh', 'fish') or \
+                (t.get('agent') == 'claude-code' and t.get('status') in ('idle', 'done'))
+            why = repo = None
+            if cwd.parent.parent == leads:                   # ~/.cache/orchestrate/leads/<repo>/<branch>
+                repo, b = cwd.parent.name, cwd.name
+                if not (LEADS / b).exists() and not (LANES / b).exists():
+                    why = f'lane manager of {b}, whose lane is closed'
+            elif cwd.parent == merge:                        # ~/.cache/orchestrate/merge/<repo>
+                repo = cwd.name
+                reg = merge / repo / 'terminal'
+                cur = reg.read_text().split()[0] if reg.is_file() and reg.read_text().split() else ''
+                if cur and cur != addr:
+                    why = f'replaced merge orchestrator panel (the current one is {cur})'
+            elif cwd.parent == code and not cwd.exists():    # a lane worktree that is gone
+                names = [d.name for d in code.iterdir() if d.is_dir() and cwd.name.startswith(d.name + '-')]
+                repo = max(names, key=len) if names else cwd.name.split('-', 1)[0]
+                if not any(f.is_file() and f' {cwd} ' in f.read_text() for f in LANES.iterdir()):
+                    why = f'lane panel whose worktree {cwd.name} is gone'
+            if not why or not quiet or (repos is not None and repo not in repos):
+                continue
+            print(f'{"would" if self.dry else "closed":9} panel {addr} ({t.get("where", "")}): {why}')
+            self.close_panel(addr)
+
     def report(self):
         if self.dry:
             return
@@ -376,6 +424,7 @@ def main(argv):
         except Exception as e:                       # one odd lane must not stop the sweep
             print(f'error     {lane.repo}/{lane.branch}: {e}', file=sys.stderr)
     sweep.stale_leads(repos, rows)
+    sweep.orphan_panels(repos, rows)
     sweep.report()
     return 0
 
