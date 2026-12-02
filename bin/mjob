@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# mjob [--repo PATH] [--base REF] <brainz-task-id> [branch]
+# mjob [--repo PATH] [--base REF] [--size S|M|L|<n>h] <brainz-task-id> [branch]
+# --size (James 2026-12-02): how long launch → LIVE should take; a lane that overruns it gets a retro (mretro).
 # Make a git worktree and start a Claude worker on the task in a herdr-app tab (James 2026-11-10:
 # herdr-app + herdr-core replace the old herdr 0.9). One space per repo, "<repo>-lanes", one tab per
 # lane, named after its branch; the worker's terminal is a herdr-core terminal (`t12`), which is the
@@ -12,9 +13,9 @@
 # origin), the brief names its paths, and the tab lives in "<repo>@<machine>" there. The lane record gets
 # a 5th field, the machine. Needs mlanehost-sync <machine> run once (tools, hooks, proxy tunnel).
 set -euo pipefail
-repo="" base="" on=""
-while [[ ${1:-} == --* ]]; do case $1 in --repo) repo=$2; shift 2;; --base) base=$2; shift 2;; --on) on=$2; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
-task=${1:?usage: mjob [--repo PATH] [--base REF] <task-id> [branch]}
+repo="" base="" on="" size=""
+while [[ ${1:-} == --* ]]; do case $1 in --repo) repo=$2; shift 2;; --base) base=$2; shift 2;; --on) on=$2; shift 2;; --size) size=$2; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
+task=${1:?usage: mjob [--repo PATH] [--base REF] [--size S|M|L] <task-id> [branch]}
 branch=${2:-$(echo "$task" | cut -c1-40 | sed 's/-$//')}
 if [ -z "$repo" ]; then repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)"); fi
 name=$(basename "$repo")
@@ -58,6 +59,7 @@ if [ -n "$on" ]; then
   [ -n "$term" ] || { echo "mjob: herdr-app did not start the worker on $on: $out" >&2; exit 1; }
   mkdir -p "$HOME/.cache/orchestrate/lanes"
   printf '%s %s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$path" "$task" "$on" > "$HOME/.cache/orchestrate/lanes/$branch"
+MRETRO_PARENT="$repo" MRETRO_WORKTREE="$path" "$skill/bin/mretro" meta "$branch" "$name" "$task" $size >/dev/null 2>&1 || echo "mjob: lane size not recorded (mretro meta)" >&2
   echo "$branch $term $task $on"
   exit 0
 fi
@@ -87,4 +89,5 @@ out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$path" 
 term=$(jq -r '.terminal // empty' <<<"$out")
 [ -n "$term" ] || { echo "mjob: herdr-app did not start the worker: $out" >&2; exit 1; }
 printf '%s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$path" "$task" > "$HOME/.cache/orchestrate/lanes/$branch"
+MRETRO_PARENT="$repo" MRETRO_WORKTREE="$path" "$skill/bin/mretro" meta "$branch" "$name" "$task" $size >/dev/null 2>&1 || echo "mjob: lane size not recorded (mretro meta)" >&2
 echo "$branch $term $task"
