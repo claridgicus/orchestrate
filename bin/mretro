@@ -6,20 +6,20 @@ Once a lane is LIVE, its time is split by phase from the event bus:
   approval  APPROVE-ME → QUEUED                      (James's review, relayed by the orchestrator)
   queue     QUEUED → LANDED                          (the merge orchestrator's trains)
   deploy    LANDED → LIVE
-A lane overran when launch → LIVE beat, by more than a quarter (MRETRO_MARGIN 1.25), its size (`mjob --size S|M|L`, or `mretro size`), or, with no size, that
+A lane overran when launch → LIVE beat, by more than a quarter (MRETRO_MARGIN 1.25), its size (`mjob --size 1|2|4|8`, hours, or `mretro size`), or, with no size, that
 repo's 75th percentile of launch → LIVE (needs 8 past lanes; else every repo's). An overrun lane gets a retro:
 a read-only headless Claude (retro-prompt.md) with the repo's Brainz vault reads the bus history, the manager's
 notes, the doer's and manager's transcripts, the review and the train logs, files lessons and fix tasks in
 Brainz, and writes ~/.cache/orchestrate/retros/<repo>/<branch>.md. Its SUMMARY goes to orch as a NOTE.
 
-  mretro size <branch> S|M|L|<hours>h     set or change a lane's size (mjob --size does this at launch)
+  mretro size <branch> 1|2|4|8          set or change a lane's size in hours (mjob --size does this at launch)
   mretro meta <branch> <repo> <task> [size]   mjob's record of a launch (kept after the lane is cleaned up)
   mretro phases <repo> <branch>           the phase table and the thresholds
   mretro scan [--dry-run] [repo…]         find lanes LIVE since the last scan that overran; start their retros
                                           (the watchdog, hourly). The first scan looks back MRETRO_LOOKBACK_H (24).
   mretro run <repo> <branch>              run one retro now (in the foreground)
 
-Sizes (hours, launch → LIVE): S 4, M 12, L 36; ~/.config/orchestrate/sizes ("S 4" per line) overrides.
+Sizes are hours, launch → LIVE, approval and queue waits included: 1, 2, 4 or 8. Nothing bigger: split it.
 At most MRETRO_SLOTS (2) retros run at once; one that can't start waits for the next scan (3 tries).
 """
 import glob
@@ -47,27 +47,18 @@ PHASES = [('build', 'launch', 'approve'), ('approval', 'approve', 'queued'), ('q
 LINE = re.compile(r'(\S+) from=(\S+) to=(\S+) (\S+) ?(.*)')
 
 
-def sizes():
-    s = {'S': 4.0, 'M': 12.0, 'L': 36.0}
-    f = CONF / 'sizes'
-    if f.is_file():
-        for line in f.read_text().splitlines():
-            p = line.split()
-            if len(p) >= 2:
-                try:
-                    s[p[0].upper()] = float(p[1])
-                except ValueError:
-                    pass
-    return s
+SIZES = (1, 2, 4, 8)   # hours, launch → LIVE (James 2026-12-02: "8 hour is HUGE"); bigger work is split first
 
 
 def size_hours(size):
-    if not size:
-        return None
-    m = re.fullmatch(r'(\d+(?:\.\d+)?)h', size)
-    if m:
-        return float(m.group(1))
-    return sizes().get(size.upper())
+    """1, 2, 4 or 8 (a trailing h is fine); anything else is None."""
+    m = re.fullmatch(r'([1248])h?', str(size or '').strip().lower())
+    return float(m.group(1)) if m else None
+
+
+def size_error(size):
+    return (f'mretro: size {size!r} is not 1, 2, 4 or 8 (hours, launch → LIVE); work bigger than 8 h is split '
+            f'into tasks first')
 
 
 def epoch(ts):
@@ -187,7 +178,7 @@ def judge(repo, branch, evs, hist):
     d = durations(marks)
     th = thresholds(repo, hist)
     est = size_hours(meta.get('size'))
-    limit, basis = (est, f'size {meta["size"]} = {est:g}h') if est else (th['total'], f"{repo}'s 75th percentile")
+    limit, basis = (est, f'size {est:g}h') if est else (th['total'], f"{repo}'s 75th percentile")
     over = 'total' in d and limit is not None and d['total'] > limit * MARGIN
     return dict(marks=marks, counts=counts, meta=meta, events=le, durations=d, thresholds=th, limit=limit,
                 basis=basis, overran=over)
@@ -369,7 +360,7 @@ def main(a):
         branch, repo, task = rest[:3]
         size = rest[3] if len(rest) > 3 else ''
         if size and size_hours(size) is None:
-            print(f'mretro: unknown size {size} (S, M, L or <hours>h)', file=sys.stderr)
+            print(size_error(size), file=sys.stderr)
             return 2
         parent = HOME / 'code' / repo
         write_meta(branch, dict(repo=repo, task=task, launched=time.time(), size=size or None,
@@ -379,7 +370,7 @@ def main(a):
     if verb == 'size':
         branch, size = rest[:2]
         if size_hours(size) is None:
-            print(f'mretro: unknown size {size} (S, M, L or <hours>h)', file=sys.stderr)
+            print(size_error(size), file=sys.stderr)
             return 2
         m = read_meta(branch)
         m['size'] = size

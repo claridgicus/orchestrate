@@ -65,16 +65,17 @@ class RetroTest(unittest.TestCase):
 
     def test_a_size_sets_the_limit(self):
         self.lane('repo', 'feat', self.now - 10 * H, build=3, approval=2, queue=1, deploy=0.5)
-        self.call('meta', 'feat', 'repo', 'task-1', 'S')
+        self.call('meta', 'feat', 'repo', 'task-1', '4')
         meta = json.loads((self.cache / 'lane-meta/feat.json').read_text())
         meta['launched'] = self.now - 10 * H
         (self.cache / 'lane-meta/feat.json').write_text(json.dumps(meta))
         out = self.call('phases', 'repo', 'feat').stdout
-        self.assertIn('size S = 4h', out)
+        self.assertIn('size 4h', out)
         self.assertTrue(out.strip().endswith('overran'))
-        self.call('size', 'feat', 'L')
+        self.call('size', 'feat', '8h')
         self.assertTrue(self.call('phases', 'repo', 'feat').stdout.strip().endswith('within'))
-        self.call('size', 'feat', 'XL', ok=False)
+        for bad in ('S', '3', '12', '16h'):
+            self.assertNotEqual(self.call('size', 'feat', bad, ok=False).returncode, 0)
 
     def test_without_a_size_history_decides(self):
         for i in range(8):
@@ -110,7 +111,7 @@ class RetroTest(unittest.TestCase):
 
     def test_a_failed_retro_is_retried_then_given_up(self):
         self.lane('repo', 'slow', self.now - 40 * H, build=20, approval=10, queue=5, deploy=1)
-        self.call('size', 'slow', 'S')
+        self.call('size', 'slow', '1')
         self.env['FAKE_CLAUDE_FAIL'] = '1'
         for _ in range(4):
             self.call('scan')
@@ -123,7 +124,7 @@ class RetroTest(unittest.TestCase):
     def test_lanes_not_live_are_left(self):
         with open(self.cache / 'events/repo.log', 'a') as f:
             f.write(f'{ts(self.now - 50 * H)} from=lead:wip to=orch STATUS started\n')
-        self.call('size', 'wip', 'S')
+        self.call('size', 'wip', '1')
         self.assertNotIn('wip', self.call('scan', '--dry-run').stdout)
         self.assertIn('not LIVE yet', self.call('phases', 'repo', 'wip').stdout)
 
