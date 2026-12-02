@@ -147,12 +147,26 @@ printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\n' "$sha" > "$HOME/.cache/orchestrate/re
 
     def test_sync_requires_observed_owner_and_exclusive_parent(self):
         self.advance()
+        # unknown owner, owner not in the parent, another session busy in it (working or blocked): refused
         for rows in ('', f't2\tworking\t{self.repo}',
-                     f't0\tworking\t{self.repo}\nt2\tidle\t{self.repo}'):
+                     f't0\tworking\t{self.repo}\nt2\tworking\t{self.repo}',
+                     f't0\tworking\t{self.repo}\nt2\tblocked\t{self.repo / "sub"}'):
             with self.subTest(rows=rows):
                 self.env['MOCK_AGENTS'] = rows
                 self.hygiene('sync', ok=False)
                 self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), self.base)
+
+    def test_sync_ignores_an_idle_session_in_the_parent_and_finds_a_registered_owner(self):
+        target = self.advance()
+        # James 2026-12-03: an idle or finished session in a clean parent loses nothing to a fast-forward, and an
+        # orchestrator that registered itself needs no ORCHESTRATE_OWNER.
+        self.env['ORCHESTRATE_OWNER'] = ''
+        reg = self.home / '.cache/orchestrate/orch' / self.repo.name
+        reg.mkdir(parents=True)
+        (reg / 'terminal').write_text('t0\n')
+        self.env['MOCK_AGENTS'] = f't0\tworking\t{self.repo / "sub"}\nt2\tidle\t{self.repo}\nt3\tdone\t{self.repo}'
+        self.hygiene('sync')
+        self.assertEqual(self.git('rev-parse', 'HEAD').stdout.strip(), target)
 
     def test_sync_refuses_unfinished_operation(self):
         self.advance()

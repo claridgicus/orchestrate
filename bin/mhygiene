@@ -144,15 +144,59 @@ def reviewed(path):
         print('review CLEAN')
 
 
+def process_terminals():
+    """{terminal: [cwd…]} for every Claude process in a herdr terminal: where it really runs. herdr's own pane cwd
+    can differ (James 2026-12-03: metro's orch ran in ~/code/metro/models; lepro's showed as ~/code/getfunneled)."""
+    out = {}
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if (proc / 'comm').read_text().strip() != 'claude':
+                continue
+            env = (proc / 'environ').read_bytes().split(b'\0')
+            tid = next((e[15:].decode() for e in env if e.startswith(b'HC_TERMINAL_ID=')), None)
+            cwd = Path(os.readlink(proc / 'cwd')).resolve()
+        except (OSError, ValueError):
+            continue
+        if tid:
+            out.setdefault(tid, []).append(cwd)
+    return out
+
+
+def registered_owner(path):
+    """The orchestrator's terminal, as it registered itself (~/.cache/orchestrate/orch/<repo>/terminal)."""
+    f = Path.home() / '.cache/orchestrate/orch' / Path(path).name / 'terminal'
+    try:
+        return f.read_text().split()[0]
+    except (OSError, IndexError):
+        return ''
+
+
 def owner_check(path, owner):
+    procs = process_terminals()
+    inside = lambda cwd: Path(cwd).resolve() == path or Path(cwd).resolve().is_relative_to(path)
     if not owner:
-        raise Blocked('parent owner unknown: set ORCHESTRATE_OWNER to your mpane terminal ID')
+        owner = registered_owner(path)
+    if not owner:   # unregistered: the one Claude running in the parent or below it
+        here = [t for t, cwds in procs.items() if any(inside(c) for c in cwds)]
+        owner = here[0] if len(here) == 1 else ''
+
+    if not owner:
+        raise Blocked('parent owner unknown: set ORCHESTRATE_OWNER to your mpane terminal ID, or register the '
+                      'orchestrator (~/.cache/orchestrate/orch/<repo>/terminal)')
     rows = agents()
-    own = [r for r in rows if r[0] == owner and Path(r[2]).resolve() == path]
+    # Where a terminal works: its Claude process's real cwd when there is one (herdr keeps the pane's first cwd),
+    # else herdr's.
+    where = lambda terminal, cwd: procs.get(terminal) or [cwd]
+    own = [r for r in rows if r[0] == owner and any(inside(c) for c in where(owner, r[2]))]
     if len(own) != 1:
         raise Blocked(f'{owner}: cannot verify orchestrator ownership of {path}')
+    # Another session in the parent blocks only while it is busy (working, or blocked on a question it may act on):
+    # the tree is verified clean, so an idle or finished session there loses nothing to a fast-forward.
     for terminal, state, cwd in rows:
-        if terminal != owner and Path(cwd).resolve().is_relative_to(path):
+        if terminal != owner and state not in ('idle', 'done') \
+                and any(inside(c) for c in where(terminal, cwd)):
             raise Blocked(f'parent checkout also used by {terminal} ({state}); coordinate first')
 
 

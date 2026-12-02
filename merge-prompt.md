@@ -17,6 +17,9 @@ Read the orchestrate skill (`~/.claude/skills/orchestrate/SKILL.md`): its tool t
 3. `msweep {{NAME}}` (see Cleanup below).
 4. `mevent send {{NAME}} merge orch STATUS "<queue length, running train, main red/green>"`.
 
+## Your staging checkout
+`mstaging {{NAME}} --path` is your own checkout of the repo's staging branch (empty when the repo has none), kept at origin's staging tip by the watchdog every pass while it is clean (James 2026-12-03). Build, test and compare against staging there, never in the parent checkout (that is the orchestrator's, and follows main). Anything you change in it stops its updates until you clean it: commit nothing there, and `git -C <path> status` should be empty when you're done.
+
 ## Building a batch
 Take entries from `mqueue ls {{NAME}}`, oldest first. A lane goes in only if:
 - its worktree's HEAD equals the entry's approved sha, or the entry is a `refix:` from its lane manager (Mac lanes: `wt=$(mlanehome <branch>)` first);
