@@ -147,6 +147,9 @@ Lessons from recipe (2026-11-01): concepts kept saying "on branch X" with pre-re
 
 `manifold` is configured: `bun install`, `./stack` only via `mheavy`, docs in the same commit.
 
+## Project variants (James 2026-12-02)
+This skill is the **foundation** (branch `main` of `~/code/orchestrate.git`). A project that needs tweaks to the foundation (prompts, rules, any `bin/` script) has its own branch `project/<variant>`, checked out as the skill `~/.claude/skills/orchestrate-<variant>` (`/orchestrate-<variant>`). Every command in `~/.local/bin` is a link to `route/mroute`, which runs the command from the variant that owns the repo (the cwd's repo, a lane's parent repo, `--repo`, or the `~/.cache/orchestrate/<role>/<repo>/` folder; `~/.config/orchestrate/<repo>/skill` maps a repo to a variant by name, otherwise `orchestrate-<repo>` by convention), and from main when there is none. `mroute which <cmd>` shows the choice. A fix that every project needs goes to main and is merged into each project branch; a project-only tweak goes on its branch. See `README.md`.
+
 ## Which agent runs what
 
 - **Workers are Claude through `claude-proxy`** (the local CLIProxyAPI pooling the logged-in Claude accounts). `mjob` launches them that way by default; never start a worker with plain `claude`, which runs on one account and stops at its usage limit (2026-10-31: three lanes started before this default all hit the weekly limit). If a worker pane is ever on plain `claude`, `/exit` it and restart it in the worktree with `export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; claude-proxy --dangerously-skip-permissions --continue` so its conversation resumes.

@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# mroute: the one entry point every orchestrate command in ~/.local/bin links to (James 2026-12-02).
+#
+# Each project has its own branch of this repo (project/<variant>), checked out as the skill
+# ~/.claude/skills/orchestrate-<variant>; main, the foundation, is ~/.claude/skills/orchestrate.
+# ~/.local/bin/<cmd> is a symlink to this file. mroute works out which variant owns the repo the
+# command is for and execs that variant's bin/<cmd>, or main's when the variant has none.
+#
+# Variant, first match wins:
+#   1. $ORCHESTRATE_SKILL, a skill dir. mroute exports it, so a command's nested calls
+#      (mtrain → mmain-red → …) stay in the variant the first one picked, whatever their cwd.
+#   2. The repo: `--repo PATH` in the arguments (mjob), else $ORCHESTRATE_REPO, else the cwd's repo
+#      (a lane worktree counts as its parent repo), else a ~/.cache/orchestrate/<role>/<repo>/ cwd
+#      (the merge orchestrator's and lane managers' folders). The repo maps to a variant by
+#      ~/.config/orchestrate/<repo>/skill (one word: a variant name, or `main`), else by
+#      convention to orchestrate-<repo> when that skill exists.
+#   3. main.
+#
+#   mroute which [cmd]   print what <cmd> would run from here, and why
+#   mroute install       link every command of main and the variants into ~/.local/bin
+#   mroute variants      list the variant checkouts
+set -u
+
+self=$(readlink -f "${BASH_SOURCE[0]}")
+main=$(dirname "$(dirname "$self")")
+skills=$(dirname "$main")
+bindir="${MROUTE_BIN_DIR:-$HOME/.local/bin}"
+conf="$HOME/.config/orchestrate"
+cache="$HOME/.cache/orchestrate"
+
+repo_of_path() { # the repo a directory belongs to; a lane worktree → its parent repo
+  local common
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  case $common in
+    */.git) basename "$(dirname "$common")" ;;
+    *)      basename "$common" .git ;;
+  esac
+}
+
+repo_of_cwd() {
+  repo_of_path "$PWD" && return
+  case "$PWD/" in
+    "$cache"/merge/*/*|"$cache"/leads/*/*/*)
+      local rest=${PWD#"$cache"/*/}; echo "${rest%%/*}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# resolve sets SKILL (the variant dir), REPO and WHY (how it was chosen, for `mroute which`)
+SKILL="$main"; REPO="-"; WHY=""
+skill_for_repo() {
+  local r=$1 v
+  if [ -f "$conf/$r/skill" ]; then
+    v=$(tr -d '[:space:]' < "$conf/$r/skill")
+    case $v in
+      ""|main|orchestrate) WHY="$conf/$r/skill says main"; SKILL="$main"; return ;;
+    esac
+    if [ -d "$skills/orchestrate-$v/bin" ]; then WHY="$conf/$r/skill says $v"; SKILL="$skills/orchestrate-$v"; return; fi
+    echo "mroute: $conf/$r/skill names '$v' but $skills/orchestrate-$v is not checked out; using main" >&2
+    WHY="$conf/$r/skill names a missing variant"; SKILL="$main"; return
+  fi
+  if [ -d "$skills/orchestrate-$r/bin" ]; then WHY="convention: orchestrate-$r exists"; SKILL="$skills/orchestrate-$r"; return; fi
+  WHY="no variant for $r"; SKILL="$main"
+}
+
+resolve() { # args: the command's own arguments
+  if [ -n "${ORCHESTRATE_SKILL:-}" ]; then
+    if [ -d "$ORCHESTRATE_SKILL/bin" ]; then WHY="ORCHESTRATE_SKILL"; SKILL="$ORCHESTRATE_SKILL"; return; fi
+    echo "mroute: ORCHESTRATE_SKILL=$ORCHESTRATE_SKILL has no bin/; ignoring it" >&2
+  fi
+  local repo="" prev=""
+  for a in "$@"; do
+    if [ "$prev" = "--repo" ]; then repo=$(repo_of_path "$a" 2>/dev/null || basename "$a"); break; fi
+    case $a in --repo=*) repo=$(repo_of_path "${a#--repo=}" 2>/dev/null || basename "${a#--repo=}"); break ;; esac
+    prev=$a
+  done
+  [ -n "$repo" ] || repo=${ORCHESTRATE_REPO:-}
+  [ -n "$repo" ] || repo=$(repo_of_cwd 2>/dev/null) || repo=""
+  if [ -z "$repo" ]; then WHY="no repo here"; SKILL="$main"; return; fi
+  REPO=$repo
+  skill_for_repo "$repo"
+}
+
+variants() { # variant checkouts that share this repo's object store
+  local common d
+  common=$(git -C "$main" rev-parse --path-format=absolute --git-common-dir)
+  for d in "$skills"/orchestrate-*/; do
+    d=${d%/}
+    [ -d "$d/bin" ] || continue
+    [ "$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$common" ] || continue
+    echo "$d"
+  done
+}
+
+commands() { # every command name in main's and the variants' bin/
+  local d f
+  for d in "$main" $(variants); do
+    for f in "$d"/bin/m*; do
+      [ -f "$f" ] && [ -x "$f" ] || continue
+      case ${f##*/} in *.*) continue ;; esac   # no .bak, .py, …
+      echo "${f##*/}"
+    done
+  done
+  echo mroute
+}
+
+install() {
+  local cmd dest cur n=0 kept=0
+  mkdir -p "$bindir"
+  for cmd in $(commands | sort -u); do
+    dest="$bindir/$cmd"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      if [ ! -L "$dest" ]; then echo "kept $dest: a regular file, not ours" >&2; kept=$((kept+1)); continue; fi
+      cur=$(readlink "$dest")
+      case $cur in
+        "$self") continue ;;
+        *.claude/skills/orchestrate*) ;;          # an old direct link into a skill: replace
+        *) echo "kept $dest: links to $cur, not an orchestrate skill" >&2; kept=$((kept+1)); continue ;;
+      esac
+    fi
+    # atomic swap, so the watchdog timer never sees the command missing
+    ln -s "$self" "$dest.mroute.$$" && mv -Tf "$dest.mroute.$$" "$dest" && n=$((n+1))
+  done
+  echo "mroute: linked $n command(s) in $bindir to $self; kept $kept"
+}
+
+name=$(basename "$0")
+if [ "$name" = "mroute" ]; then
+  case "${1:-}" in
+    install)  install ;;
+    variants) variants ;;
+    which)
+      shift; cmd=${1:-mjob}; [ $# -gt 0 ] && shift
+      resolve "$@"
+      target="$SKILL/bin/$cmd"; [ -x "$target" ] || target="$main/bin/$cmd"
+      printf 'repo:    %s\nvariant: %s\nwhy:     %s\nruns:    %s\n' "$REPO" "$SKILL" "$WHY" "$target" ;;
+    *) sed -n '2,25p' "$self" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  esac
+  exit
+fi
+
+resolve "$@"
+target="$SKILL/bin/$name"
+if [ ! -x "$target" ]; then
+  target="$main/bin/$name"
+  if [ ! -x "$target" ]; then echo "mroute: no $name in $SKILL or main" >&2; exit 127; fi
+fi
+export ORCHESTRATE_SKILL="$SKILL"
+exec "$target" "$@"
