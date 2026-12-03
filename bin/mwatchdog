@@ -96,7 +96,7 @@ event() { [ "$dry" = 1 ] && { echo "EVENT $*"; return; }; "$mevent" send "$@"; }
 nudge() { # nudge <pane> <status> <text>: only into a pane that can take text right now
   local t=$1 st=$2 text=$3
   nudge_why=""
-  case "$st" in idle|done|working) ;; *) nudge_why=$st; return 1 ;; esac
+  case "$st" in idle|done|working|error) ;; *) nudge_why=$st; return 1 ;; esac
   [ "$dry" = 1 ] && { echo "NUDGE $t: $text"; return 0; }
   # Asked of this one pane immediately before sending: the snapshot can be minutes old (mmain-red, several
   # repos), and `mpane send` is `hc send --force`, text plus Enter in any state. `mpane ready` passes a turn that
@@ -208,6 +208,25 @@ check_parent() { # check_parent <repo>: the orchestrator's parent checkout follo
   case "$out" in *created*|*updated*) printf '%s %s %s\n' "$(date -Is -d "@$now")" "staging" "$out" >> "$state/$repo.log" ;; esac
 }
 
+check_errored() { # sessions whose turn ended on an API error (the account pool spent, a rate limit): nothing else brings
+  # them back (mlanes only resumes doers), so each gets one "continue" per error once it has sat MWATCHDOG_ERROR_MIN (20)
+  # (James 2026-12-03: 47 sessions sat in error after the pool ran out). If the gateway is still out, it errors again
+  # and is retried after another wait. Only panes mpane ready passes (prompt back, nothing typed).
+  [ "${MWATCHDOG_RESUME_ERRORED:-1}" = 1 ] || return 0
+  local wait=$(( ${MWATCHDOG_ERROR_MIN:-20} * 60 )) t j ms f
+  mkdir -p "$state/errored"
+  for t in $(hc ls --json 2>/dev/null | jq -r '.terminals[] | select(.state=="live" and .status=="error" and (.address|contains("/")|not)) | .address'); do
+    j=$(hc get "$t" 2>/dev/null) || continue
+    jq -r '.status.msg // ""' <<<"$j" | grep -qE 'API Error|auth_not_found|rate.limit|429|503|529|overloaded' || continue
+    ms=$(jq -r '.status_ms // 0' <<<"$j"); f="$state/errored/$t"
+    [ $(( now - ms / 1000 )) -ge "$wait" ] || continue
+    [ "$(cat "$f" 2>/dev/null)" = "$ms" ] && continue          # already nudged for this error
+    if nudge "$t" error "Continue: your last turn stopped on an API error (the Claude gateway was out of accounts or rate limited). Carry on from where you stopped; re-arm any watch that expired."; then
+      [ "$dry" = 1 ] || { echo "$ms" > "$f"; printf '%s %s %s\n' "$(date -Is -d "@$now")" "resume" "$t" >> "$state/errored.log"; }
+    fi
+  done
+}
+
 check_queue() { # check_queue <repo>
   local repo=$1 q="$base/merge-queue/$1" entries red=0 runnable="" oldest=""
   entries=$(ls -tr "$q" 2>/dev/null) || return 0
@@ -254,6 +273,7 @@ for repo in "${repos[@]}"; do
   check_approvals "$repo"
   check_parent "$repo"
 done
+[ $# = 0 ] && check_errored
 # Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
 # repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
 # cleaned up. MWATCHDOG_SWEEP=0 turns it off; MWATCHDOG_RETRO=0 turns off the retro scan that runs with it.
