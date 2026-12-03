@@ -21,5 +21,5 @@ for _ in $(seq 1 30); do
 done
 claude_in && { echo "mrestart-claude: Claude in $t did not exit" >&2; exit 1; }
 sleep 1
-mpane send "$t" "export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; $launcher --dangerously-skip-permissions --continue \"$note\""
+mpane send --raw "$t" "export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; $launcher --dangerously-skip-permissions --continue \"$note\""
 echo "restarted $t"

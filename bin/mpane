@@ -24,8 +24,15 @@ case "$verb" in
     a=$1; n=${2:-0}
     if old "$a"; then herdr pane read "$a" 2>/dev/null; else hc read "$a" --lines "$n" 2>/dev/null; fi ;;
   send)
+    # --raw (James 2026-12-03, edmo-integration): typed exactly, without hc's sender wrapper. From a pane with
+    # HC_TERMINAL_ID set, hc send wraps the text as <hc from="tX">…</hc>: fine for a message to a Claude, wrong for a
+    # slash command (Claude reads "/exit" as a message) or a shell line (bash gets a syntax error). A text starting
+    # with "/" is always sent raw.
+    raw=0; [ "${1:-}" = --raw ] && { raw=1; shift; }
     a=$1; shift; text="$*"
+    [ "${text:0:1}" = / ] && raw=1
     if old "$a"; then herdr pane send-text "$a" "$text" && herdr pane send-keys "$a" Enter
+    elif [ "$raw" = 1 ]; then env -u HC_TERMINAL_ID -u HC_SCOPE hc send --force "$a" "$text" >/dev/null
     else hc send --force "$a" "$text" >/dev/null; fi ;;
   keys)
     a=$1; shift
