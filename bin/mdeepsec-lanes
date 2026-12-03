@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Periodic scanning is msecscan now (James 2026-12-03); this stays for a manual, all-services deepsec wave on manifold.
 # mdeepsec-lanes [wave]: James 2026-11-17 — "spin up codex with .deepsec checks on every microservice, 20+ lanes".
 # Each lane runs `deepsec process --agent codex` over its services' paths (a re-investigation wave, so
 # files reviewed before are reviewed again), sequentially within the lane, all lanes in parallel.
