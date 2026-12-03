@@ -2,23 +2,26 @@
 # mqueue: the merge queue between lanes and the merge orchestrator (James 2026-11-26). An entry means
 # "James approved this lane; land it". Only the orchestrator adds a first entry (it holds James's yes);
 # a lane manager re-adds its lane after fixing a merge drop (--refix). Only the merge orchestrator removes.
-# Entries: ~/.cache/orchestrate/merge-queue/<repo>/<branch>, one line:
+# Entries: ~/.cache/orchestrate/merge-queue/<repo>/<slug> (a <type>/<slug> branch is keyed on its slug), one line:
 #   <worktree> <approved-sha> <ISO time> <by> <note…>
 #
 #   mqueue add <repo> <branch> <worktree> <by> [--refix] <note…>   (sha = the worktree's HEAD now)
 #   mqueue ls <repo>                                                 every entry, oldest first
 #   mqueue rm <repo> <branch>
 set -euo pipefail
+here=$(dirname "$(readlink -f "$0")")
 d="$HOME/.cache/orchestrate/merge-queue"
 verb=${1:?usage: mqueue add|ls|rm …}; shift
 case "$verb" in
   add)
     repo=${1:?repo}; branch=${2:?branch}; wt=${3:?worktree}; by=${4:?by}; shift 4
+    # Keyed on the lane's slug like every other record (James 2026-12-03 GitHub flow: test/wb-fix-x is lane wb-fix-x;
+    # a slash made add fail and ls/rm miss the entry).
+    branch=$("$here/mslug" "$branch")
     refix=""; [ "${1:-}" = --refix ] && { refix="refix: "; shift; }
     mkdir -p "$d/$repo"
     if [ -d "$wt" ]; then sha=$(git -C "$wt" rev-parse HEAD); else sha=remote; fi
     printf '%s %s %s %s %s%s\n' "$wt" "$sha" "$(date -Is)" "$by" "$refix" "$(printf '%s' "$*" | tr '\n' ' ')" > "$d/$repo/$branch"
-    here=$(dirname "$(readlink -f "$0")")
     "$here/mevent" send "$repo" "$by" merge QUEUED "$branch ${sha:0:9} $refix$*"
     # Wake the merge orchestrator now rather than at its next watch (merge-watchdog, 2026-11-27), only when it can
     # take text: text typed into a turn in progress, a blocked pane or over a draft would land wrong.
@@ -33,6 +36,6 @@ case "$verb" in
     repo=${1:?repo}; mkdir -p "$d/$repo"
     ls -tr "$d/$repo" 2>/dev/null | while read -r b; do printf '%s\t%s\n' "$b" "$(cat "$d/$repo/$b")"; done
     ;;
-  rm) rm -f "$d/${1:?repo}/${2:?branch}" ;;
+  rm) rm -f "$d/${1:?repo}/$("$here/mslug" "${2:?branch}")" ;;
   *) echo "mqueue: unknown verb $verb" >&2; exit 2 ;;
 esac
