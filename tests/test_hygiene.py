@@ -50,6 +50,8 @@ printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\n' "$sha" > "$HOME/.cache/orchestrate/re
         self.git('config', 'user.name', 'Test')
         (self.repo / 'infra/alchemy').mkdir(parents=True)
         (self.repo / 'infra/alchemy/package.json').write_text('{}')
+        (self.repo / 'scripts').mkdir(exist_ok=True)
+        (self.repo / 'scripts/lint-any.ts').write_text('// manifold: mtrain\'s manifold path (not the app gate)\n')
         (self.repo / 'base').write_text('base\n')
         self.git('add', '.')
         self.git('commit', '-m', 'base')
@@ -346,7 +348,7 @@ export const liveReleasesBefore = async (_api: unknown, _runs: unknown, _own: un
     def n1_lane(self, reader):
         wt = self.root / 'n1'
         self.git('worktree', 'add', '-b', 'n1', str(wt), 'origin/main')
-        (wt / 'scripts').mkdir()
+        (wt / 'scripts').mkdir(exist_ok=True)
         (wt / 'scripts/migration-n1.ts').write_text('// the N-1 step\n')
         if reader is not None:
             (wt / 'infra/alchemy/src').mkdir(parents=True)

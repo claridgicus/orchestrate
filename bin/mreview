@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mreview <worktree> [focus…]: an independent review of a worker's branch by Codex (the reviewer should not
 # share the worker's blind spots). Runs `codex exec -s read-only` in
-# the worktree on the diff against origin/main, and writes the findings to ~/.cache/orchestrate/review-<branch>.md.
+# the worktree on the diff against the repo's default branch (MREVIEW_BASE overrides), and writes the findings to ~/.cache/orchestrate/review-<branch>.md.
 # Fallback (James 2026-11-24, "Claude reviews until reset"): when Codex answers with its usage-limit error, or
 # MREVIEW_ENGINE=claude is set, the same prompt runs through headless Claude Code (read-only tools, no MCP, no
 # settings/hooks, at most MREVIEW_CLAUDE_SLOTS (4) at once, 20 min). Codex is always tried first otherwise, so the
@@ -15,12 +15,14 @@ cd "$wt"
 git fetch -q origin
 branch=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
 repo=$(git rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
+# The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review.
+base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)}
 out="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$out")"
 focus=${*:-}
 rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."
-instructions="Review the changes on this branch: run git diff origin/main...HEAD and git log origin/main..HEAD in this repository, and read the changed files as needed. Review them as a senior engineer. Report only real problems, most severe first: correctness bugs, data loss or security issues, broken idempotency or migrations, missing tests for new behaviour, and violations of the repo's rules. $rules
+instructions="Review the changes on this branch: run git diff $base...HEAD and git log $base..HEAD in this repository, and read the changed files as needed. Review them as a senior engineer. Report only real problems, most severe first: correctness bugs, data loss or security issues, broken idempotency or migrations, missing tests for new behaviour, and violations of the repo's rules. $rules
 Severity (James 2026-11-24; a P1 blocks landing, so it must be earned). Start every finding with its tag: [P0] or [P1] (blocks), [P2] or [P3] (ships; filed as a follow-up).
-- A [P0]/[P1] must cite file:line ranges INSIDE this branch's own diff (lines git diff origin/main...HEAD adds or changes) and give a concrete failure scenario: the input or sequence, what happens, and why it is wrong. No cited diff line or no concrete scenario: it is [P2] at most.
+- A [P0]/[P1] must cite file:line ranges INSIDE this branch's own diff (lines git diff $base...HEAD adds or changes) and give a concrete failure scenario: the input or sequence, what happens, and why it is wrong. No cited diff line or no concrete scenario: it is [P2] at most.
 - A problem in code this branch does not change (pre-existing on main), however serious, is [P2] at most: name it as a follow-up, never as a blocker.
 - Style, naming, taste, speculative risks and 'consider' suggestions are [P3].
 For each finding give file:line, what goes wrong and a concrete scenario. End your answer with exactly one final line: 'VERDICT: CLEAN' if there is no [P0]/[P1] finding and nothing else worth reporting, or 'VERDICT: FINDINGS' otherwise. ${focus:+Focus: $focus}"

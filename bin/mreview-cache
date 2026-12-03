@@ -16,9 +16,13 @@ cmd=${1:-}; wt=${2:-}
 [ -n "$cmd" ] && [ -n "$wt" ] || { echo "usage: mreview-cache id|verdict|ensure <worktree>" >&2; exit 2; }
 here="$(dirname "$(readlink -f "$0")")"
 
+# The repo's default branch (James 2026-12-03: headless, plutocracy and related-products are on master).
+# MREVIEW_BASE (a lane's --onto, from mready) overrides it, for both the key and the review itself.
+default_base() { [ -n "${MREVIEW_BASE:-}" ] && { echo "$MREVIEW_BASE"; return; }; git -C "$1" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main; }
+
 review_id() { # <wt> [base-ref]
   local base mb
-  base=${2:-origin/main}
+  base=${2:-$(default_base "$1")}
   mb=$(git -C "$1" merge-base HEAD "$base" 2>/dev/null) || { echo "mreview-cache: no merge-base with $base" >&2; return 1; }
   local p; p=$(git -C "$1" diff --binary "$mb" HEAD | git patch-id --verbatim | awk '{print $1}')
   echo "${p:-empty}"
@@ -62,7 +66,7 @@ verdict() { # <wt>
 }
 
 case "$cmd" in
-  id) review_id "$wt" "${3:-origin/main}" ;;
+  id) review_id "$wt" "${3:-$(default_base "$wt")}" ;;
   verdict) verdict "$wt" ;;
   ensure)
     v=$(verdict "$wt")
