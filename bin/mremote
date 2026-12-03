@@ -16,6 +16,8 @@
 #   the install follows its lockfiles (bun/npm/pnpm/yarn, rustup for Cargo; ~/.config/orchestrate/<repo>/remote-install
 #   overrides), and a ready-check script outside the worktree (mready's) is shipped with its paths rewritten and its
 #   logs brought back. A script that uses other paths of this machine runs locally (75).
+# - MREMOTE_GPU=1: a GPU instance with Chrome on the GPU (BROWSER_PATH=/usr/local/bin/chrome-gpu), for WebGL captures.
+#   MREMOTE_PULL="<paths…>" brings those worktree paths back after the command (e.g. a capture's output dir).
 # - Exit 75 = remote unavailable (no capacity, cap reached, setup missing): the caller runs locally.
 #   mremote --gc   tidy stale/orphaned instances.   mremote --release   give back this worktree's.
 # - MREMOTE_FLEET=us (James 2026-11-26, Brainz decision-ci-runs-on-spot-in-a-us-region-…): the CI gate fleet in the
@@ -55,13 +57,24 @@ JOBTO=${MREMOTE_JOB_TIMEOUT:-3600}
 BUN_V=${MREMOTE_BUN:-$(git -C "$HOME/code/manifold" show origin/main:.bun-version 2>/dev/null || bun --version 2>/dev/null || echo 1.4.4)}
 NODE_V=$(node --version 2>/dev/null || echo v24.19.0)
 AMI="resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+# MREMOTE_GPU=1 (James 2026-12-03: browser checks and metro's WebGL captures leave this machine): a GPU instance
+# (g4dn.xlarge, NVIDIA T4; the NVIDIA-driver AL2023 image) with Chrome, whose WebGL renders on the GPU through
+# /usr/local/bin/chrome-gpu (ANGLE on EGL; swiftshader flags dropped) and BROWSER_PATH points there. Its own pool
+# (Purpose tag orchestrate-heavy-gpu, MREMOTE_GPU_POOL on-demand that stop when idle, spot overflow to MREMOTE_GPU_MAX).
+GPU=${MREMOTE_GPU:-0}
+PURPOSE=orchestrate-heavy; sfx=""
+if [ "$GPU" = 1 ]; then
+  TYPE=${MREMOTE_GPU_TYPE:-g4dn.xlarge}; MAX=${MREMOTE_GPU_MAX:-6}; POOL=${MREMOTE_GPU_POOL:-2}; DISK=${MREMOTE_GPU_DISK_GB:-100}
+  AMI="resolve:ssm:/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
+  PURPOSE=orchestrate-heavy-gpu; sfx=.gpu
+fi
 state="$HOME/.cache/orchestrate/remote"; mkdir -p "$state"
 log() { echo "mremote: $*" >&2; }
 
 # All tagged instances: id, state, pool(0/1), lane, launch time.
-list() { aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values=orchestrate-heavy Name=instance-state-name,Values=pending,running,stopping,stopped \
+list() { aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values=$PURPOSE Name=instance-state-name,Values=pending,running,stopping,stopped \
   --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Lane`]|[0].Value,LaunchTime]' --output text 2>/dev/null; }
-set_lane() { aws ec2 create-tags "${P[@]}" --resources "$1" --tags Key=Lane,Value="$2" Key=Name,Value="heavy-${2:-pool}" >/dev/null 2>&1; }
+set_lane() { aws ec2 create-tags "${P[@]}" --resources "$1" --tags Key=Lane,Value="$2" Key=Name,Value="heavy$sfx-${2:-pool}" >/dev/null 2>&1; }
 give_back() { # <id> <pool>
   if [ "$2" = 1 ]; then aws ec2 stop-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1; set_lane "$1" ""
   else aws ec2 terminate-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1; fi
@@ -79,7 +92,9 @@ if [ "${1:-}" = --gc ]; then
     elif [ "$st" != stopped ] && { [ "$age" -gt "$HARD" ] || [ "$gone" = 1 ]; }; then
       give_back "$id" 0; log "terminated overflow $id ($lane, ${age}m)"
     fi
-  done; exit 0
+  done
+  [ "$GPU" = 1 ] || MREMOTE_GPU=1 "$0" --gc
+  exit 0
 fi
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { log "not in a git worktree"; exit 75; }
@@ -89,7 +104,7 @@ key=$(basename "$root"); rel=$(realpath --relative-to="$root" "$PWD")
 dbase=$(git -C "$root" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
 repo_name=$(basename "$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")")
 branch=$(git -C "$root" symbolic-ref --short -q HEAD || echo lane)
-idf="$state/$key.id"
+idf="$state/$key$sfx.id"
 
 if [ "${1:-}" = --release ] && [ "$FLEET" = us ]; then gate release "$key"; exit 0; fi
 if [ "${1:-}" = --release ]; then
@@ -142,6 +157,19 @@ systemctl enable docker
 mkdir -p /usr/local/lib/docker/cli-plugins
 curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
 curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$BUN_V" >>/var/log/mremote-boot.log 2>&1
+$([ "$GPU" = 1 ] && cat <<'G'
+printf '[google-chrome]\nname=google-chrome\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\nenabled=1\ngpgcheck=1\ngpgkey=https://dl.google.com/linux/linux_signing_key.pub\n' > /etc/yum.repos.d/google-chrome.repo
+dnf install -y -q google-chrome-stable >>/var/log/mremote-boot.log 2>&1
+cat > /usr/local/bin/chrome-gpu <<'W'
+#!/bin/bash
+# Chrome with WebGL on the instance's NVIDIA GPU (ANGLE on EGL; Vulkan gives no WebGL here). Software-GL flags the
+# caller passes (swiftshader, --disable-gpu) are dropped so the GPU is used.
+a=(); for x in "$@"; do case "$x" in --use-angle=swiftshader|--enable-unsafe-swiftshader|--use-gl=swiftshader|--disable-gpu|--use-angle=swiftshader-webgl) ;; *) a+=("$x") ;; esac; done
+exec /opt/google/chrome/chrome --use-gl=angle --use-angle=gl-egl --ignore-gpu-blocklist --enable-gpu "${a[@]}"
+W
+chmod 755 /usr/local/bin/chrome-gpu
+G
+)
 cat > /usr/local/bin/mremote-boot <<'B'
 #!/bin/bash
 shutdown -h +$HARD
@@ -179,7 +207,7 @@ launch() { # <pool 0|1> → new instance id
     --iam-instance-profile Name="$MREMOTE_PROFILE_NAME" --security-group-ids "$MREMOTE_SG"
     --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":$DISK,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]"
     --metadata-options HttpTokens=required --user-data "file://$ud"
-    --tag-specifications "ResourceType=instance,Tags=[{Key=Purpose,Value=orchestrate-heavy},{Key=Pool,Value=$pool},{Key=Lane,Value=$key},{Key=Name,Value=heavy-$key}]"
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Purpose,Value=$PURPOSE},{Key=Pool,Value=$pool},{Key=Lane,Value=$key},{Key=Name,Value=heavy$sfx-$key}]"
     --query 'Instances[0].InstanceId' --output text)
   local id
   if [ "$pool" = 1 ]; then
@@ -208,7 +236,7 @@ acquire() { # → instance id for this worktree
     rm -f "$idf"
   fi
   # Claim a free (stopped, unassigned or orphaned) pool instance; one claim at a time machine-wide.
-  exec 7>"$state/pool.lock"; flock 7
+  exec 7>"$state/pool$sfx.lock"; flock 7
   local cand; cand=$(list | awk '$3=="1" && ($2=="stopped"||$2=="stopping") {print $1, $4}' | while read -r i l; do
       if [ "$l" = None ] || [ -z "$l" ] || [ ! -d "$HOME/code/$l" ]; then echo "$i"; break; fi; done)
   if [ -n "$cand" ]; then
@@ -306,6 +334,7 @@ else
 fi
 okey="overlays/$key-$(date +%s%N).tgz"; tar -C "$ov" -czf "$ov.tgz" changes.patch untracked.tgz $([ -n "$script_dir" ] && echo script.sh)
 lkey="logs/$key-$(date +%s%N).tgz"
+pkey="pull/$key-$(date +%s%N).tgz"   # MREMOTE_PULL="<paths…>" (relative to the worktree): what the command made comes back
 aws s3 cp --quiet "${P[@]}" "$ov.tgz" "s3://$MREMOTE_BUCKET/$okey" || { log "overlay upload failed"; exit 75; }
 rm -rf "$ov" "$ov.tgz"
 
@@ -374,6 +403,7 @@ $deployed_ship
 # mremote: install
 $install_block
 cd \$w/$rel && $cmd; rc=\$?
+$([ -n "${MREMOTE_PULL:-}" ] && printf 'cd /work/%s && tar -czf /tmp/%s-pull.tgz --ignore-failed-read %s 2>/dev/null; aws s3 cp --quiet /tmp/%s-pull.tgz s3://%s/%s && rm -f /tmp/%s-pull.tgz\n' "$key" "$key" "$MREMOTE_PULL" "$key" "$MREMOTE_BUCKET" "$pkey" "$key")
 if [ -d /tmp/$key-logs ]; then tar -czf /tmp/$key-logs.tgz -C /tmp/$key-logs . && aws s3 cp --quiet /tmp/$key-logs.tgz s3://$MREMOTE_BUCKET/$lkey; rm -rf /tmp/$key-logs /tmp/$key-logs.tgz /tmp/$key-script.sh; fi
 exit \$rc
 EOF
@@ -388,6 +418,7 @@ touch /run/mremote.busy /run/mremote.last /run/mremote.used
 shutdown -c 2>/dev/null; shutdown -h +$(( JOBTO / 60 + 5 )) 2>/dev/null
 trap 'rm -f /run/mremote.busy; touch /run/mremote.last; shutdown -c 2>/dev/null; shutdown -h +$HARD 2>/dev/null' EXIT
 export AWS_DEFAULT_REGION=${MREMOTE_REGION:-ap-southeast-2} PATH=/usr/local/bin:\$PATH MANIFOLD_TEST_SHARDS=\${MANIFOLD_TEST_SHARDS:-8} CI=1
+$([ "$GPU" = 1 ] && echo 'export BROWSER_PATH=/usr/local/bin/chrome-gpu')
 # Same Node as the orchestrator's machine (Angular's CLI needs a recent one): installed once, kept on disk.
 na=\$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')
 [ "\$(node --version 2>/dev/null)" = "v24.19.0" ] || { curl -fsSL https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-\$na.tar.xz -o /tmp/node.txz && tar -xJf /tmp/node.txz -C /usr/local --strip-components=1 && rm -f /tmp/node.txz; }
@@ -424,6 +455,11 @@ rc=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id 
 pre="$outp/$cid/$id/awsrunShellScript/0.awsrunShellScript"
 aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stdout" - 2>/dev/null
 aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stderr" - >&2 2>/dev/null
+if [ -n "${MREMOTE_PULL:-}" ]; then
+  tp=$(mktemp) && aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pkey" "$tp" 2>/dev/null && tar -xzf "$tp" -C "$root" \
+    && log "pulled back: $MREMOTE_PULL" || log "nothing pulled back for: $MREMOTE_PULL"
+  rm -f "$tp"
+fi
 if [ -n "$script_dir" ]; then
   tl=$(mktemp) && aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$lkey" "$tl" 2>/dev/null && tar -xzf "$tl" -C "$script_dir" \
     && find "$script_dir" -type f -newer "$tl" -o -type f -name '*.log' | while read -r f; do sed -i -e "s#/work/$key#$root#g" -e "s#/tmp/$key-logs#$script_dir#g" "$f" 2>/dev/null; done
