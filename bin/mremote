@@ -12,6 +12,10 @@
 # - Code: two synthetic commits (origin/main's tree, then HEAD's tree), so `git diff origin/main...HEAD`
 #   works with no history to ship, plus the uncommitted diff and untracked files as an overlay.
 # - Runs via SSM (no inbound ports), returns the command's exit code, prints stdout/stderr after.
+# - Any repo (James 2026-12-03: every lane's verification leaves this machine): the base is the repo's default branch,
+#   the install follows its lockfiles (bun/npm/pnpm/yarn, rustup for Cargo; ~/.config/orchestrate/<repo>/remote-install
+#   overrides), and a ready-check script outside the worktree (mready's) is shipped with its paths rewritten and its
+#   logs brought back. A script that uses other paths of this machine runs locally (75).
 # - Exit 75 = remote unavailable (no capacity, cap reached, setup missing): the caller runs locally.
 #   mremote --gc   tidy stale/orphaned instances.   mremote --release   give back this worktree's.
 # - MREMOTE_FLEET=us (James 2026-11-26, Brainz decision-ci-runs-on-spot-in-a-us-region-…): the CI gate fleet in the
@@ -80,6 +84,10 @@ fi
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { log "not in a git worktree"; exit 75; }
 key=$(basename "$root"); rel=$(realpath --relative-to="$root" "$PWD")
+# The repo's default branch is the base (James 2026-12-03: every repo's checks, not just manifold's; headless is on
+# master). The instance sees it as origin/main and as origin/<that branch>.
+dbase=$(git -C "$root" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+repo_name=$(basename "$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")")
 branch=$(git -C "$root" symbolic-ref --short -q HEAD || echo lane)
 idf="$state/$key.id"
 
@@ -238,8 +246,8 @@ export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z" GIT_COMMITTER_DATE="2000-01-01T00:
 # MREMOTE_REV=<sha> ships exactly that commit and nothing uncommitted (a merge gate vouching for a SHA must run that
 # SHA). MREMOTE_HISTORY=1 replays the real commits from the merge base (each message, trailers and author kept), so a
 # gate that reads history (lint:limits' Limits-Approved-By, per-commit checks) sees it; otherwise one synthetic commit.
-if [ "${MREMOTE_HISTORY:-0}" = 1 ] && [ "$(git -C "$root" rev-list --merges "origin/main..$rev" | wc -l)" = 0 ]; then
-  mb=$(git -C "$root" merge-base origin/main "$rev")
+if [ "${MREMOTE_HISTORY:-0}" = 1 ] && [ "$(git -C "$root" rev-list --merges "$dbase..$rev" | wc -l)" = 0 ]; then
+  mb=$(git -C "$root" merge-base "$dbase" "$rev")
   B=$(git -C "$root" commit-tree "$mb^{tree}" -m base </dev/null)
   H=$B
   for c in $(git -C "$root" rev-list --reverse "$mb..$rev"); do
@@ -249,8 +257,8 @@ if [ "${MREMOTE_HISTORY:-0}" = 1 ] && [ "$(git -C "$root" rev-list --merges "ori
   done
 else
   # A gate that reads history must get it: merge commits cannot be replayed, so it runs where the history is.
-  [ "${MREMOTE_HISTORY:-0}" = 1 ] && { log "origin/main..$rev holds merge commits, which mremote cannot ship as history: run it locally"; exit 75; }
-  B=$(git -C "$root" commit-tree "$(git -C "$root" rev-parse 'origin/main^{tree}')" -m base </dev/null)
+  [ "${MREMOTE_HISTORY:-0}" = 1 ] && { log "$dbase..$rev holds merge commits, which mremote cannot ship as history: run it locally"; exit 75; }
+  B=$(git -C "$root" commit-tree "$(git -C "$root" rev-parse "$dbase^{tree}")" -m base </dev/null)
   H=$(git -C "$root" commit-tree "$rev^{tree}" -p "$B" -m head </dev/null)
 fi
 git -C "$root" update-ref "refs/mremote/$key/base" "$B"; git -C "$root" update-ref "refs/mremote/$key/head" "$H"
@@ -277,12 +285,27 @@ if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/
   rm -f "$tmpb"
 fi
 ov=$(mktemp -d)
+# A ready-check script outside the worktree (mready writes its typecheck/tests scripts into its own tmp dir, and they
+# write per-workspace logs beside themselves; James 2026-12-03: every verification leaves this machine): ship a copy
+# with the worktree's path and its own dir rewritten for the instance; its logs come back into that dir after.
+script_dir=""
+args=("$@"); j=0
+while [ "${args[$j]:-}" = timeout ] || [[ "${args[$j]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${args[$j]:-}" = env ] || [[ "${args[$j]:-}" =~ ^[A-Z_][A-Z0-9_]*= ]]; do j=$((j+1)); done
+sc=${args[$j]:-}
+if [[ "$sc" = /* ]] && [ -f "$sc" ] && [[ "$(realpath "$sc")" != "$root"/* ]]; then
+  script_dir=$(dirname "$(realpath "$sc")")
+  sed -e "s#$root#/work/$key#g" -e "s#$script_dir#/tmp/$key-logs#g" "$sc" > "$ov/script.sh"
+  # Anything else of this machine's in it (another tool's path): it can't run there.
+  if grep -q "$HOME/" "$ov/script.sh"; then rm -rf "$ov"; log "$(basename "$sc") uses this machine's paths: run it locally"; exit 75; fi
+  args[$j]="/tmp/$key-script.sh"; set -- "${args[@]}"
+fi
 if [ -n "${MREMOTE_REV:-}" ]; then : > "$ov/changes.patch"; tar -czf "$ov/untracked.tgz" -T /dev/null
 else
   git -C "$root" diff --binary HEAD > "$ov/changes.patch"
   git -C "$root" ls-files -o --exclude-standard -z | tar --null -C "$root" -T - -czf "$ov/untracked.tgz" 2>/dev/null || tar -czf "$ov/untracked.tgz" -T /dev/null
 fi
-okey="overlays/$key-$(date +%s%N).tgz"; tar -C "$ov" -czf "$ov.tgz" changes.patch untracked.tgz
+okey="overlays/$key-$(date +%s%N).tgz"; tar -C "$ov" -czf "$ov.tgz" changes.patch untracked.tgz $([ -n "$script_dir" ] && echo script.sh)
+lkey="logs/$key-$(date +%s%N).tgz"
 aws s3 cp --quiet "${P[@]}" "$ov.tgz" "s3://$MREMOTE_BUCKET/$okey" || { log "overlay upload failed"; exit 75; }
 rm -rf "$ov" "$ov.tgz"
 
@@ -291,6 +314,29 @@ rm -rf "$ov" "$ov.tgz"
 # command) runs as `gate` on the CI gate fleet (MREMOTE_FLEET=us), so a lane's install cannot change the toolchain
 # the next lane runs, and as root on the Sydney pool as before.
 cmd=$(printf '%q ' "$@")
+# The install, by the repo's lockfiles (James 2026-12-03: every repo, not only bun ones), in every folder that has one;
+# ~/.config/orchestrate/<repo>/remote-install (shell) overrides it.
+install_for() { # <dir relative to the root>: install lines for the lockfiles the revision has there
+  local d=$1 p; p=${d:+$d/}
+  local files; files=$(git -C "$root" ls-tree --name-only "$rev" -- "${p}bun.lock" "${p}bun.lockb" "${p}package-lock.json" "${p}pnpm-lock.yaml" "${p}yarn.lock" "${p}Cargo.toml" 2>/dev/null)
+  local c="cd \$w/${d:-.}"
+  case "$files" in *bun.lock*) echo "($c && { bun install --silent >>/tmp/$key-install.log 2>&1 || bun install --silent >>/tmp/$key-install.log 2>&1; }) || { echo 'mremote: bun install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *package-lock.json*) echo "($c && npm ci --no-audit --no-fund --loglevel=error >>/tmp/$key-install.log 2>&1) || { echo 'mremote: npm ci failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *pnpm-lock.yaml*) echo "($c && corepack enable >/dev/null 2>&1; pnpm install --frozen-lockfile --silent >>/tmp/$key-install.log 2>&1) || { echo 'mremote: pnpm install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *yarn.lock*) echo "($c && corepack enable >/dev/null 2>&1; yarn install --immutable >>/tmp/$key-install.log 2>&1) || { echo 'mremote: yarn install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+  esac
+  case "$files" in *Cargo.toml*) echo "[ -x \$HOME/.cargo/bin/cargo ] || curl --proto =https -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>/tmp/$key-install.log 2>&1; . \$HOME/.cargo/env" ;; esac
+}
+if [ -s "$HOME/.config/orchestrate/$repo_name/remote-install" ]; then install_block=$(cat "$HOME/.config/orchestrate/$repo_name/remote-install")
+else
+  # Every folder of the revision with a lockfile (a monorepo's packages install on their own; one package's tests can
+  # start another's app), the root first, at most 12; node_modules and vendored trees never count.
+  install_block=""
+  while read -r dir; do install_block+=$(install_for "$dir")$'\n'; done < <(
+    git -C "$root" ls-tree -r --name-only "$rev" | grep -E '(^|/)(bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.toml)$' \
+      | grep -vE '(^|/)(node_modules|vendor|third_party)/' | xargs -r -n1 dirname | sed 's#^\.$##' | sort -u | head -12)
+  install_block+=$'\n''[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent >/dev/null 2>&1)'
+fi
 bunv=$(git -C "$root" show "$rev:.bun-version" 2>/dev/null || echo "$BUN_V")
 # The deployed commits' objects, indexed, grafted shallow (their real ids resolve, their parents are not needed) and
 # checked whole; then MANIFOLD_DEPLOYED_SHA for the command. Only when there is something to ship.
@@ -316,17 +362,20 @@ set -o pipefail
 w=/work/$key; mkdir -p /work; find /work -mindepth 1 -maxdepth 1 ! -name $key -exec rm -rf {} + 2>/dev/null; mkdir -p \$w; cd \$w
 [ -d .git ] || { git init -q; git config user.email r@l; git config user.name r; }
 aws s3 cp --quiet s3://$MREMOTE_BUCKET/$bkey /tmp/$key.bundle
-git fetch -q /tmp/$key.bundle "+refs/mremote/$key/head:refs/mremote/head" "+refs/mremote/$key/base:refs/remotes/origin/main" || exit 1
+git fetch -q /tmp/$key.bundle "+refs/mremote/$key/head:refs/mremote/head" "+refs/mremote/$key/base:refs/remotes/origin/main" $([ "$dbase" = origin/main ] || echo "+refs/mremote/$key/base:refs/remotes/$dbase") || exit 1
 git checkout -q -f -B $branch refs/mremote/head || exit 1
 git clean -qfdx -e node_modules -e '**/node_modules' -e .bun
 aws s3 cp --quiet s3://$MREMOTE_BUCKET/$okey /tmp/$key-ov.tgz && mkdir -p /tmp/$key-ov && tar -xzf /tmp/$key-ov.tgz -C /tmp/$key-ov
 [ -s /tmp/$key-ov/changes.patch ] && git apply --binary --whitespace=nowarn /tmp/$key-ov/changes.patch
 tar -xzf /tmp/$key-ov/untracked.tgz -C \$w
+[ -f /tmp/$key-ov/script.sh ] && { install -m 755 /tmp/$key-ov/script.sh /tmp/$key-script.sh; rm -rf /tmp/$key-logs; mkdir -p /tmp/$key-logs; }
 rm -rf /tmp/$key-ov /tmp/$key-ov.tgz /tmp/$key.bundle
 $deployed_ship
-bun install --silent >/tmp/$key-install.log 2>&1 || bun install --silent >>/tmp/$key-install.log 2>&1 || { echo "mremote: bun install failed"; tail -20 /tmp/$key-install.log; exit 1; }
-[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent >/dev/null 2>&1)
-cd \$w/$rel && $cmd
+# mremote: install
+$install_block
+cd \$w/$rel && $cmd; rc=\$?
+if [ -d /tmp/$key-logs ]; then tar -czf /tmp/$key-logs.tgz -C /tmp/$key-logs . && aws s3 cp --quiet /tmp/$key-logs.tgz s3://$MREMOTE_BUCKET/$lkey; rm -rf /tmp/$key-logs /tmp/$key-logs.tgz /tmp/$key-script.sh; fi
+exit \$rc
 EOF
 )
 work64=$(printf '%s' "$work" | base64 -w0)
@@ -375,5 +424,10 @@ rc=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id 
 pre="$outp/$cid/$id/awsrunShellScript/0.awsrunShellScript"
 aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stdout" - 2>/dev/null
 aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stderr" - >&2 2>/dev/null
+if [ -n "$script_dir" ]; then
+  tl=$(mktemp) && aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$lkey" "$tl" 2>/dev/null && tar -xzf "$tl" -C "$script_dir" \
+    && find "$script_dir" -type f -newer "$tl" -o -type f -name '*.log' | while read -r f; do sed -i -e "s#/work/$key#$root#g" -e "s#/tmp/$key-logs#$script_dir#g" "$f" 2>/dev/null; done
+  rm -f "$tl"
+fi
 [ "$st" = Success ] || log "status $st"
 case "$rc" in ''|-1) [ "$st" = Success ] && exit 0; exit 1 ;; *) exit "$rc" ;; esac

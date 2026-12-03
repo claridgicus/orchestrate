@@ -36,8 +36,38 @@ fi
 # below (a typecheck/tsc/tsgo/docs:check command, or one of mready's own mready-*.sh check scripts: its
 # typecheck and, since James 2026-11-26, mready-tests.sh, the lane's changed-file tests only) and pins
 # them to a worker block (MREADY_CPUS overrides), or, when neither is free at once, to the Mac (mmac-ready).
+# Remote first for ready checks too (James 2026-12-03): mremote runs them on an EC2 instance; 75 = unavailable, then
+# the worker blocks and the Mac as before. remote_eligible is defined below; this runs it before the local queue.
+remote_eligible() {
+  [ "${MREMOTE:-1}" = 1 ] || return 1
+  # mremote ships the diff against the repo's default branch; a repo without one would get a false failure.
+  git rev-parse -q --verify "$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)" >/dev/null 2>&1 || return 1
+  local a=("$@")
+  while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ] || [[ "${a[0]:-}" =~ ^[A-Z_][A-Z0-9_]*= ]]; do a=("${a[@]:1}"); done
+  local s="${a[*]}"
+  env | grep -qE '^[A-Z_]*(DATABASE|PG|POSTGRES|REDIS|VALKEY|NATS|S3)[A-Z_]*(URL|HOST)=.*(localhost|127\.0\.0\.1)' && return 1  # a local service the remote can't reach (not proxies like ANTHROPIC_BASE_URL)
+  # Every typecheck, lint and test leaves this machine (James 2026-12-03: "any lane doing verification should use aws
+  # spot instances - we're lagging my computer too much"): read-only checks, whole suites or single files, and
+  # mready's ready-check scripts (mremote ships them). Writes (install, generate, commit, build, stack up) and e2e,
+  # which needs the compose stack, stay here.
+  [[ "$s" =~ (e2e|stack\ |docker|compose|generate|install|commit|build|deploy|migrate|seed) ]] && return 1
+  [[ "$s" =~ ^(bun\ run|npm\ run|pnpm(\ run)?|yarn(\ run)?)\ (test|typecheck|lint|check|tsc|docs:check|test:[a-z0-9:-]+|lint:[a-z0-9:-]+|typecheck:[a-z0-9:-]+|check:[a-z0-9:-]+)(\ |$) ]] && return 0
+  [[ "$s" =~ ^(bun\ test|npm\ test|pnpm\ test|yarn\ test)(\ |$) ]] && return 0
+  [[ "$s" =~ ^(bunx\ |npx\ )?(vitest|tsc|tsgo|eslint|jest|ng\ test)(\ |$) ]] && return 0
+  [[ "$s" =~ ^(bunx\ |npx\ )?biome\ (check|lint|ci|format\ --check)(\ |$) ]] && return 0
+  [[ "$s" =~ ^cargo\ (test|check|clippy|nextest|fmt\ --check)(\ |$) ]] && return 0
+  [[ "$s" =~ ^bun\ scripts/(coverage-gate|lint-[a-z-]+)\.ts(\ |$) ]] && return 0
+  [[ "${a[0]:-}" =~ /mready-[a-z-]+\.sh$ ]] && return 0   # mready's ready-check scripts (shipped by mremote)
+  return 1
+}
+
+mheavy_try_remote() {
+  remote_eligible "$@" && git rev-parse --show-toplevel >/dev/null 2>&1 || return 75
+  mremote -- "$@"
+}
 if [ "${MHEAVY_READY_CHECK:-0}" = 1 ] && [ "${MHEAVY_LANDING:-0}" != 1 ]; then
   if [[ "$*" =~ (typecheck|(^|[\ /])tsc(\ |$)|tsgo|docs:check|mready-tests\.sh|mready-[a-z-]+\.sh) ]]; then
+    mheavy_try_remote "$@"; rc=$?; [ $rc -ne 75 ] && exit $rc
     # Either worker block (8-15 slot0, 16-23 slot1), whichever frees first (2026-11-24: one block queued 19 lanes).
     w=0
     while :; do
@@ -104,20 +134,6 @@ fi
 # so does a run pointed at a local service (a *_URL env on localhost/127.0.0.1, e.g. a scratch Postgres).
 # mremote exits 75 when the remote is unavailable; then the step runs locally as before.
 # MREMOTE=0 turns it off.
-remote_eligible() {
-  [ "${MREMOTE:-1}" = 1 ] || return 1
-  # mremote diffs against origin/main; a repo without it would get a false failure (rc 1), not a fallback.
-  git rev-parse -q --verify origin/main >/dev/null 2>&1 || return 1
-  local a=("$@")
-  while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ]; do a=("${a[@]:1}"); done
-  local s="${a[*]}"
-  env | grep -qE '^[A-Z_]*(DATABASE|PG|POSTGRES|REDIS|VALKEY|NATS|S3)[A-Z_]*(URL|HOST)=.*(localhost|127\.0\.0\.1)' && return 1  # a local service the remote can't reach (not proxies like ANTHROPIC_BASE_URL)
-  # Only whole test suites go remote (James 2026-11-07: spin up just for testing). Lint, tsc, docs and a single
-  # test file finish in under a minute locally, where a remote run pays a boot, a bundle, an install and a 5-minute
-  # idle tail; e2e needs the compose stack, which the instances cannot build.
-  [[ "$s" =~ ^(bun\ run\ (test|test:[a-z:-]+)|bun\ scripts/coverage-gate\.ts)(\ |$) ]] && return 0
-  [[ "$s" =~ ^bun\ test(\ +--[a-z=0-9-]+)*$ ]]  # a whole `bun test`, no file or path arguments
-}
 if [ "${MHEAVY_LANDING:-0}" != 1 ] && remote_eligible "$@" && git rev-parse --show-toplevel >/dev/null 2>&1; then
   case "$*" in *e2e/run.sh*) export MREMOTE_JOB_TIMEOUT=${MREMOTE_JOB_TIMEOUT:-7200} ;; esac  # the e2e suite runs long
   mremote -- "$@"; rc=$?

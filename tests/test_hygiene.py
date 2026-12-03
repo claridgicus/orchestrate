@@ -465,7 +465,7 @@ esac
         inst = self.root / 'instance'
         self.call('git', 'init', '-q', str(inst))
         self.call('git', '-C', inst, 'fetch', '-q', bundles[0], f'+refs/mremote/{wt.name}/head:refs/mremote/head')
-        block = work[work.index('aws s3 cp --quiet s3://b/bundles/'):work.index('bun install --silent')]
+        block = work[work.index('aws s3 cp --quiet s3://b/bundles/'):work.index('# mremote: install')]
         out = self.call('bash', '-c', 'set -o pipefail\n' + block + 'echo "deployed=$MANIFOLD_DEPLOYED_SHA"', cwd=inst).stdout
         self.assertIn(f'deployed={self.base}', out)
         self.assertEqual((inst / '.git/shallow').read_text(), self.base + '\n')
