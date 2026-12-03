@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# mremote-setup: one-time (idempotent) setup of the remote heavy-job runner in the TEST AWS account
+# (profile `test`, ap-southeast-2; never the prod account). Creates:
+#   - S3 bucket orchestrate-heavy-<acct> (objects expire after 1 day) for code bundles and job output
+#   - IAM role + instance profile orchestrate-heavy (SSM core + read/write on its own bucket only)
+#   - a security group in the default VPC with NO inbound rules (SSM needs none)
+# James 2026-11-07: "spin up an ec2 that has a defined timeout" so heavy jobs leave his machine.
+set -euo pipefail
+P=(--profile test --region ap-southeast-2)
+acct=$(aws sts get-caller-identity --profile test --query Account --output text)
+[ "$acct" = 897722662127 ] || { echo "mremote-setup: unexpected account $acct (expected the test account)" >&2; exit 1; }
+bucket="orchestrate-heavy-$acct"
+if ! aws s3api head-bucket --bucket "$bucket" "${P[@]}" 2>/dev/null; then
+  aws s3api create-bucket --bucket "$bucket" "${P[@]}" --create-bucket-configuration LocationConstraint=ap-southeast-2 >/dev/null
+  aws s3api put-public-access-block --bucket "$bucket" "${P[@]}" --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+fi
+aws s3api put-bucket-lifecycle-configuration --bucket "$bucket" "${P[@]}" --lifecycle-configuration '{"Rules":[{"ID":"expire","Status":"Enabled","Filter":{"Prefix":""},"Expiration":{"Days":1}}]}'
+role=orchestrate-heavy
+if ! aws iam get-role --role-name "$role" --profile test >/dev/null 2>&1; then
+  aws iam create-role --role-name "$role" --profile test --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
+fi
+aws iam attach-role-policy --role-name "$role" --profile test --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+aws iam put-role-policy --role-name "$role" --profile test --policy-name bucket --policy-document "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\"],\"Resource\":\"arn:aws:s3:::$bucket/*\"},{\"Effect\":\"Allow\",\"Action\":[\"s3:ListBucket\"],\"Resource\":\"arn:aws:s3:::$bucket\"}]}"
+if ! aws iam get-instance-profile --instance-profile-name "$role" --profile test >/dev/null 2>&1; then
+  aws iam create-instance-profile --instance-profile-name "$role" --profile test >/dev/null
+  aws iam add-role-to-instance-profile --instance-profile-name "$role" --role-name "$role" --profile test
+fi
+vpc=$(aws ec2 describe-vpcs "${P[@]}" --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
+sg=$(aws ec2 describe-security-groups "${P[@]}" --filters Name=group-name,Values=orchestrate-heavy Name=vpc-id,Values="$vpc" --query 'SecurityGroups[0].GroupId' --output text)
+if [ "$sg" = None ] || [ -z "$sg" ]; then
+  sg=$(aws ec2 create-security-group "${P[@]}" --group-name orchestrate-heavy --description "orchestrate heavy jobs: no inbound" --vpc-id "$vpc" --query GroupId --output text)
+fi
+mkdir -p "$HOME/.config/orchestrate"
+cat > "$HOME/.config/orchestrate/mremote.env" <<EOF
+MREMOTE_BUCKET=$bucket
+MREMOTE_SG=$sg
+MREMOTE_PROFILE_NAME=$role
+MREMOTE_VPC=$vpc
+EOF
+echo "mremote-setup: ok (bucket $bucket, sg $sg, profile $role, vpc $vpc)"

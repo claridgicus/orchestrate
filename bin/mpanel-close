@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# mpanel-close <terminal> [tab]: close a finished lane's herdr panel for good (James 2026-12-03: "when an
+# orchestrator closes out a lane it needs to close the herdr panel as well"). Every path that closes a lane, its
+# lane manager or a replaced role pane goes through this (mdone, mlead close, msweep).
+#
+# Lane terminals run with herdr's keep on, so `hc kill` alone only swaps the program for a shell and the panel
+# stays. This closes the terminal's tab (herdr-app tab.close ends its terminals), but only when nothing else lives
+# in that tab; otherwise, or if the tab won't close, it turns keep off and ends the terminal. Then it checks the
+# terminal is really gone and removes its finished record. It exits 1, saying why, when the panel is still there.
+#   tab: the lane record's tab id; default the terminal's own herdr.tab label.
+#   MPANEL_DRY=1 says what it would do.
+set -uo pipefail
+t=${1:?usage: mpanel-close <terminal> [tab]}
+tab=${2:-}
+dry=${MPANEL_DRY:-0}
+live() { [ "$(hc get "$t" 2>/dev/null | jq -r '.state // empty')" = live ]; }
+j=$(hc get "$t" 2>/dev/null) || { echo "mpanel-close: $t already gone"; exit 0; }
+if [ "$(jq -r '.state // empty' <<<"$j")" != live ]; then
+  [ "$dry" = 1 ] || hc rm "$t" >/dev/null 2>&1
+  echo "mpanel-close: $t had finished; record removed"; exit 0
+fi
+[ -n "$tab" ] && [ "$tab" != - ] || tab=$(jq -r '.labels["herdr.tab"] // empty' <<<"$j")
+where=$(jq -r '.labels.where // empty' <<<"$j")
+shared=""
+if [ -n "$tab" ] && [ -n "$where" ]; then
+  shared=$(hc ls --json 2>/dev/null | jq -r --arg t "$t" --arg w "$where" \
+    '.terminals[] | select(.address != $t and .where == $w and .state == "live") | .address' | paste -sd, -)
+fi
+if [ "$dry" = 1 ]; then
+  if [ -n "$tab" ] && [ -z "$shared" ]; then echo "mpanel-close: would close tab $tab ($where) with $t"
+  else echo "mpanel-close: would end $t (keep off)${shared:+; its tab is shared with $shared}"; fi
+  exit 0
+fi
+how=""
+if [ -n "$tab" ] && [ -z "$shared" ]; then
+  herdr-app do tab.close --id "$tab" --confirmed true >/dev/null 2>&1 && how="tab $tab closed"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do live || break; sleep 0.5; done
+fi
+if live; then
+  hc keep "$t" --off >/dev/null 2>&1
+  hc kill "$t" >/dev/null 2>&1
+  for _ in 1 2 3 4 5 6; do live || break; sleep 0.5; done
+  how="${how:+$how, }terminal ended (keep off)${shared:+; tab shared with $shared, left open}"
+fi
+if live; then echo "mpanel-close: $t is still live after closing (${how:-tab.close failed}); close it by hand" >&2; exit 1; fi
+hc rm "$t" >/dev/null 2>&1
+echo "mpanel-close: $t closed (${how:-gone})"

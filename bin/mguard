@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# mguard: the local guard for main (James 2026-12-03: branch protection, but no paid GitHub features; on the free plan
+# GitHub answers "Upgrade to GitHub Pro" for private repos). A pre-push hook in the parent repo, shared by all its
+# worktrees, refuses any push that updates or deletes the default branch unless ORCHESTRATE_LAND=1 is set, which only
+# the landing tools set (mtrain's squashed push, mland, a repo's own land.sh). Merging a PR on GitHub pushes nothing
+# from here, so it isn't affected. `git push --no-verify` would skip it; the briefs forbid that.
+#
+#   mguard install <repo-dir>   install (or refresh) the hook. An existing plain .git/hooks/pre-push is kept and runs
+#                               after the guard (renamed pre-push.mguard-chained); a repo whose hooks live elsewhere
+#                               (core.hooksPath: husky, lefthook…) is left alone and reported as not guarded.
+#   mguard status [dir…]        every parent repo in ~/code (or those given): guarded, or not and why
+#   mguard uninstall <repo-dir> put the repo's own pre-push back
+set -uo pipefail
+MARK="# mguard: local guard for the default branch"
+
+hooks_dir() { # the repo's hooks dir, or empty + reason on stderr when hooks are managed elsewhere
+  local d=$1 hp
+  hp=$(git -C "$d" config --get core.hooksPath 2>/dev/null)
+  local own; own="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir)/hooks"
+  # core.hooksPath naming the repo's own .git/hooks is the plain hooks dir under another name
+  if [ -n "$hp" ] && [ "$(cd "$d" && realpath -m "$hp")" = "$(realpath -m "$own")" ]; then hp=""; fi
+  if [ -n "$hp" ]; then echo "hooks live in core.hooksPath=$hp (a hook manager); not overwriting them" >&2; return 1; fi
+  echo "$(git -C "$d" rev-parse --path-format=absolute --git-common-dir)/hooks"
+}
+
+hook_text() {
+  cat <<'H'
+#!/usr/bin/env bash
+# mguard: local guard for the default branch
+# Installed by mguard (orchestrate). Refuses pushes that update or delete origin's default branch unless
+# ORCHESTRATE_LAND=1 (the landing tools set it). Lanes push their own <type>/<slug> branch; main moves only by landing.
+remote=${1:-origin}
+def=$(git symbolic-ref --short -q "refs/remotes/$remote/HEAD" 2>/dev/null | sed "s#^$remote/##")
+defs=${def:-main master}   # no origin/HEAD known: guard both usual names
+input=$(cat)
+if [ "${ORCHESTRATE_LAND:-0}" != 1 ]; then
+  while read -r lref lsha rref rsha; do
+    [ -n "${rref:-}" ] || continue
+    for def in $defs; do
+    if [ "$rref" = "refs/heads/$def" ]; then
+      echo "mguard: refusing to push to $remote/$def. Lanes push their own branch (<type>/<slug>) and land through the merge train (mtrain sets ORCHESTRATE_LAND=1)." >&2
+      exit 1
+    fi
+    done
+  done <<<"$input"
+fi
+chained="$(dirname "$0")/pre-push.mguard-chained"
+if [ -x "$chained" ]; then printf '%s\n' "$input" | "$chained" "$@" || exit $?; fi
+exit 0
+H
+}
+
+install_one() {
+  local d=$1 hd hook
+  [ -e "$d/.git" ] || { echo "mguard: $d is not a git checkout" >&2; return 1; }
+  hd=$(hooks_dir "$d") || { echo "mguard: $d not guarded: $(hooks_dir "$d" 2>&1 >/dev/null)"; return 2; }
+  mkdir -p "$hd"; hook="$hd/pre-push"
+  if [ -e "$hook" ] && ! grep -qF "$MARK" "$hook"; then
+    if [ -e "$hook.mguard-chained" ]; then echo "mguard: $d not guarded: both pre-push and pre-push.mguard-chained exist; look first" >&2; return 2; fi
+    mv "$hook" "$hook.mguard-chained"; echo "mguard: $d: its own pre-push now runs after the guard"
+  fi
+  hook_text > "$hook.tmp.$$" && chmod 755 "$hook.tmp.$$" && mv "$hook.tmp.$$" "$hook"
+  echo "mguard: $d guarded (pushes to its default branch need ORCHESTRATE_LAND=1)"
+}
+
+status_one() {
+  local d=$1 hd
+  [ -d "$d/.git" ] || return 0   # a worktree (.git file) shares its parent's hooks; not listed on its own
+  if ! hd=$(hooks_dir "$d" 2>/dev/null); then printf '%-28s NOT guarded: %s\n' "$(basename "$d")" "$(hooks_dir "$d" 2>&1 >/dev/null)"; return; fi
+  if grep -qF "$MARK" "$hd/pre-push" 2>/dev/null; then
+    printf '%-28s guarded%s\n' "$(basename "$d")" "$([ -x "$hd/pre-push.mguard-chained" ] && echo ' (chains its own pre-push)')"
+  else printf '%-28s NOT guarded: no mguard hook (mguard install %s)\n' "$(basename "$d")" "$d"; fi
+}
+
+case "${1:-}" in
+  install) shift; [ $# -ge 1 ] || { echo "usage: mguard install <repo-dir>…" >&2; exit 2; }; rc=0; for d in "$@"; do install_one "$d" || rc=$?; done; exit $rc ;;
+  status) shift; if [ $# -gt 0 ]; then for d in "$@"; do status_one "$d"; done; else for d in "$HOME"/code/*/; do status_one "${d%/}"; done; fi ;;
+  uninstall)
+    d=${2:?usage: mguard uninstall <repo-dir>}; hd=$(hooks_dir "$d") || exit 2
+    grep -qF "$MARK" "$hd/pre-push" 2>/dev/null && rm -f "$hd/pre-push"
+    [ -e "$hd/pre-push.mguard-chained" ] && mv "$hd/pre-push.mguard-chained" "$hd/pre-push"
+    echo "mguard: $d unguarded" ;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

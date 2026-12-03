@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Task review</title>
+<style>
+  :root {
+    --bg: #f1f1f1; --surface: #fff; --text: #303030; --muted: #616161; --border: #e3e3e3;
+    --hover: #f7f7f7; --sel: #ebebeb; --accent: #303030;
+    --green: #29845a; --green-bg: #cdfee1; --red: #8e1f0b; --red-bg: #fedad9;
+    --blue: #00527c; --blue-bg: #e0f0ff; --amber: #4f4700; --amber-bg: #ffef9d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1a1a1a; --surface: #262626; --text: #e3e3e3; --muted: #a3a3a3; --border: #3a3a3a;
+      --hover: #2f2f2f; --sel: #383838; --accent: #e3e3e3;
+      --green: #7fe0b0; --green-bg: #0c3b26; --red: #ffb4a8; --red-bg: #4a1610;
+      --blue: #a8d8ff; --blue-bg: #0b3550; --amber: #ffe58a; --amber-bg: #3d3600; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--bg); color: var(--text); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; }
+  .app { display: grid; grid-template-columns: 240px 1fr 320px; gap: 8px; padding: 8px; height: 100vh; }
+  .card { background: var(--surface); border-radius: 12px; box-shadow: 0 1px 0 rgba(0,0,0,.07), inset 0 0 0 1px var(--border); overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+  .head { padding: 12px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  .head h1, .head h2 { font-size: 13px; font-weight: 650; margin: 0; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .scroll { overflow: auto; flex: 1; min-height: 0; }
+  .filter { padding: 8px; border-bottom: 1px solid var(--border); }
+  input, textarea { width: 100%; font: inherit; color: var(--text); background: var(--surface); border: 1px solid #8a8a8a66; border-radius: 8px; padding: 6px 10px; }
+  textarea { min-height: 90px; resize: vertical; }
+  input:focus, textarea:focus { outline: 2px solid #005bd3; outline-offset: 0; }
+  ul { list-style: none; margin: 0; padding: 6px; }
+  li button { all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+  li button:hover { background: var(--hover); }
+  li button[aria-current="true"] { background: var(--sel); font-weight: 600; }
+  .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { font-size: 11px; font-weight: 550; padding: 1px 7px; border-radius: 8px; white-space: nowrap; }
+  .b-new { background: var(--blue-bg); color: var(--blue); }
+  .b-voted { background: var(--green-bg); color: var(--green); }
+  .b-reject { background: var(--red-bg); color: var(--red); }
+  .b-feedback, .b-changes { background: var(--amber-bg); color: var(--amber); }
+  .frame { flex: 1; border: 0; width: 100%; background: #fff; min-height: 0; }
+  a.btn, button.btn { font: inherit; font-weight: 550; color: var(--text); background: var(--surface); border: 0; box-shadow: inset 0 0 0 1px var(--border), 0 1px 0 rgba(0,0,0,.08); border-radius: 8px; padding: 6px 12px; cursor: pointer; text-decoration: none; white-space: nowrap; }
+  button.btn:hover, a.btn:hover { background: var(--hover); }
+  button.btn[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
+  button.primary { background: #303030; color: #fff; box-shadow: none; }
+  button.primary:hover { background: #1a1a1a; }
+  @media (prefers-color-scheme: dark) { button.primary { background: #e3e3e3; color: #1a1a1a; } button.primary:hover { background: #fff; } }
+  button:disabled { opacity: .5; cursor: default; }
+  .panel { padding: 14px; display: grid; gap: 10px; border-bottom: 1px solid var(--border); }
+  .votes { display: flex; flex-wrap: wrap; gap: 6px; }
+  label { font-weight: 550; display: grid; gap: 4px; }
+  .muted { color: var(--muted); }
+  .msg { min-height: 1em; font-size: 12px; }
+  .msg.err { color: var(--red); }
+  .hist { padding: 6px 14px 14px; }
+  .hist h3 { font-size: 12px; font-weight: 650; margin: 8px 0; }
+  .entry { padding: 8px 0; border-top: 1px solid var(--border); display: grid; gap: 4px; }
+  .entry:first-of-type { border-top: 0; }
+  .entry .c { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  .listtoggle { display: none; }
+  .group { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 10px 8px 4px; }
+  li button.item { flex-direction: column; align-items: stretch; gap: 2px; }
+  .row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .meta { font-size: 11px; color: var(--muted); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .summary { padding: 10px 14px; border-bottom: 1px solid var(--border); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30vh; overflow: auto; }
+  .tabs { display: flex; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--border); overflow-x: auto; }
+  .tabs button { all: unset; cursor: pointer; padding: 5px 10px; border-radius: 8px; white-space: nowrap; display: flex; gap: 6px; align-items: center; }
+  .tabs button:hover { background: var(--hover); }
+  .tabs button[aria-selected="true"] { background: var(--sel); font-weight: 600; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--blue); display: inline-block; }
+  .external { padding: 40px 24px; display: grid; gap: 12px; justify-items: center; text-align: center; }
+  .external code { overflow-wrap: anywhere; }
+  @media (max-width: 1100px) { .app { grid-template-columns: 220px 1fr 280px; } }
+  @media (max-width: 800px) {
+    .app { display: flex; flex-direction: column; height: auto; min-height: 100vh; padding: 8px; }
+    .listtoggle { display: inline-block; }
+    .list .scroll, .list .filter { display: none; }
+    .list.open .scroll, .list.open .filter { display: block; }
+    .list .scroll { max-height: 50vh; }
+    /* the preview stacks full width above the vote controls */
+    .viewer { height: 82vh; min-height: 480px; }
+    .viewer .summary { max-height: 18vh; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <section class="card list" id="list">
+    <div class="head">
+      <h1><span id="heading">Review</span> <span class="muted" id="count"></span></h1>
+      <button class="btn listtoggle" id="toggle" aria-expanded="false">List</button>
+      <button class="btn" id="refresh" title="Reload the list">↻</button>
+    </div>
+    <div class="filter"><input id="q" type="search" placeholder="Filter" aria-label="Filter items"></div>
+    <div class="scroll"><ul id="items"></ul></div>
+  </section>
+
+  <section class="card viewer">
+    <div class="head">
+      <h2 id="title">Pick an item</h2>
+      <a class="btn" id="open" target="_blank" rel="noopener" hidden>Open ↗</a>
+    </div>
+    <div class="summary muted" id="summary" hidden></div>
+    <div class="tabs" id="tabs" role="tablist" hidden></div>
+    <iframe class="frame" id="frame" title="Preview" hidden></iframe>
+    <div class="external" id="external" hidden>
+      <div><strong id="extlabel"></strong></div>
+      <code class="muted" id="exthref"></code>
+      <a class="btn primary" id="extopen" target="_blank" rel="noopener">Open in new tab ↗</a>
+      <div class="muted" id="extnote"></div>
+    </div>
+    <div class="empty" id="placeholder">Choose an item from the list.</div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Feedback</h2></div>
+    <div class="scroll">
+      <form class="panel" id="form">
+        <div class="votes" role="group" aria-label="Vote">
+          <button type="button" class="btn" data-vote="approve" aria-pressed="false">👍 Approve</button>
+          <button type="button" class="btn" data-vote="reject" aria-pressed="false">👎 Reject</button>
+          <button type="button" class="btn" data-vote="changes" aria-pressed="false" id="changesbtn">Request changes</button>
+          <button type="button" class="btn" data-vote="option" aria-pressed="false">Pick option…</button>
+        </div>
+        <label id="optwrap" hidden>Option
+          <input id="option" maxlength="80" placeholder="e.g. A, B, C">
+        </label>
+        <label>Comment
+          <textarea id="comment" maxlength="4000" placeholder="What works, what to change"></textarea>
+        </label>
+        <div class="muted" id="about" style="font-size:12px"></div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn primary" id="submit" type="submit" disabled>Submit</button>
+          <span class="msg" id="msg"></span>
+        </div>
+      </form>
+      <div class="hist">
+        <h3>Past feedback</h3>
+        <div id="history" class="muted">Nothing yet.</div>
+      </div>
+    </div>
+  </section>
+</div>
+<script>
+const API = '/mockups/_review/api';
+const $ = (id) => document.getElementById(id);
+const STATUSES = [
+  ['awaiting-review', 'Awaiting review'], ['changes-requested', 'Changes requested'],
+  ['rejected', 'Rejected'], ['approved', 'Approved'],
+];
+const SLUG = /^[a-z0-9-]{1,200}$/;
+// mode 'tasks': items.json (keyed by taskId); mode 'files': legacy list of mockup files (keyed by mockup)
+let mode = 'files', items = [], summary = {}, current = null, tab = 0, vote = null;
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const safeHref = (h) => typeof h === 'string' && (/^\/(?!\/)/.test(h) || /^https?:\/\//i.test(h)) ? h : null;
+// framed only when same-origin under /mockups/ (an app on another origin cannot be framed reliably)
+const frameable = (h) => h.startsWith('/mockups/');
+const keyOf = (it) => mode === 'tasks' ? it.taskId : it.mockup;
+
+function normalise(raw) {
+  if (!Array.isArray(raw)) throw new Error('items.json is not an array');
+  return raw.filter((r) => r && typeof r === 'object' && SLUG.test(r.taskId || '')).map((r) => ({
+    taskId: r.taskId,
+    title: String(r.title || r.taskId),
+    summary: String(r.summary || ''),
+    kind: ['mockup', 'app', 'pr'].includes(r.kind) ? r.kind : 'mockup',
+    pr: r.pr ? String(r.pr) : '',
+    status: STATUSES.some(([s]) => s === r.status) ? r.status : 'awaiting-review',
+    urls: (Array.isArray(r.urls) ? r.urls : []).map((u) => ({ label: String(u?.label || u?.href || 'Link'), href: safeHref(u?.href) })).filter((u) => u.href),
+  }));
+}
+
+function unreviewed(it) {
+  const seen = summary[keyOf(it)]?.urls || [];
+  return it.urls.filter((u) => !seen.includes(u.href)).length;
+}
+
+function badge(it) {
+  const s = summary[keyOf(it)];
+  if (!s || !s.count) return ['new', 'b-new'];
+  if (s.lastVote === 'reject') return ['👎', 'b-reject'];
+  if (s.lastVote === 'changes') return ['changes', 'b-changes'];
+  if (s.lastVote === 'option') return ['opt ' + (s.lastOption || ''), 'b-voted'];
+  if (s.lastVote === 'approve') return ['👍', 'b-voted'];
+  return ['feedback', 'b-feedback'];
+}
+
+async function load() {
+  const r = await fetch('/mockups/_review/items.json', { cache: 'no-store' }).catch(() => null);
+  let loaded = null;
+  if (r && r.ok) { try { loaded = normalise(await r.json()); } catch { loaded = null; } }
+  if (loaded) {
+    mode = 'tasks'; items = loaded;
+  } else {
+    mode = 'files';
+    const list = await fetch('/mockups/_review/list.json', { cache: 'no-store' }).then((r) => r.json());
+    items = list.filter((f) => f.type === 'file' && /\.html$/.test(f.name) && !f.name.startsWith('_'))
+      .sort((a, b) => new Date(b.mtime) - new Date(a.mtime))
+      .map((f) => ({ mockup: f.name, title: f.name.replace(/\.html$/, ''), summary: '', kind: 'mockup', pr: '', status: null,
+        mtime: f.mtime, urls: [{ label: 'Mockup', href: '/mockups/' + encodeURIComponent(f.name) }] }));
+  }
+  summary = await fetch(API + '/summary' + (mode === 'tasks' ? '?by=task' : ''), { cache: 'no-store' })
+    .then((r) => r.ok ? r.json() : {}).catch(() => ({}));
+  $('heading').textContent = mode === 'tasks' ? 'Tasks' : 'Mockups';
+  $('changesbtn').hidden = mode !== 'tasks';
+  if (current && !items.some((it) => keyOf(it) === current)) current = null;
+  render();
+}
+
+function itemRow(it) {
+  const k = keyOf(it), [t, cls] = badge(it), n = unreviewed(it);
+  const meta = mode === 'tasks'
+    ? [it.taskId, it.pr, n ? n + ' unreviewed' : 'all reviewed'].filter(Boolean).join(' · ')
+    : new Date(it.mtime).toLocaleString();
+  return `<li><button class="item" data-key="${esc(k)}" aria-current="${k === current}" title="${esc(it.title)}">
+    <span class="row"><span class="name">${esc(it.title)}</span><span class="badge ${cls}">${esc(t)}</span></span>
+    <span class="meta">${esc(meta)}</span></button></li>`;
+}
+
+function visible() {
+  const q = $('q').value.trim().toLowerCase();
+  return items.filter((it) => !q || [it.title, it.taskId, it.mockup, it.pr, it.summary].some((v) => v && v.toLowerCase().includes(q)));
+}
+
+function render() {
+  $('count').textContent = '(' + items.length + ')';
+  const vis = visible();
+  let html = '';
+  if (mode === 'tasks') {
+    for (const [s, name] of STATUSES) {
+      const g = vis.filter((it) => it.status === s);
+      if (g.length) html += `<li class="group">${esc(name)} (${g.length})</li>` + g.map(itemRow).join('');
+    }
+  } else html = vis.map(itemRow).join('');
+  $('items').innerHTML = html || '<li class="muted" style="padding:8px">Nothing to review.</li>';
+}
+
+const currentItem = () => items.find((it) => keyOf(it) === current);
+
+async function select(key, push = true) {
+  current = key; tab = 0;
+  if (push) history.replaceState(null, '', '#' + encodeURIComponent(key));
+  const it = currentItem();
+  $('title').textContent = it.title;
+  $('summary').hidden = !it.summary; $('summary').textContent = it.summary;
+  $('placeholder').hidden = true;
+  setVote(null); $('comment').value = ''; $('option').value = ''; msg('');
+  $('list').classList.remove('open'); $('toggle').setAttribute('aria-expanded', 'false');
+  render(); showTab(0); updateSubmit();
+  await loadHistory();
+}
+
+function renderTabs() {
+  const it = currentItem();
+  const seen = summary[keyOf(it)]?.urls || [];
+  $('tabs').hidden = it.urls.length < 2;
+  $('tabs').innerHTML = it.urls.map((u, i) => `<button role="tab" data-tab="${i}" aria-selected="${i === tab}" title="${esc(u.href)}">
+    ${seen.includes(u.href) ? '' : '<span class="dot" title="Not reviewed yet"></span>'}${esc(u.label)}</button>`).join('')
+    || '<span class="muted" style="padding:5px">No URLs on this item.</span>';
+}
+
+function showTab(i) {
+  tab = i;
+  const it = currentItem(), u = it.urls[i];
+  renderTabs();
+  $('frame').hidden = true; $('external').hidden = true; $('open').hidden = true;
+  if (!u) { $('frame').removeAttribute('src'); $('about').textContent = ''; return; }
+  $('open').href = u.href; $('open').hidden = false;
+  if (frameable(u.href)) {
+    if ($('frame').getAttribute('src') !== u.href) $('frame').src = u.href;
+    $('frame').hidden = false;
+  } else {
+    $('frame').removeAttribute('src');
+    $('extlabel').textContent = u.label; $('exthref').textContent = u.href; $('extopen').href = u.href;
+    $('extnote').textContent = /(^|\.)localhost$/.test(hostOf(u.href))
+      ? 'This is the review stack on the desktop: it opens there, not over the tailnet or on the phone.'
+      : 'Opens in a new tab.';
+    $('external').hidden = false;
+  }
+  $('about').textContent = mode === 'tasks' && it.urls.length ? 'Feedback is on the task; it also marks “' + u.label + '” reviewed.' : '';
+}
+// file names of the item's own mockups (/mockups/x.html), whose earlier votes were keyed by file
+function mockupFiles(it) {
+  return (it?.urls || []).map((u) => (/^\/mockups\/([A-Za-z0-9][A-Za-z0-9._-]{0,150}\.html)$/.exec(u.href) || [])[1]).filter(Boolean);
+}
+function hostOf(h) { try { return new URL(h, location.href).hostname; } catch { return ''; } }
+
+async function loadHistory() {
+  if (!current) return;
+  const key = current;
+  const q = mode === 'tasks' ? 'taskId=' : 'mockup=';
+  const files = mode === 'tasks' ? mockupFiles(currentItem()) : [];
+  const get = (qs) => fetch(API + '/feedback?' + qs, { cache: 'no-store' }).then((r) => r.ok ? r.json() : Promise.reject()).catch(() => null);
+  const [main, ...byFile] = await Promise.all([get(q + encodeURIComponent(key)), ...files.map((f) => get('mockup=' + encodeURIComponent(f)))]);
+  if (key !== current) return;
+  if (!main) { $('history').textContent = 'Could not load feedback.'; return; }
+  const entries = [...main.entries, ...byFile.flatMap((b) => b ? b.entries : [])]
+    .sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+  const labels = Object.fromEntries((currentItem()?.urls || []).map((u) => [u.href, u.label]));
+  $('history').innerHTML = entries.length ? entries.slice().reverse().map((e) => {
+    const v = { approve: '👍 Approve', reject: '👎 Reject', changes: 'Request changes' }[e.vote] || (e.vote === 'option' ? 'Option ' + esc(e.option) : '');
+    const on = e.url ? ` · on ${esc(labels[e.url] || e.url)}` : '';
+    return `<div class="entry"><div><strong>${v || 'Comment'}</strong> <span class="muted">· ${esc(new Date(e.ts).toLocaleString())}${on}</span></div>
+      ${e.comment ? `<div class="c">${esc(e.comment)}</div>` : ''}</div>`;
+  }).join('') : 'Nothing yet.';
+}
+
+function setVote(v) {
+  vote = v;
+  document.querySelectorAll('[data-vote]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.vote === v)));
+  $('optwrap').hidden = v !== 'option';
+  if (v === 'option') $('option').focus();
+}
+function updateSubmit() {
+  const ok = current && (vote ? (vote !== 'option' || $('option').value.trim()) : $('comment').value.trim());
+  $('submit').disabled = !ok;
+}
+function msg(t, err) { $('msg').textContent = t; $('msg').className = 'msg' + (err ? ' err' : ''); }
+
+document.querySelectorAll('[data-vote]').forEach((b) => b.addEventListener('click', () => { setVote(vote === b.dataset.vote ? null : b.dataset.vote); updateSubmit(); }));
+$('option').addEventListener('input', updateSubmit);
+$('comment').addEventListener('input', updateSubmit);
+$('q').addEventListener('input', render);
+$('refresh').addEventListener('click', () => load().then(() => current && (showTab(tab), loadHistory())));
+$('toggle').addEventListener('click', () => { const o = $('list').classList.toggle('open'); $('toggle').setAttribute('aria-expanded', String(o)); });
+$('items').addEventListener('click', (e) => { const b = e.target.closest('button[data-key]'); if (b) select(b.dataset.key); });
+$('tabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-tab]'); if (b) showTab(Number(b.dataset.tab)); });
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if ($('submit').disabled) return;
+  $('submit').disabled = true; msg('Saving…');
+  const it = currentItem(), u = it.urls[tab];
+  const body = { vote, option: vote === 'option' ? $('option').value.trim() : '', comment: $('comment').value.trim() };
+  if (mode === 'tasks') { body.taskId = it.taskId; if (u) body.url = u.href; } else body.mockup = it.mockup;
+  try {
+    const r = await fetch(API + '/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.status);
+    msg('Saved.'); setVote(null); $('comment').value = ''; $('option').value = '';
+    const s = summary[keyOf(it)] ||= { count: 0, comments: 0, urls: [] };
+    s.count++; if (j.comment) s.comments++; if (j.vote) { s.lastVote = j.vote; s.lastOption = j.option; }
+    if (j.url && !(s.urls ||= []).includes(j.url)) s.urls.push(j.url);
+    render(); renderTabs(); await loadHistory();
+  } catch (err) { msg('Not saved: ' + err.message, true); }
+  updateSubmit();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.target.closest('input, textarea') || !items.length) return;
+  if (e.key !== 'j' && e.key !== 'k') return;
+  const order = mode === 'tasks' ? STATUSES.flatMap(([s]) => visible().filter((it) => it.status === s)) : visible();
+  const i = order.findIndex((it) => keyOf(it) === current);
+  const n = order[Math.max(0, Math.min(order.length - 1, i + (e.key === 'j' ? 1 : -1)))];
+  if (n) select(keyOf(n));
+});
+
+const fromHash = () => decodeURIComponent(location.hash.slice(1));
+window.addEventListener('hashchange', () => { const h = fromHash(); if (h !== current && items.some((it) => keyOf(it) === h)) select(h, false); });
+load().then(() => {
+  const h = fromHash();
+  if (h && items.some((it) => keyOf(it) === h)) select(h, false);
+  else {
+    // open the first item so its preview shows at once
+    const first = mode === 'tasks' ? STATUSES.flatMap(([s]) => items.filter((it) => it.status === s))[0] : items[0];
+    if (first) select(keyOf(first), false);
+  }
+}).catch(() => { $('items').innerHTML = '<li class="msg err" style="padding:8px">Could not load the list.</li>'; });
+</script>
+</body>
+</html>

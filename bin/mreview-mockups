@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# mreview-mockups — open the review page (Brainz tasks from items.json, else mockup files; vote + feedback) in a headed Chrome window.
+# Page: ~/.claude/skills/orchestrate/mockup-review/www, served by the review-mockups nginx; items manifest ~/.cache/orchestrate/mockup-feedback/items.json (mounted ro)
+# container; feedback API = mockup-feedback container -> ~/.cache/orchestrate/mockup-feedback/feedback.jsonl
+#   mreview-mockups [mockup.html]   open (optionally at one mockup)
+#   mreview-mockups --print         print the URLs only
+set -euo pipefail
+LOCAL=http://127.0.0.1:8766/mockups/_review/
+TAILNET=https://claridgicus.tail669b0c.ts.net:8443/mockups/_review/
+frag=""; [[ "${1:-}" == *.html ]] && frag="#$1"
+for c in review-mockups mockup-feedback; do
+  [[ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" == true ]] || docker start "$c" >/dev/null
+done
+echo "local:   $LOCAL$frag"
+echo "tailnet: $TAILNET$frag"
+echo "feedback: $HOME/.cache/orchestrate/mockup-feedback/feedback.jsonl"
+[[ "${1:-}" == --print ]] && exit 0
+if command -v agent-browser >/dev/null; then
+  agent-browser --session mockup-review --headed open "$LOCAL$frag" >/dev/null 2>&1 && exit 0
+fi
+xdg-open "$LOCAL$frag" >/dev/null 2>&1 &

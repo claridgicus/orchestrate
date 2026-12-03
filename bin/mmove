@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# mmove <pane|terminal> [message]: move a lane's worker into its repo's herdr-app space (James 2026-11-10).
+# Neither host can hand a live terminal to the other, so the worker is stopped and its Claude session
+# resumed (same conversation) in a new tab named after its branch; the lane record then names the new
+# terminal. Old herdr 0.9 panes (`w8J:p1`) and herdr-app terminals (`t2c`) both work.
+# The session id is the newest transcript for the worktree in ~/.claude/projects/.
+set -euo pipefail
+src=${1:?usage: mmove <pane|terminal> [message]}; msg=${2:-"You were moved to a new terminal (herdr-app); nothing else changed. Carry on exactly where you were."}
+cwd=$(mpane agents | awk -F'\t' -v a="$src" '$1==a {print $3}' | head -1)
+[ -n "$cwd" ] && [ -d "$cwd" ] || { echo "mmove: $src isn't a live agent with a worktree" >&2; exit 1; }
+branch=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$cwd")
+repo=$(dirname "$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir)"); name=$(basename "$repo")
+proj="$HOME/.claude/projects/$(echo "$cwd" | sed 's#[/.]#-#g')"
+sid=$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1 | xargs -r basename | sed 's/\.jsonl$//')
+[ -n "$sid" ] || { echo "mmove: no session transcript in $proj" >&2; exit 1; }
+# Stop the old worker: interrupt any turn, then exit Claude; wait until it's gone so two never share a session.
+mpane keys "$src" esc >/dev/null 2>&1 || true; sleep 2
+mpane send "$src" "/exit" >/dev/null 2>&1 || true
+# With background work running, Claude asks first: keep it running ("Move to background and exit").
+sleep 3
+if mpane read "$src" 2>/dev/null | tail -12 | grep -q 'Move to background and exit'; then
+  mpane keys "$src" down >/dev/null 2>&1; sleep 1; mpane keys "$src" enter >/dev/null 2>&1
+fi
+for _ in $(seq 1 30); do mpane agents | awk -F'\t' -v a="$src" '$1==a {f=1} END {exit !f}' || break; sleep 2; done
+if mpane agents | awk -F'\t' -v a="$src" '$1==a {f=1} END {exit !f}'; then echo "mmove: $src didn't exit; not moving" >&2; exit 1; fi
+conf="$HOME/.config/orchestrate/$name"; launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
+# A herdr-app source's own tab goes; an old herdr pane is left for mdone (it owns the worktree there).
+[[ "$src" == *:p* ]] || { t=$(mpane tab "$src"); [ -n "$t" ] && herdr-app do tab.close --id "$t" --confirmed true >/dev/null 2>&1 || true; }
+cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $cwd && $launcher --dangerously-skip-permissions --resume $sid; exec bash -l"
+out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$cwd" "$cmd")  # without taking James's view
+term=$(jq -r '.terminal // empty' <<<"$out"); [ -n "$term" ] || { echo "mmove: tab.new failed: $out" >&2; exit 1; }
+mkdir -p "$HOME/.cache/orchestrate/lanes"; rec="$HOME/.cache/orchestrate/lanes/$branch"
+task=$( [ -f "$rec" ] && awk '{print $4}' "$rec" || echo "")
+printf '%s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$cwd" "$task" > "$rec"
+hc wait "$term" --timeout 90 >/dev/null 2>&1 || true
+hc send --force "$term" "$msg" >/dev/null 2>&1 || true
+echo "$branch: $src -> $term (session $sid)"

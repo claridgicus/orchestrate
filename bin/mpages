@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# mpages: turn prod pages into incident briefs for the orchestrator (James, 2026-11-13, Brainz
+# decision-prod-ops-alarms-paging-waf-restore-2026-11-13: "an alarm should trigger the orchestrator
+# to resolve it"). The orchestrator installs this beside mrequests and runs it on every check-in.
+#
+# Each run:
+#   1. assumes nothing new: it reads the `manifold-ops-pages` SQS queue (infra/alchemy/src/alerts.ts ›
+#      OPS_PAGES_QUEUE) as the read-only `prod-observer` profile, which may take messages from that
+#      queue alone (src/observer.ts › OBSERVER_PAGES_ALLOW);
+#   2. for each page — a CloudWatch alarm's state change or a stopped task, as SNS delivered it —
+#      writes or extends a brief at ~/.cache/orchestrate/pages/<key>.md with the alarm's reason and,
+#      for a log signal, the matching lines of the last hour (Logs Insights over every manifold-* log
+#      group); then deletes the message;
+#   3. prints one line per page for the orchestrator to act on:
+#        PAGE <key> <brief>        a new incident: file a Brainz task from the brief (tag `incident`),
+#                                  start a fix lane with mjob, push-notify James
+#        AGAIN <key> <brief>       the same incident paged again while still open (appended to its brief)
+#        RESOLVED <key> <brief>    the alarm went back to OK (the brief says when): tell the lane
+#      The orchestrator writes the Brainz task id to <key>.task once filed; a key with a .task and no
+#      .resolved is an open incident. The queue delivers at least once and in any order, so a page
+#      already read (its MessageId in .seen) or older than the incident's last transition (<key>.last,
+#      by the alarm's StateChangeTime or the task event's time) is dropped without a line.
+#
+# MPAGES_STATE overrides the state directory (test/mpages.test.ts runs it against a fake aws).
+#
+# Never writes to prod. Needs aws (v2) and jq. MPAGES_PROFILE, MPAGES_REGION, MPAGES_QUEUE override.
+set -euo pipefail
+profile=${MPAGES_PROFILE:-prod-observer}
+region=${MPAGES_REGION:-ap-southeast-2}
+queue=${MPAGES_QUEUE:-manifold-ops-pages}
+prefix=${MPAGES_LOG_PREFIX:-manifold-}
+state=${MPAGES_STATE:-"$HOME/.cache/orchestrate/pages"}; mkdir -p "$state"
+aws() { command aws --profile "$profile" --region "$region" --output json "$@"; }
+
+url=$(aws sqs get-queue-url --queue-name "$queue" | jq -r .QueueUrl) || { echo "mpages: cannot reach $queue as $profile" >&2; exit 3; }
+
+# The Logs Insights filter each log-signal alarm's lines are found by (src/alerts.ts › LOG_SIGNALS[].insights).
+insights_for() {
+  case "$1" in
+    manifold-workflow-stuck) echo 'event = "workflow.stuck"' ;;
+    manifold-fact-feed-failing) echo 'ispresent(heldMs) and outcome in ["failed", "partial"]' ;;
+    manifold-fact-feed-held) echo 'heldMs > 600000' ;;
+    manifold-alb-target-5xx) echo 'outcome = "failed" or level = "ERROR"' ;;
+    *) echo "" ;;
+  esac
+}
+
+# The last hour's matching lines, newest first, at most 30.
+recent_lines() {
+  local filter=$1 groups qid status
+  groups=$(aws logs describe-log-groups --log-group-name-prefix "$prefix" | jq -r '[.logGroups[].logGroupName][:50] | join(" ")')
+  [ -n "$groups" ] || return 0
+  # shellcheck disable=SC2086
+  qid=$(aws logs start-query --log-group-names $groups --start-time $(( $(date +%s) - 3600 )) --end-time "$(date +%s)" \
+    --query-string "fields @timestamp, @log, @message | filter $filter | sort @timestamp desc | limit 30" | jq -r .queryId) || return 0
+  for _ in $(seq 1 30); do
+    status=$(aws logs get-query-results --query-id "$qid" | tee "$state/.q" | jq -r .status)
+    [ "$status" = "Complete" ] || [ "$status" = "Failed" ] || [ "$status" = "Cancelled" ] && break
+    sleep 2
+  done
+  jq -r '.results[] | (map({(.field): .value}) | add) | "- \(.["@timestamp"]) \(.["@log"] | sub("^[0-9]+:"; "")): \(.["@message"])"' "$state/.q" 2>/dev/null || true
+}
+
+while :; do
+  batch=$(aws sqs receive-message --queue-url "$url" --max-number-of-messages 10 --wait-time-seconds 2 --visibility-timeout 120)
+  count=$(jq '.Messages // [] | length' <<<"$batch")
+  [ "${count:-0}" -gt 0 ] || break
+  jq -c '.Messages[]' <<<"$batch" | while read -r m; do
+    receipt=$(jq -r .ReceiptHandle <<<"$m")
+    id=$(jq -r .MessageId <<<"$m")
+    # SQS standard queues deliver at least once and in any order: a page already read is dropped.
+    if grep -qxF "$id" "$state/.seen" 2>/dev/null; then
+      aws sqs delete-message --queue-url "$url" --receipt-handle "$receipt" >/dev/null; continue
+    fi
+    envelope=$(jq -r .Body <<<"$m")
+    sent=$(jq -r '.Timestamp // empty' <<<"$envelope")
+    body=$(jq -r '.Message // empty' <<<"$envelope")
+    if jq -e '.AlarmName? // empty' <<<"$body" >/dev/null 2>&1; then
+      key=$(jq -r .AlarmName <<<"$body")
+      new=$(jq -r .NewStateValue <<<"$body")
+      reason=$(jq -r .NewStateReason <<<"$body")
+      why=$(jq -r '.AlarmDescription // ""' <<<"$body")
+      at=$(jq -r '.StateChangeTime | sub("\\.[0-9]+"; "") | sub("\\+0000$"; "Z") | fromdateiso8601' <<<"$body" 2>/dev/null || echo 0)
+    elif jq -e '.["detail-type"]? == "ECS Task State Change"' <<<"$body" >/dev/null 2>&1; then
+      group=$(jq -r '.detail.group' <<<"$body")
+      key="task-stopped-${group#service:}"
+      new=ALARM
+      reason=$(jq -r '"\(.detail.stopCode): \(.detail.stoppedReason) — containers: \([.detail.containers[]? | "\(.name) exit \(.exitCode // "?") \(.reason // "")"] | join("; "))"' <<<"$body")
+      why="A task of ${group#service:} stopped on its own (src/alerts.ts › taskStoppedPattern); the service is down until its replacement passes its health check."
+      at=$(jq -r '.time | fromdateiso8601' <<<"$body" 2>/dev/null || echo 0)
+    else
+      key="unrecognised"; new=ALARM; reason=$(jq -c . <<<"$body" 2>/dev/null || printf '%s' "$body"); why="A page mpages could not read; see the body."
+      at=0
+    fi
+    # A transition older than the last one applied to this incident is stale (an OK delivered after a
+    # newer ALARM must not close it): dropped, and the incident stays as the newer page left it.
+    last=$(cat "$state/$key.last" 2>/dev/null || echo 0)
+    if [ "$at" -lt "$last" ]; then
+      echo "$id" >> "$state/.seen"
+      aws sqs delete-message --queue-url "$url" --receipt-handle "$receipt" >/dev/null; continue
+    fi
+    echo "$at" > "$state/$key.last"
+    brief="$state/$key.md"
+    open=0; [ -s "$brief" ] && [ ! -e "$state/$key.resolved" ] && open=1
+    if [ "$new" = "OK" ]; then
+      if [ "$open" = 1 ]; then
+        printf '\n## Cleared %s\n%s\n' "$sent" "$reason" >> "$brief"; date -u +%FT%TZ > "$state/$key.resolved"
+        echo "RESOLVED $key $brief"
+      fi
+    else
+      [ "$open" = 1 ] || { rm -f "$state/$key.resolved" "$state/$key.task"; printf '# Prod incident: %s\n\n%s\n' "$key" "$why" > "$brief"; }
+      {
+        printf '\n## Paged %s (%s)\n%s\n' "$sent" "$new" "$reason"
+        filter=$(insights_for "$key")
+        if [ -n "$filter" ]; then
+          printf '\nLast hour (`filter %s`):\n' "$filter"
+          recent_lines "$filter"
+        fi
+      } >> "$brief"
+      [ "$open" = 1 ] && echo "AGAIN $key $brief" || echo "PAGE $key $brief"
+    fi
+    echo "$id" >> "$state/.seen"
+    aws sqs delete-message --queue-url "$url" --receipt-handle "$receipt" >/dev/null
+  done
+done
+# The seen list only has to outlive SQS's redelivery window: keep the newest thousand.
+[ -f "$state/.seen" ] && tail -n 1000 "$state/.seen" > "$state/.seen.tmp" && mv "$state/.seen.tmp" "$state/.seen"
+rm -f "$state/.q"

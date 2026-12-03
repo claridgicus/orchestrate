@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# mdeepsec-lanes [wave]: James 2026-11-17 — "spin up codex with .deepsec checks on every microservice, 20+ lanes".
+# Each lane runs `deepsec process --agent codex` over its services' paths (a re-investigation wave, so
+# files reviewed before are reviewed again), sequentially within the lane, all lanes in parallel.
+# Logs: /tmp/deepsec/<lane>.log; a lane prints "LANE-DONE <lane>" at the end.
+set -uo pipefail
+wave=${1:-20261117}
+ws="$HOME/code/manifold/.deepsec"
+mkdir -p /tmp/deepsec
+declare -A LANES=(
+  [auth]="services/auth-service packages/auth"
+  [billing]="services/billing-manager services/billing-webhook"
+  [fulfillment]="services/fulfillment-manager"
+  [inventory]="services/inventory-manager"
+  [purchasing]="services/purchasing-manager"
+  [accounting]="services/accounting-manager packages/ledger-sync packages/costing"
+  [shopify]="services/shopify-connector packages/shopify-contracts"
+  [amazon]="services/amazon-connector packages/amazon-contracts"
+  [ledger-apps]="services/xero-connector services/myob-connector services/quickbooks-connector"
+  [shipping-apps]="services/becool-connector services/packtothefuture-connector services/starshipit-connector"
+  [crm]="services/crm-manager packages/seal"
+  [notifications]="services/notifications-manager packages/mail packages/email-templates"
+  [onboarding]="services/onboarding-manager"
+  [import-export]="services/import-export packages/files"
+  [agents]="services/agent-manager services/agent-runner services/llm-gateway"
+  [mcp]="services/mcp packages/api-docs"
+  [customer]="services/customer-edge services/customer-pages"
+  [webhooks]="services/webhooks services/events-gateway packages/fact-feed"
+  [read-models]="services/reporting-manager services/search-manager services/audit-log packages/replica packages/report-engine"
+  [slack-voice]="services/slack-manager services/voice-manager"
+  [address]="services/address-manager packages/geocoding packages/fx-rates"
+  [platform-libs]="packages/db packages/request-log packages/workflows packages/contracts"
+  [admin-ui]="services/admin-ui packages/ui"
+  [view-uis]="services/app-ui services/b2b-ui services/count-ui services/ops-ui services/pick-ui services/pos-ui services/receive-ui services/reports-ui services/support-ui"
+  [web]="services/marketing-site services/docs-portal"
+  [infra]="infra scripts"
+)
+for lane in "${!LANES[@]}"; do
+  (
+    cd "$ws" || exit 1
+    for p in ${LANES[$lane]}; do
+      echo "=== $lane: $p ($(date +%H:%M))"
+      taskset -c 8-31 ./node_modules/.bin/deepsec process --project-id manifold --agent codex --model "${DEEPSEC_MODEL:-gpt-6-astra}" --thinking-level high --filter "$p/" \
+        --reinvestigate "$wave" --concurrency 2 --batch-size 5 2>&1 | grep -vE '^\s*$' | tail -15
+    done
+    echo "LANE-DONE $lane"
+  ) > "/tmp/deepsec/$lane.log" 2>&1 &
+done
+wait
+echo "ALL-LANES-DONE"

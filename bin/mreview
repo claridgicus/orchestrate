@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# mreview <worktree> [focus…]: an independent review of a worker's branch by Codex (the reviewer should not
+# share the worker's blind spots). Runs `codex exec -s read-only` in
+# the worktree on the diff against the repo's default branch (MREVIEW_BASE overrides), and writes the findings to ~/.cache/orchestrate/review-<branch>.md.
+# Fallback (James 2026-11-24, "Claude reviews until reset"): when Codex answers with its usage-limit error, or
+# MREVIEW_ENGINE=claude is set, the same prompt runs through headless Claude Code (read-only tools, no MCP, no
+# settings/hooks, at most MREVIEW_CLAUDE_SLOTS (4) at once, 20 min). Codex is always tried first otherwise, so the
+# fallback ends by itself once Codex answers again. The file keeps Codex's shape: the answer follows a line
+# "codex" (after "ENGINE: claude"), so mreview-cache classifies it unchanged.
+# Per-repo model: ~/.config/orchestrate/<repo-name>/review-model (one line, passed as codex -m).
+# Prints the path. The orchestrator reads it, sends real findings back to the worker, then lands.
+set -euo pipefail
+wt=${1:?usage: mreview <worktree> [focus…]}; shift
+cd "$wt"
+git fetch -q origin
+branch=$("$(dirname "$(readlink -f "$0")")/mslug")
+repo=$(git rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
+# The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review.
+base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)}
+out="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$out")"
+focus=${*:-}
+rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."
+instructions="Review the changes on this branch: run git diff $base...HEAD and git log $base..HEAD in this repository, and read the changed files as needed. Review them as a senior engineer. Report only real problems, most severe first: correctness bugs, data loss or security issues, broken idempotency or migrations, missing tests for new behaviour, and violations of the repo's rules. $rules
+Severity (James 2026-11-24; a P1 blocks landing, so it must be earned). Start every finding with its tag: [P0] or [P1] (blocks), [P2] or [P3] (ships; filed as a follow-up).
+- A [P0]/[P1] must cite file:line ranges INSIDE this branch's own diff (lines git diff $base...HEAD adds or changes) and give a concrete failure scenario: the input or sequence, what happens, and why it is wrong. No cited diff line or no concrete scenario: it is [P2] at most.
+- A problem in code this branch does not change (pre-existing on main), however serious, is [P2] at most: name it as a follow-up, never as a blocker.
+- Style, naming, taste, speculative risks and 'consider' suggestions are [P3].
+For each finding give file:line, what goes wrong and a concrete scenario. End your answer with exactly one final line: 'VERDICT: CLEAN' if there is no [P0]/[P1] finding and nothing else worth reporting, or 'VERDICT: FINDINGS' otherwise. ${focus:+Focus: $focus}"
+sha=$(git rev-parse HEAD)
+# The review identity (mreview-cache id): the diff itself, so a rebase that leaves the diff alone keeps the verdict.
+id=$("$(dirname "$(readlink -f "$0")")/mreview-cache" id "$PWD") || id=""
+conf="$HOME/.config/orchestrate/$(basename "$repo")"; model=(); [ -f "$conf/review-model" ] && model=(-m "$(head -1 "$conf/review-model")")
+# A review needs only the repository: start Codex with no MCP servers (an expired MCP sign-in hung a review
+# for 48 min on 2026-11-05), and never let one run past 30 minutes (it then ends VERDICT: ERROR below).
+# Turn off every configured MCP server by name: -c 'mcp_servers={}' alone does not override servers declared
+# in ~/.codex/config.toml (codex 0.166), and one with an expired sign-in can end the run with no answer.
+nomcp=(); while read -r n; do nomcp+=(-c "mcp_servers.$n.enabled=false"); done < <(grep -oE '^\[mcp_servers\.("[^"]+"|[A-Za-z0-9_-]+)\]' "$HOME/.codex/config.toml" 2>/dev/null | sed -E 's/^\[mcp_servers\.//; s/\]$//; s/"//g')
+claude_review() { # the same prompt through Claude Code, read-only; writes $out in Codex's shape
+  local slot lockfd=-1 waited=0 ans err rc last
+  # At most MREVIEW_CLAUDE_SLOTS reviews at once: one flock per slot file; wait (up to 40 min) for a free one.
+  while :; do
+    for slot in $(seq 1 "${MREVIEW_CLAUDE_SLOTS:-4}"); do
+      exec {lockfd}>"$HOME/.cache/orchestrate/claude-review.slot$slot"
+      flock -n "$lockfd" && break 2
+      exec {lockfd}>&-; lockfd=-1
+    done
+    [ "$waited" -ge 2400 ] && break; sleep 15; waited=$((waited + 15))
+  done
+  { if [ -n "${note:-}" ]; then echo "$note"; fi; echo "user"; echo "$instructions"; echo; } > "$out"
+  if [ "$lockfd" -lt 0 ]; then echo "ERROR: no Claude review slot free after ${waited}s" >> "$out"; return; fi
+  ans=$(mktemp); err=$(mktemp)
+  # --restricted: no user/project settings (so no hooks, no allow-lists) and no code-running tools but the Bash
+  # we name; --permission-mode dontAsk refuses any command not pre-approved (writes included); no MCP servers.
+  rc=0; env -u CLAUDECODE timeout 1200 claude -p --model claude-opus-5-5 --restricted --strict-mcp-config \
+    --tools "Read,Grep,Glob,Bash" \
+    --allowedTools Read Grep Glob "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git status:*)" \
+      "Bash(git blame:*)" "Bash(git merge-base:*)" "Bash(git ls-files:*)" "Bash(git grep:*)" "Bash(git rev-parse:*)" \
+    --disallowedTools Edit Write NotebookEdit WebFetch WebSearch \
+    --permission-mode dontAsk --no-session-persistence --output-format text \
+    --add-dir "$repo" -- "$instructions" < /dev/null > "$ans" 2> "$err" || rc=$?
+  exec {lockfd}>&-
+  sed 's/^/stderr: /' "$err" >> "$out"
+  # The verdict must be the answer's last non-empty line; tolerate markdown around it, nothing else.
+  last=$(grep -v '^[[:space:]]*$' "$ans" | tail -n1 | tr -d '*`_' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)
+  if [ "$rc" -ne 0 ] || [ ! -s "$ans" ] || ! grep -qxE 'VERDICT: (CLEAN|FINDINGS)' <<<"$last"; then
+    echo "ERROR: Claude review failed (exit $rc$([ -s "$ans" ] || echo ', empty answer'); last line: ${last:0:120})" >> "$out"
+    { echo "ENGINE: claude (failed; answer quoted, never classified)"; sed 's/^/> /' "$ans"; } >> "$out"
+  else
+    # A blocking tag outranks a CLEAN the model wrote anyway.
+    grep -qE '^[[:space:]]*([-*•]|[0-9]+[.)])?[[:space:]]*(\*\*)?\[P[01]\]' "$ans" && last="VERDICT: FINDINGS"
+    { echo "ENGINE: claude"; echo "codex"; awk -v n="$(grep -n -v '^[[:space:]]*$' "$ans" | tail -n1 | cut -d: -f1)" 'NR<n' "$ans"; echo "$last"; } >> "$out"
+  fi
+  rm -f "$ans" "$err"
+}
+if [ "${MREVIEW_ENGINE:-codex}" = claude ]; then
+  claude_review
+else
+  timeout 1800 codex exec "${model[@]}" "${nomcp[@]}" -s read-only -C "$wt" "$instructions" < /dev/null > "$out" 2>&1 || true
+  # Codex out of quota ("ERROR: You've hit your usage limit. … try again at …"): Claude reviews until it resets.
+  if grep -aqiE '^ERROR: .*usage limit' "$out"; then
+    note="FALLBACK-FROM-CODEX $(grep -aim1 -oE '^ERROR: .*usage limit.*' "$out" | sed 's/^ERROR: //')"; claude_review
+  fi
+fi
+if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$(dirname "$(readlink -f "$0")")/mhygiene" clean "$PWD"; then
+  # Invalidate the cache; a review of a moving worktree is not evidence for either commit.
+  printf '\nVERDICT: ERROR\nREVIEW-DONE %s\n' "$(date -Is)" >> "$out"
+  echo "$out"; exit 1
+fi
+echo "REVIEWED-SHA $sha" >> "$out"
+[ -n "$id" ] && echo "REVIEWED-DIFF $id" >> "$out"
+# The prompt (which quotes both verdicts) is echoed into $out, so only a verdict line on its own
+# counts; a review that died (model at capacity, a crash) ends VERDICT: ERROR so nobody reads the echo.
+grep -qx 'VERDICT: \(CLEAN\|FINDINGS\)' "$out" || echo "VERDICT: ERROR (review did not finish: $(grep -m1 -o 'ERROR: .*' "$out" || echo 'no verdict'))" >> "$out"
+echo "REVIEW-DONE $(date -Is)" >> "$out"
+echo "$out"

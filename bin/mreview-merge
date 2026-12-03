@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# mreview-merge <branch>: merge origin/<branch> into the review worktree. A conflict confined to
+# .impeccable/config.json (each mockup lane adds its own ignore) is resolved as the union of both sides;
+# any other conflict is aborted and reported. Prints MERGED/ALREADY/MISSING/REVIEW-CONFLICT.
+set -uo pipefail
+b=${1:?branch}; cd "${MREVIEW_WT:-$HOME/code/manifold-review}" || exit 2
+export MANIFOLD_PRECOMMIT=light
+git fetch -q origin "$b" || { echo "MISSING $b"; exit 3; }
+git merge-base --is-ancestor FETCH_HEAD HEAD && { echo "ALREADY $b"; exit 0; }
+# A branch whose commits carry James's limits approval passes it to the merge commit, or the
+# commit-msg hook (lint:limits) refuses the merge; the trailer is copied, never invented.
+msg=(-m "review: merge $b")
+t=$(git log "origin/main..FETCH_HEAD" --format=%B | grep -m1 '^Limits-Approved-By:')
+[ -n "$t" ] && msg+=(-m "$t")
+git merge -q --no-ff "${msg[@]}" FETCH_HEAD >/dev/null 2>&1 && { echo "MERGED $b"; exit 0; }
+u=$(git diff --name-only --diff-filter=U)
+if [ "$u" = ".impeccable/config.json" ] && python3 - <<'PY'
+import json,re,sys
+p='.impeccable/config.json'; s=open(p).read()
+def side(keep):
+  return re.sub(r'<<<<<<< [^\n]*\n(.*?)(?:\|\|\|\|\|\|\| [^\n]*\n.*?)?=======\n(.*?)>>>>>>> [^\n]*\n',
+                lambda m: m.group(keep), s, flags=re.S)
+a=json.loads(side(1)); b=json.loads(side(2))
+def merge(x,y):
+  if isinstance(x,dict) and isinstance(y,dict):
+    return {k: merge(x[k],y[k]) if k in x and k in y else x.get(k,y.get(k)) for k in {**x,**y}}
+  if isinstance(x,list) and isinstance(y,list):
+    return x+[e for e in y if e not in x]
+  return x
+open(p,'w').write(json.dumps(merge(a,b),indent=2)+'\n')
+PY
+then git add .impeccable/config.json && git commit -q --no-edit >/dev/null 2>&1 && { echo "MERGED $b (impeccable config unioned)"; exit 0; }
+fi
+git merge --abort >/dev/null 2>&1
+echo "REVIEW-CONFLICT $b: $(tr '\n' ' ' <<<"$u")"; exit 4

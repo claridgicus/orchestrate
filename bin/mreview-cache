@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# mreview-cache <cmd> <worktree>: the one place a lane's Codex review is looked up (James 2026-11-24:
+# "review in the lane before JOB READY; verdicts stick").
+#   id <wt>       the lane's review identity: the patch-id (--verbatim) of its whole diff against origin/main
+#                 (merge-base..HEAD). A rebase that leaves the diff alone, or a new commit sha for the same
+#                 change, keeps it; any change to what the lane changes moves it. An empty diff is "empty".
+#   verdict <wt>  the verdict of the cached review for THIS identity (or this exact HEAD): CLEAN, P2ONLY,
+#                 P1, ERROR, or NONE when no finished review covers it. P2ONLY writes the findings to
+#                 ~/.cache/orchestrate/followups/<branch>-<id8>.md for the orchestrator to file in Brainz.
+#   ensure <wt>   verdict; runs mreview only when that is NONE or ERROR, then answers again. A CLEAN, P2ONLY
+#                 or P1 verdict for an unchanged diff is never asked of Codex again (verdicts flipped on
+#                 unchanged code; asking again only finds new nits).
+# Stopping rule (Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P0/P1 blocks, P2 and lower ship.
+set -uo pipefail
+cmd=${1:-}; wt=${2:-}
+[ -n "$cmd" ] && [ -n "$wt" ] || { echo "usage: mreview-cache id|verdict|ensure <worktree>" >&2; exit 2; }
+here="$(dirname "$(readlink -f "$0")")"
+
+# The repo's default branch (James 2026-12-03: headless, plutocracy and related-products are on master).
+# MREVIEW_BASE (a lane's --onto, from mready) overrides it, for both the key and the review itself.
+default_base() { [ -n "${MREVIEW_BASE:-}" ] && { echo "$MREVIEW_BASE"; return; }; git -C "$1" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main; }
+
+review_id() { # <wt> [base-ref]
+  local base mb
+  base=${2:-$(default_base "$1")}
+  mb=$(git -C "$1" merge-base HEAD "$base" 2>/dev/null) || { echo "mreview-cache: no merge-base with $base" >&2; return 1; }
+  local p; p=$(git -C "$1" diff --binary "$mb" HEAD | git patch-id --verbatim | awk '{print $1}')
+  echo "${p:-empty}"
+}
+
+review_file() { local br; br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$1"); echo "$HOME/.cache/orchestrate/review-$br.md"; }
+
+# The severity of the review's answer (the text after Codex's last "codex" line): findings are tagged
+# [P0]..[P3] by the prompt; an older review without tags falls back to any bare P0/P1 mention.
+classify() { # <file> → CLEAN|P1|P2ONLY|ERROR
+  local f=$1 v answer
+  v=$(grep -aoE '^VERDICT: [A-Z]+' "$f" 2>/dev/null | tail -n1 | cut -d' ' -f2)
+  case "$v" in
+    CLEAN) echo CLEAN; return ;;
+    FINDINGS) ;;
+    *) echo ERROR; return ;;
+  esac
+  answer=$(tac "$f" | awk '/^codex$/{exit} {print}' | tac)
+  if grep -aqE '\[P[0-3]\]' <<<"$answer"; then
+    # A finding's tag leads its line ("- [P1] …", "1. **[P1]** …"); prose like "no [P0] or [P1] problems" is not one (2026-11-25).
+    grep -aqE '^[[:space:]]*([-*•]|[0-9]+[.)])?[[:space:]]*(\*\*)?\[P[01]\]' <<<"$answer" && { echo P1; return; }
+  elif grep -aqE '\bP[01]\b' <<<"$answer"; then echo P1; return; fi
+  echo P2ONLY
+}
+
+verdict() { # <wt>
+  local wt=$1 f id sha br v
+  f=$(review_file "$wt"); [ -f "$f" ] || { echo NONE; return; }
+  id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
+  # Cover by identity first; a review from before identities were recorded still covers its exact commit.
+  if ! grep -aqx "REVIEWED-DIFF $id" "$f" && ! grep -aqx "REVIEWED-SHA $sha" "$f"; then echo NONE; return; fi
+  v=$(classify "$f")
+  if [ "$v" = P2ONLY ]; then
+    br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$wt")
+    mkdir -p "$HOME/.cache/orchestrate/followups"
+    local out="$HOME/.cache/orchestrate/followups/$br-${id:0:8}.md"
+    [ -f "$out" ] || { echo "# Follow-ups from the Codex review of $br (diff $id, $sha): P2 or lower, landed per the stopping rule"; echo
+      tac "$f" | awk '/^codex$/{exit} {print}' | tac | sed '/^VERDICT/,$d'; } > "$out"
+  fi
+  echo "$v"
+}
+
+case "$cmd" in
+  id) review_id "$wt" "${3:-$(default_base "$wt")}" ;;
+  verdict) verdict "$wt" ;;
+  ensure)
+    v=$(verdict "$wt")
+    if [ "$v" = NONE ] || [ "$v" = ERROR ]; then
+      # mreview from PATH (~/.local/bin, or a test's fake), else the one beside this script (a Mac lane's PATH has none).
+      rb=${MREVIEW_BIN:-$(command -v mreview || echo "$here/mreview")}
+      "$rb" "$wt" >/dev/null 2>&1; v=$(verdict "$wt"); [ "$v" = NONE ] && v=ERROR
+    fi
+    echo "$v" ;;
+  file) review_file "$wt" ;;
+  *) echo "mreview-cache: unknown command $cmd" >&2; exit 2 ;;
+esac

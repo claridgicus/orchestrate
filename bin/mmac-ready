@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# mmac-ready <cmd…>: run one of mready's lane ready checks (an mready-*.sh script, `bun run docs:check`,
+# a typecheck) on James's MacBook through mhost, as if it ran here (James 2026-11-24: "yep use the mac").
+# mheavy's MHEAVY_READY_CHECK mode calls it when neither local worker block is free at once.
+#
+# - mhost ships the lane exactly as mready checks it (HEAD + uncommitted diff + untracked files) to its
+#   per-lane copy on the Mac (~/mhost/lanes/<worktree>), installs there when a lockfile changed, refuses
+#   (75) under 25 GB free and evicts old lane copies itself (gc_space), so disk stays bounded.
+# - Only the Mac: a private hosts file with one line (MMAC_HOST overrides the target; a non-default target
+#   gets its own name, so a bad test host never marks the real Mac down).
+# - mready's scripts write per-workspace logs (tc-*.log) into mready's local tmp dir and mready reads them
+#   after: the script's dir is rewritten to ~/mhost/ready-logs/<lane>.<pid> on the Mac, and its files are
+#   copied back here, Mac paths turned back into this machine's, then removed there (and any left a day).
+# - Output is held and printed once the verdict is known. A failure on module/file resolution is not trusted
+#   (a stale or half-evicted lane copy causes those): exit 76, and mheavy runs the check here instead.
+# - GNU tools first on the Mac (lane-env.sh), so xargs/timeout behave as here.
+# Exit: the command's own code; 75 = Mac unavailable/unusable (caller queues locally); 76 = the Mac run
+# failed on module/file resolution, which a stale lane copy can cause: not trusted, run it locally and don't
+# send this check to the Mac again.
+set -uo pipefail
+[ $# -ge 1 ] || { echo "usage: mmac-ready <cmd…>" >&2; exit 2; }
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 75
+key=$(basename "$root")
+st="$HOME/.cache/orchestrate/hosts"; mkdir -p "$st"
+target=${MMAC_HOST:-$(awk '$1=="mac"{print $2}' "$HOME/.config/orchestrate/hosts" 2>/dev/null)}
+[ -n "$target" ] || exit 75
+name=mac; [ -n "${MMAC_HOST:-}" ] && [ "$MMAC_HOST" != "$(awk '$1=="mac"{print $2}' "$HOME/.config/orchestrate/hosts")" ] && name=mac-alt
+# mhost's slots for this host (shared with every other mhost user) and its busy/battery limits.
+read -r _ _ slots maxbusy minbat < <(awk '$1=="mac"' "$HOME/.config/orchestrate/hosts"; echo "mac x 8 4 30")
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# A stable path, not $tmp: mhost's hourly gc runs in the background after we return and reads it.
+conf="$st/mmac-ready-$name.hosts"
+echo "$name $target ${slots:-8} ${maxbusy:-4} ${minbat:-30}" > "$conf.$$" && mv "$conf.$$" "$conf"
+
+rhome=$(cat "$st/$name.home" 2>/dev/null)
+if [ -z "$rhome" ]; then
+  rhome=$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=6 "$target" 'echo $HOME' 2>/dev/null) && [ -n "$rhome" ] \
+    || { echo "Mac unreachable ($target)" > "$st/lane-$key.why"; exit 75; }
+  echo "$rhome" > "$st/$name.home"
+fi
+# The script's logs go OUTSIDE the lane copy: mhost evicts lane copies (gc_space, under 40 GB free) the moment
+# its lane lock drops, i.e. before we could fetch them (2026-11-24). A per-run dir we fetch and remove.
+rlog="$rhome/mhost/ready-logs/$key.$$"
+
+# The ready-check script (outside the lane, a shebang): a copy with its log dir moved into the lane.
+args=("$@"); ldir=""; script=0
+for i in "${!args[@]}"; do
+  f=${args[i]}
+  [ -f "$f" ] && [[ "$(realpath "$f")" != "$root"/* ]] && head -c 2 "$f" | grep -q '#!' || continue
+  ldir=$(dirname "$(realpath "$f")")
+  { head -1 "$f"
+    echo '[ -f "$HOME/.config/orchestrate/lane-env.sh" ] && . "$HOME/.config/orchestrate/lane-env.sh"'
+    printf 'mkdir -p %q && rm -rf %q/*\n' "$rlog" "$rlog"
+    tail -n +2 "$f" | sed "s#$ldir#$rlog#g"
+  } > "$tmp/$(basename "$f")"
+  chmod +x "$tmp/$(basename "$f")"; args[i]="$tmp/$(basename "$f")"; script=1
+  break
+done
+
+# Mac paths → this machine's, on the output and on the logs copied back (~/mhost is a symlink to mhost.noindex).
+back=(-e "s#$rhome/mhost.noindex/ready-logs/$key.$$#${ldir:-$rlog}#g" -e "s#$rhome/mhost/ready-logs/$key.$$#${ldir:-$rlog}#g"
+      -e "s#$rhome/mhost.noindex/lanes/$key#$root#g" -e "s#$rhome/mhost/lanes/$key#$root#g")
+# In the background so a TERM/INT (mheavy killed, Ctrl-C) reaches mhost, which drops the connection.
+# Output is held until the verdict is known: an untrusted Mac failure (below) must leave nothing behind in
+# mready's log, since the check then runs again here.
+MHOST_CONF="$conf" MHOST_SCRIPT=$script mhost -- "${args[@]}" > "$tmp/out" 2> "$tmp/err" &
+mp=$!
+trap 'kill -TERM $mp 2>/dev/null; wait $mp 2>/dev/null; exit 143' TERM INT HUP
+wait $mp; rc=$?
+trap - TERM INT HUP
+[ "$rc" = 75 ] && exit 75
+mkdir -p "$tmp/logs"
+if [ "$script" = 1 ]; then
+  # Bring the script's logs home (mready reads them); a failed copy is an unusable run, not a verdict.
+  if ! timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" \
+       "cd mhost/ready-logs/$key.$$ && tar -cf - . && cd .. && rm -rf $key.$$ && find . -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +" > "$tmp/logs.tar" \
+     || ! tar -xf "$tmp/logs.tar" -C "$tmp/logs"; then
+    echo "mmac-ready: could not fetch the check's logs from the Mac" >&2; exit 75
+  fi
+fi
+# A failure the Mac's copy could have caused rather than the code (2026-11-24: "unable to resolve
+# effect/unstable/httpapi" from a node_modules an eviction was deleting under the run) is not a verdict:
+# 76, so mheavy runs the check here. Only module/file resolution failures; a type error is trusted.
+# (grep over the files, not cat | grep: under pipefail a missing logs/* glob would hide a match.)
+if [ "$rc" != 0 ] && grep -qiE 'unable to resolve|cannot find module|could not resolve|cannot find package|module not found|err_module_not_found|error TS(2307|2792|6053|5083|5058|18003)|ENOENT|no such file or directory|command not found|not found in \$PATH' "$tmp/out" "$tmp/err" "$tmp"/logs/* 2>/dev/null; then
+  echo "mmac-ready: the Mac run failed resolving modules/files (rc $rc); not trusted, running it here" >&2
+  echo "Mac run failed on module/file resolution (untrusted)" > "$st/lane-$key.why"
+  exit 76
+fi
+for f in "$tmp"/logs/*; do [ -f "$f" ] || continue; sed "${back[@]}" "$f" > "$ldir/$(basename "$f")"; done
+sed "${back[@]}" "$tmp/err" >&2; sed "${back[@]}" "$tmp/out"
+exit "$rc"

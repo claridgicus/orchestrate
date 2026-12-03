@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# mstaging <repo>: the merge orchestrator's own checkout of the repo's staging branch, kept current (James
+# 2026-12-03: "the merge orchestrator up to date with staging"). It lives in the merge orchestrator's folder,
+# ~/.cache/orchestrate/merge/<repo>/staging: a detached worktree of the parent checkout at origin/<staging>, so it
+# never takes the branch from anyone. Each run fetches and moves it to origin/<staging>'s tip, but only while it
+# is clean: local changes there are the merge orchestrator's work, never discarded.
+# The staging branch: ~/.config/orchestrate/<repo>/staging-branch, else `staging`, else `develop` on origin.
+# A repo with neither has no staging checkout (exit 0). mwatchdog runs this every pass; prints one line.
+#   mstaging <repo>            create or update; prints its path and what moved
+#   mstaging <repo> --path     just the path (empty when the repo has no staging branch)
+set -uo pipefail
+repo=${1:?usage: mstaging <repo> [--path]}
+parent="$HOME/code/$repo"
+dir="$HOME/.cache/orchestrate/merge/$repo/staging"
+[ -d "$parent/.git" ] || { echo "mstaging: no parent checkout $parent" >&2; exit 2; }
+conf="$HOME/.config/orchestrate/$repo/staging-branch"
+if [ -s "$conf" ]; then b=$(head -1 "$conf" | tr -d '[:space:]')
+else
+  heads=$(git -C "$parent" ls-remote --heads origin staging develop 2>/dev/null | sed 's#.*refs/heads/##')
+  if grep -qx staging <<<"$heads"; then b=staging; elif grep -qx develop <<<"$heads"; then b=develop; else b=""; fi
+fi
+if [ "${2:-}" = --path ]; then [ -n "$b" ] && echo "$dir"; exit 0; fi
+[ -n "$b" ] || { echo "mstaging: $repo has no staging branch"; exit 0; }
+mkdir -p "$(dirname "$dir")"
+exec 9>"$dir.lock"; flock -w 120 9 || { echo "mstaging: another mstaging holds $dir" >&2; exit 1; }
+git -C "$parent" fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b" || { echo "mstaging: fetch of $b failed" >&2; exit 1; }
+tgt=$(git -C "$parent" rev-parse "origin/$b^{commit}") || exit 1
+if [ ! -e "$dir/.git" ]; then
+  git -C "$parent" worktree prune
+  git -C "$parent" worktree add -q --detach "$dir" "$tgt" || { echo "mstaging: could not create $dir" >&2; exit 1; }
+  echo "mstaging: $repo staging checkout created at $dir (origin/$b ${tgt:0:12})"; exit 0
+fi
+if [ -n "$(git -C "$dir" status --porcelain --untracked-files=all 2>/dev/null)" ]; then
+  echo "mstaging: $dir has local changes; left at $(git -C "$dir" rev-parse --short HEAD), origin/$b is ${tgt:0:12}" >&2; exit 1
+fi
+cur=$(git -C "$dir" rev-parse HEAD)
+if [ "$cur" = "$tgt" ]; then echo "mstaging: $repo staging current (origin/$b ${tgt:0:12})"; exit 0; fi
+git -C "$dir" checkout -q --detach "$tgt" || { echo "mstaging: checkout failed in $dir" >&2; exit 1; }
+echo "mstaging: $repo staging updated ${cur:0:12} -> ${tgt:0:12} (origin/$b)"

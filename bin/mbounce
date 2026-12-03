@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# mbounce <lane-branch>: send a lane its code-review findings after mtrain dropped it (review P1).
+# Prints "BOUNCED <branch> (<term>): <first finding>".
+set -uo pipefail
+b=${1:?branch}
+t=$(awk '{print $1}' "$HOME/.cache/orchestrate/lanes/$b" 2>/dev/null)
+[ -n "$t" ] || { echo "BOUNCE-NOLANE $b"; exit 1; }
+f="$HOME/.cache/orchestrate/review-$b.md"
+first=$(tail -20 "$f" 2>/dev/null | grep -m1 -E 'P1' | sed 's/\*//g' | cut -c1-160)
+mpane send "$t" "Code review dropped your train. The findings are in $f (the last block). Fix each one with a test, rebase onto origin/main, run the touched suites (taskset -c 16-23), and report JOB READY." >/dev/null 2>&1
+echo "BOUNCED $b ($t): $first"

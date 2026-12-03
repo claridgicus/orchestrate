@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# mrequests: turn the platform's in-app change requests into lanes that open pull requests
+# (James 2026-11-11: "submit a message in the app … spin up a lane to solve it and open a PR").
+#
+# Each run (the orchestrator's check-in calls it):
+#   1. mints a token for the orchestrator's service credential (system:orchestrator:requests,
+#      platform tenant) from auth's POST /api/auth/service-token;
+#   2. for each `new` change request: files a Brainz-style task file, starts a lane with mjob,
+#      tells the lane to open a PR (gh pr create) instead of landing, and records the pickup
+#      (POST …/:id/pickup {lane, taskId});
+#   3. for each `picked-up` request whose lane's branch now has an open PR: resolves it
+#      (POST …/:id/resolve {outcome: pr-opened, prUrl}).
+#
+# Credential: ~/.config/manifold/secrets/orchestrator-requests (0600), the `orchestrator` value from
+# auth-service's SERVICE_CREDENTIALS. Never printed. MREQUESTS_AUTH overrides the auth base URL.
+# Tasks for the lanes are written to ~/.cache/orchestrate/requests/<crq_>.md (the lane's brief); the
+# orchestrator mirrors them into Brainz when it next reports.
+set -euo pipefail
+auth=${MREQUESTS_AUTH:-https://auth.getmanifold.io}
+cred_file=${MREQUESTS_CRED:-"$HOME/.config/manifold/secrets/orchestrator-requests"}
+repo=${MREQUESTS_REPO:-$HOME/code/manifold}
+state="$HOME/.cache/orchestrate/requests"; mkdir -p "$state"
+[ -r "$cred_file" ] || { echo "mrequests: no credential at $cred_file" >&2; exit 2; }
+platform="org_00000000-0000-0000-0000-000000000000"
+
+token=$(jq -cn --arg t "$platform" '{tenantId:$t, actor:"orchestrator:requests"}' |
+  curl -sf -X POST "$auth/api/auth/service-token" -H 'content-type: application/json' \
+    -H "x-service-secret: $(tr -d '\n' < "$cred_file")" --data-binary @- | jq -r '.token // empty')
+[ -n "$token" ] || { echo "mrequests: could not mint a token (auth refused or unreachable)" >&2; exit 3; }
+api() { curl -sf -H "authorization: Bearer $token" -H 'content-type: application/json' "$@"; }
+base="$auth/api/auth/platform/change-requests"
+
+# 2. New requests → lanes.
+api "$base?status=new" | jq -c '.items[]?' | while read -r r; do
+  id=$(jq -r .id <<<"$r"); kind=$(jq -r .kind <<<"$r"); title=$(jq -r .title <<<"$r")
+  slug=$(printf '%s' "$title" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//;s/-$//' | cut -c1-40)
+  branch="req-${slug:-$kind}-${id: -6}"
+  brief="$state/$id.md"
+  shot="$state/$id.png"
+  # James 2026-11-12: every request is a Brainz task before its lane starts (the lane's first step is
+  # take_task). The orchestrator files it from the brief and writes the task id to $state/$id.task;
+  # until then this prints NEEDS-TASK and leaves the request `new`.
+  if [ ! -s "$brief" ]; then
+    jq -r 'if .screenshot then .screenshot.url else empty end' <<<"$r" | { read -r u && [ -n "$u" ] && curl -sf -o "$shot" "$u"; } || true
+    {
+      echo "# $title"; echo
+      echo "In-app change request $id ($kind), submitted by $(jq -r '.submittedBy.email // .submittedBy.userId' <<<"$r") at $(jq -r .submittedAt <<<"$r")."
+      jq -r 'if .pageUrl then "Page: \(.pageUrl)" else empty end' <<<"$r"
+      [ -s "$shot" ] && echo "Screenshot (annotated by the reporter): $shot"
+      echo; jq -r .body <<<"$r"
+    } > "$brief"
+  fi
+  if [ ! -s "$state/$id.task" ]; then echo "NEEDS-TASK $id $kind $brief"; continue; fi
+  task=$(tr -d '\n' < "$state/$id.task")
+  ( cd "$repo" && mjob "$task" "$branch" >/dev/null 2>&1 ) || true
+  # James 2026-11-26: every lane gets its own lane manager.
+  [ -f "$HOME/.cache/orchestrate/lanes/$branch" ] && { mlead start "$branch" >/dev/null 2>&1 || true; }
+  term=$(awk '{print $1}' "$HOME/.cache/orchestrate/lanes/$branch" 2>/dev/null || true)
+  if [ -n "$term" ]; then
+    hc wait "$term" --timeout 90 >/dev/null 2>&1 || true
+    mpane send "$term" "This lane is an in-app change request (Brainz task $task). The request, with the reporter's annotated screenshot, is in $brief; read it and the screenshot first. Fix it per CLAUDE.md and run the suites you touch. Then, instead of waiting to be landed, push your branch and open a pull request with 'gh pr create --fill --head $branch' (title: the request's title; body: what you changed, what you ran, and 'Change request $id'). Report the PR URL with JOB READY." >/dev/null 2>&1 || true
+  fi
+  jq -cn --arg lane "$branch" --arg task "$task" '{lane:$lane, taskId:$task}' | api -X POST "$base/$id/pickup" --data-binary @- >/dev/null \
+    && echo "PICKED $id → lane $branch${term:+ ($term)}" || echo "mrequests: pickup of $id failed" >&2
+done
+
+# 3. Picked-up requests whose lane opened a PR → resolved.
+api "$base?status=picked-up" | jq -c '.items[]?' | while read -r r; do
+  id=$(jq -r .id <<<"$r"); lane=$(jq -r '.pickup.lane // empty' <<<"$r"); [ -n "$lane" ] || continue
+  pr=$(cd "$repo" && gh pr list --head "$lane" --state all --json url -q '.[0].url' 2>/dev/null || true)
+  [ -n "$pr" ] || continue
+  jq -cn --arg u "$pr" '{outcome:"pr-opened", prUrl:$u}' | api -X POST "$base/$id/resolve" --data-binary @- >/dev/null \
+    && echo "RESOLVED $id → $pr" || echo "mrequests: resolve of $id failed" >&2
+  # James 2026-11-17: everything submitted through the app ends up on the review stack. With
+  # MREQUESTS_REVIEW_WT set (the review worktree), the lane's branch is merged there and rebuilt.
+  if [ -n "${MREQUESTS_REVIEW_WT:-}" ]; then
+    MREVIEW_WT="$MREQUESTS_REVIEW_WT" "$(dirname "$0")/mreview-apply" "$lane" 2>&1 | tail -1
+  fi
+done

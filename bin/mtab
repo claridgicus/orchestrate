@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# mtab <space-name> <repo> <tab-name> <folder> <command>: open a herdr-app tab running `bash -lc <command>`
+# in the repo's space (made on first use) WITHOUT taking James's view (James 2026-11-12). herdr-app's
+# tab.new/space.new jump the window to what they make, with no flag to stop it, so the space, tab and
+# pane on screen before are put back after, and the target space's remembered tab is restored too.
+# Prints tab.new's JSON ({space, tab, terminal}).
+# MTAB_MACHINE=<hc machine> (James 2026-11-12, lanes on the Mac): the space lives on that machine (its tabs'
+# terminals run there; the folder is a path on that machine). Its space is "<space-name>@<machine>".
+set -euo pipefail
+sname=${1:?usage: mtab <space-name> <repo> <tab-name> <folder> <command>} repo=$2 tname=$3 folder=$4 cmd=$5
+view=$(herdr-app status 2>/dev/null | jq -c '{space,tab,focused_pane}' 2>/dev/null || echo '{}')
+m=${MTAB_MACHINE:-}
+[ -n "$m" ] && sname="$sname@$m"
+space=$(herdr-app ls | jq -r --arg n "$sname" --arg m "$m" '.spaces[]? | select(.name==$n and (if $m=="" then .machine==null else .machine!=null end)) | .id' | head -1)
+prev=""
+if [ -n "$space" ]; then
+  prev=$(herdr-app ls | jq -r --arg s "$space" '.spaces[]? | select(.id==$s) | .tabs[]? | select(.active) | .id' | head -1)
+else
+  if [ -n "$m" ]; then space=$(herdr-app do space.new --name "$sname" --folder "$repo" --machine "$m" | jq -r '.space')
+    herdr-app do space.rename --id "$space" --name "$sname" >/dev/null 2>&1 || true   # a remote space ignores --name
+  else space=$(herdr-app do space.new --name "$sname" --folder "$repo" | jq -r '.space'); fi
+fi
+out=$(herdr-app do tab.new --space "$space" --name "$tname" --folder "$folder" --argv "$(jq -cn --arg c "$cmd" '["bash","-lc",$c]')")
+q() { herdr-app do "$@" >/dev/null 2>&1 || true; }
+[ -n "$prev" ] && q tab.select --id "$prev"
+s=$(jq -r '.space // empty' <<<"$view"); t=$(jq -r '.tab // empty' <<<"$view"); p=$(jq -r '.focused_pane // empty' <<<"$view")
+[ -n "$s" ] && q space.select --id "$s"
+[ -n "$t" ] && q tab.select --id "$t"
+[ -n "$p" ] && q pane.focus --pane "$p"
+echo "$out"

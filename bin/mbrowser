@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# mbrowser: a browser on AWS for a lane's browser checks (James 2026-12-03: "browser checks - the load on this machine
+# is untennable"). Headless Chrome runs on an EC2 instance in the test account that joins the tailnet as a short-lived
+# tagged node (tag:orchestrate-browser, the auth key in SSM /orchestrate/tailscale-authkey). It resolves localhost and
+# 127.0.0.1 to this machine over the tailnet, so a lane's app URLs (http://localhost:<port>) work unchanged; agents
+# drive it with `agent-browser connect <url>`. Rendering, the expensive part, happens there; only the app server stays
+# here. A dev server bound to localhost only is exposed on the tailnet with `tailscale serve` (mbrowser expose).
+#
+#   mbrowser up [--gpu]       start (or reuse) this lane's browser; prints its CDP url. --gpu: g4dn (T4) for WebGL
+#   mbrowser url [--gpu]      the CDP url of this lane's running browser (exit 1 if none)
+#   mbrowser expose <port>…   make localhost:<port> reachable from the lane's browser (tailscale serve --tcp)
+#   mbrowser down [--gpu]     release it (pool instance stops; spot overflow terminates) and drop the exposed ports
+#   mbrowser gc               stop browsers idle or whose lane is gone
+# An instance stops by itself after MBROWSER_IDLE_MIN (10) minutes with no CDP connection, and at MBROWSER_HARD_MIN
+# (240) regardless. Pools: MBROWSER_POOL (4 CPU, c7i.2xlarge) / MBROWSER_GPU_POOL (2, g4dn.xlarge) on-demand instances
+# that stop and keep their disk, spot overflow up to MBROWSER_MAX (12) / MBROWSER_GPU_MAX (6).
+set -uo pipefail
+P=(--profile test --region "${MBROWSER_REGION:-ap-southeast-2}")
+conf="$HOME/.config/orchestrate/mremote.env"; [ -f "$conf" ] && source "$conf"
+state="$HOME/.cache/orchestrate/browsers"; mkdir -p "$state"
+log() { echo "mbrowser: $*" >&2; }
+verb=${1:-}; shift || true
+gpu=0; args=(); for a in "$@"; do [ "$a" = --gpu ] && gpu=1 || args+=("$a"); done
+if [ "$gpu" = 1 ]; then
+  TYPE=${MBROWSER_GPU_TYPE:-g4dn.xlarge}; POOL=${MBROWSER_GPU_POOL:-2}; MAX=${MBROWSER_GPU_MAX:-6}; DISK=100; kind=gpu
+  AMI="resolve:ssm:/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
+  GL="--use-gl=angle --use-angle=gl-egl --ignore-gpu-blocklist --enable-gpu"
+else
+  TYPE=${MBROWSER_TYPE:-c7i.2xlarge}; POOL=${MBROWSER_POOL:-4}; MAX=${MBROWSER_MAX:-12}; DISK=30; kind=cpu
+  AMI="resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+  GL="--use-angle=swiftshader --enable-unsafe-swiftshader"
+fi
+PURPOSE=orchestrate-browser-$kind
+IDLE=${MBROWSER_IDLE_MIN:-10}; HARD=${MBROWSER_HARD_MIN:-240}
+me=$(tailscale ip -4 2>/dev/null | head -1)
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd); key=$(basename "$root")
+host="browser-$kind-$(printf '%s' "$key" | tr -c 'a-z0-9-' '-' | cut -c1-40 | sed 's/-*$//')"
+idf="$state/$key.$kind.id"; portsf="$state/$key.ports"
+
+list() { aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values="$PURPOSE" Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Lane`]|[0].Value]' --output text 2>/dev/null; }
+tag_lane() { aws ec2 create-tags "${P[@]}" --resources "$1" --tags Key=Lane,Value="$2" Key=Name,Value="$host" >/dev/null 2>&1; }
+cdp_ip() { tailscale status --json 2>/dev/null | jq -r --arg h "$host" '.Peer[] | select(.HostName == $h and .Online) | .TailscaleIPs[0]' | head -1; }
+cdp_ok() { local ip; ip=$(cdp_ip); [ -n "$ip" ] && curl -fsS -m 5 "http://$ip:9222/json/version" >/dev/null 2>&1 && echo "http://$ip:9222"; }
+
+boot_ud() { # one-time install; a unit runs Chrome (CDP on the tailnet) and the idle stop
+  cat <<EOF
+#!/bin/bash
+exec >>/var/log/mbrowser-boot.log 2>&1
+printf '[google-chrome]\nname=google-chrome\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\nenabled=1\ngpgcheck=1\ngpgkey=https://dl.google.com/linux/linux_signing_key.pub\n' > /etc/yum.repos.d/google-chrome.repo
+dnf install -y -q google-chrome-stable socat jq
+curl -fsSL https://tailscale.com/install.sh | sh
+systemctl enable --now tailscaled
+cat > /usr/local/bin/mbrowser-run <<'R'
+#!/bin/bash
+# Join the tailnet (ephemeral: the node goes away when this instance stops), then Chrome on loopback with CDP
+# forwarded to the tailnet address; localhost/127.0.0.1 resolve to James's machine.
+key=\$(aws ssm get-parameter --region ${MBROWSER_REGION:-ap-southeast-2} --name /orchestrate/tailscale-authkey --with-decryption --query Parameter.Value --output text)
+tailscale up --authkey="\$key" --hostname="\$(cat /etc/mbrowser-host)" --advertise-tags=tag:orchestrate-browser --accept-dns=true
+ip=\$(tailscale ip -4 | head -1)
+shutdown -h +$HARD
+rm -rf /var/lib/mbrowser; mkdir -p /var/lib/mbrowser
+/opt/google/chrome/chrome --headless=new --no-sandbox --no-first-run --disable-dev-shm-usage $GL \\
+  --remote-debugging-port=9223 --user-data-dir=/var/lib/mbrowser \\
+  --host-resolver-rules="MAP localhost $me, MAP 127.0.0.1 $me" about:blank &
+cpid=\$!
+socat TCP-LISTEN:9222,bind=\$ip,fork,reuseaddr TCP:127.0.0.1:9223 &
+touch /run/mbrowser.last
+while sleep 30; do
+  kill -0 \$cpid 2>/dev/null || exit 1   # Chrome died: the unit restarts the whole thing
+  ss -Htn state established '( sport = :9222 or sport = :9223 )' | grep -q . && touch /run/mbrowser.last
+  [ \$(( \$(date +%s) - \$(stat -c %Y /run/mbrowser.last) )) -gt $((IDLE*60)) ] && { tailscale logout; shutdown -h now; }
+done
+R
+chmod 755 /usr/local/bin/mbrowser-run
+printf '[Unit]\nAfter=network-online.target tailscaled.service\n[Service]\nExecStart=/usr/local/bin/mbrowser-run\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/mbrowser.service
+echo "$host" > /etc/mbrowser-host
+systemctl daemon-reload; systemctl enable --now mbrowser.service
+EOF
+}
+
+up() {
+  local u; u=$(cdp_ok) && { echo "$u"; return 0; }
+  [ -n "$me" ] || { log "this machine is not on the tailnet"; return 75; }
+  aws ssm get-parameter "${P[@]}" --name /orchestrate/tailscale-authkey --query Parameter.Name --output text >/dev/null 2>&1 \
+    || { log "no Tailscale auth key in SSM /orchestrate/tailscale-authkey yet (James creates it)"; return 75; }
+  exec 7>"$state/pool-$kind.lock"; flock 7
+  local id="" pool=0
+  if [ -f "$idf" ]; then id=$(cat "$idf"); list | awk -v i="$id" '$1==i' | grep -q . || { id=""; rm -f "$idf"; }; fi
+  if [ -z "$id" ]; then
+    id=$(list | awk '$3=="1" && ($2=="stopped"||$2=="stopping") {print $1, $4}' | while read -r i l; do
+      if [ "$l" = None ] || [ -z "$l" ] || [ ! -d "$HOME/code/$l" ]; then echo "$i"; break; fi; done)
+    if [ -n "$id" ]; then pool=1; log "claimed pool $id"
+    else
+      [ "$(list | awk '$2!="stopped"' | wc -l)" -lt "$MAX" ] || { log "cap of $MAX $kind browsers reached"; return 75; }
+      [ "$(list | awk '$3=="1"' | wc -l)" -lt "$POOL" ] && pool=1
+      local ud; ud=$(mktemp); boot_ud > "$ud"
+      local common=(--image-id "$AMI" --instance-type "$TYPE" --iam-instance-profile Name="${MREMOTE_PROFILE_NAME:-orchestrate-heavy}"
+        --security-group-ids "${MREMOTE_SG:?}" --metadata-options HttpTokens=required --user-data "file://$ud"
+        --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":$DISK,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]"
+        --tag-specifications "ResourceType=instance,Tags=[{Key=Purpose,Value=$PURPOSE},{Key=Pool,Value=$pool},{Key=Lane,Value=$key},{Key=Name,Value=$host}]"
+        --query 'Instances[0].InstanceId' --output text)
+      if [ "$pool" = 1 ]; then id=$(aws ec2 run-instances "${P[@]}" --instance-initiated-shutdown-behavior stop "${common[@]}" 2>/dev/null)
+      else
+        id=$(aws ec2 run-instances "${P[@]}" --instance-initiated-shutdown-behavior terminate \
+          --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' "${common[@]}" 2>/dev/null) \
+          || id=$(aws ec2 run-instances "${P[@]}" --instance-initiated-shutdown-behavior terminate "${common[@]}" 2>/dev/null)
+      fi
+      rm -f "$ud"
+      [ -n "$id" ] || { log "run-instances failed"; return 75; }
+      log "launched $([ $pool = 1 ] && echo pool || echo spot) $kind browser $id"
+    fi
+  fi
+  tag_lane "$id" "$key"; echo "$id" > "$idf"; flock -u 7
+  # A stopped pool instance keeps its install; its hostname is this lane's from now on.
+  if [ "$(aws ec2 describe-instances "${P[@]}" --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name' --output text)" != running ]; then
+    aws ec2 wait instance-stopped "${P[@]}" --instance-ids "$id" 2>/dev/null
+    aws ec2 start-instances "${P[@]}" --instance-ids "$id" >/dev/null || { log "could not start $id"; return 75; }
+  fi
+  aws ec2 wait instance-running "${P[@]}" --instance-ids "$id" || return 75
+  # The hostname follows the lane (a reused pool instance): set it over SSM once SSM is up, then restart the unit.
+  local i; for i in $(seq 1 60); do
+    [ "$(aws ssm describe-instance-information "${P[@]}" --filters Key=InstanceIds,Values="$id" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null)" = Online ] && break; sleep 5; done
+  local params; params=$(jq -nc --arg c "[ \"\$(cat /etc/mbrowser-host 2>/dev/null)\" = $host ] || { echo $host > /etc/mbrowser-host; systemctl restart mbrowser.service 2>/dev/null; }" '{commands:[$c]}')
+  aws ssm send-command "${P[@]}" --instance-ids "$id" --document-name AWS-RunShellScript --parameters "$params" >/dev/null 2>&1
+  for i in $(seq 1 90); do u=$(cdp_ok) && { echo "$u"; return 0; }; sleep 5; done
+  log "$id never offered CDP on the tailnet (boot log: /var/log/mbrowser-boot.log on the instance)"; return 1
+}
+
+case "$verb" in
+  up) up ;;
+  url) cdp_ok || { log "no running $kind browser for $key (mbrowser up)"; exit 1; } ;;
+  expose)
+    [ ${#args[@]} -ge 1 ] || { echo "usage: mbrowser expose <port>…" >&2; exit 2; }
+    for p in "${args[@]}"; do
+      tailscale serve --bg --tcp="$p" "tcp://localhost:$p" >/dev/null && { grep -qx "$p" "$portsf" 2>/dev/null || echo "$p" >> "$portsf"; log "localhost:$p reachable from the lane's browser"; }
+    done ;;
+  down)
+    if [ -f "$idf" ]; then
+      id=$(cat "$idf"); pool=$(list | awk -v i="$id" '$1==i{print $3}')
+      if [ "$pool" = 1 ]; then aws ec2 stop-instances "${P[@]}" --instance-ids "$id" >/dev/null 2>&1; tag_lane "$id" ""
+      else aws ec2 terminate-instances "${P[@]}" --instance-ids "$id" >/dev/null 2>&1; fi
+      rm -f "$idf"; log "released $kind browser $id"
+    fi
+    if [ -f "$portsf" ]; then while read -r p; do tailscale serve --tcp="$p" off >/dev/null 2>&1; done < "$portsf"; rm -f "$portsf"; fi ;;
+  gc)
+    for k in cpu gpu; do
+      PURPOSE=orchestrate-browser-$k
+      list | while read -r id st pool lane; do
+        [ "$lane" = None ] && lane=""
+        [ -n "$lane" ] && [ ! -d "$HOME/code/$lane" ] && [ "$st" != stopped ] && {
+          if [ "$pool" = 1 ]; then aws ec2 stop-instances "${P[@]}" --instance-ids "$id" >/dev/null; else aws ec2 terminate-instances "${P[@]}" --instance-ids "$id" >/dev/null; fi
+          log "released $k browser $id (lane $lane gone)"; }
+      done
+    done ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

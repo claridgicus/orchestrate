@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# mchecks: a repo's ready checks, for mready's generic mode and any gate that wants the same checks (James 2026-12-03:
+# "mready needs to be adapted for all projects").
+#
+#   mchecks list <dir> [<rev>]
+#       The checks, one per line: <name> TAB <flags> TAB <command>. From ~/.config/orchestrate/<repo>/checks when it
+#       exists (a line `none` there means: deliberately no checks), else detected from the committed tree at <rev>
+#       (default HEAD): each folder with a lockfile and a package.json runs its `check` script, else its `typecheck`,
+#       `lint` and `test` (never one that rewrites files, watches, or needs a browser); a root Cargo.toml runs
+#       `cargo test --workspace --locked`.
+#   mchecks script <dir> <base-ref> <log-dir> [remote|local]
+#       A self-contained bash script that runs them in <dir> and prints "✓ <name>" / "✗ <name>: …" per check, logs in
+#       <log-dir> (put the script there too: mremote ships the script with <dir> and <log-dir> rewritten for the
+#       instance and brings the logs back). `remote` (default) has every check not marked [local]; `local` only
+#       those. Exit 1 when any check failed.
+#
+# The checks file (~/.config/orchestrate/<repo>/checks), one check per line, `#` comments:
+#   <name>: <command>   [flags]
+# run from the repo root, in order. Flags, in one trailing [...]:
+#   baseline  a failure counts only for what the base branch doesn't fail too: the check runs again on a copy of
+#             <base-ref>'s tree (the lane's node_modules linked in), and only error lines (error/fail/✗/×, digits
+#             normalised, paths made relative) the base lacks fail it. For known failures already on main, e.g. a
+#             package's 21 typecheck errors in test files.
+#   local     never shipped to AWS (a Docker build, anything needing this machine); runs through mheavy here.
+set -uo pipefail
+cmd=${1:-}; dir=${2:-}
+[ -n "$cmd" ] && [ -n "$dir" ] || { sed -n '2,/^set -uo/{/^#/s/^# \{0,1\}//p}' "$0"; exit 2; }
+dir=$(cd "$dir" && git rev-parse --show-toplevel) || { echo "mchecks: $2 is not a git checkout" >&2; exit 2; }
+repo=$(basename "$(dirname "$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir)")")
+conf="${MCHECKS_CONF:-$HOME/.config/orchestrate/$repo/checks}"
+
+parse_conf() { # the checks file → name TAB flags TAB command
+  awk '
+    /^[[:space:]]*(#|$)/ { next }
+    /^[[:space:]]*none[[:space:]]*$/ { exit }
+    {
+      line = $0; sub(/^[[:space:]]+/, "", line)
+      i = index(line, ": "); if (i == 0) { print "mchecks: bad line (want <name>: <command>): " line > "/dev/stderr"; bad = 1; next }
+      name = substr(line, 1, i - 1); rest = substr(line, i + 2); flags = ""
+      if (match(rest, /[[:space:]]*\[[a-z ,]+\][[:space:]]*$/)) { flags = substr(rest, RSTART, RLENGTH); rest = substr(rest, 1, RSTART - 1)
+        gsub(/[][[:space:]]/, " ", flags); gsub(/,/, " ", flags); gsub(/ +/, " ", flags); sub(/^ /, "", flags); sub(/ $/, "", flags) }
+      sub(/[[:space:]]+$/, "", rest)
+      printf "%s\t%s\t%s\n", name, flags, rest
+    }
+    END { exit bad }' "$conf"
+}
+
+detect() { # <rev> → name TAB flags TAB command, from the committed tree
+  local rev=$1 files d p pj runner s v pre
+  files=$(git -C "$dir" ls-tree -r --name-only "$rev" | grep -E '(^|/)(bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$' \
+    | grep -vE '(^|/)(node_modules|vendor|third_party|fixtures?|examples?|templates?|research)/' | awk -F/ 'NF <= 3')
+  for d in $(printf '%s\n' "$files" | xargs -r -n1 dirname | sort -u); do
+    [ "$d" = . ] && d=""
+    p=${d:+$d/}
+    pj=$(git -C "$dir" show "$rev:${p}package.json" 2>/dev/null) || continue
+    case "$(printf '%s\n' "$files" | grep -E "^${p//./\\.}[^/]+$" | head -1)" in
+      *bun.lock*) runner="bun run" ;; *package-lock.json) runner="npm run --silent" ;; *pnpm-lock.yaml) runner="pnpm run" ;; *yarn.lock) runner="yarn run" ;; *) continue ;;
+    esac
+    pre=${d:+cd $d && }
+    if v=$(jq -er '.scripts.check // empty' <<<"$pj" 2>/dev/null) && [ -n "$v" ] && ! [[ "$v" =~ (--fix|--write|--watch|playwright|ng\ test) ]]; then
+      printf '%s\t\t%s\n' "${d:+$d }check" "$pre$runner check"; continue
+    fi
+    for s in typecheck lint test; do
+      v=$(jq -er --arg s "$s" '.scripts[$s] // empty' <<<"$pj" 2>/dev/null) || continue
+      [[ "$v" =~ (--fix|--write|--watch|playwright|ng\ test|^vitest$|^jest\ --watch) ]] && continue
+      printf '%s\t\t%s\n' "${d:+$d }$s" "$pre$runner $s"
+    done
+  done
+  if git -C "$dir" cat-file -e "$rev:Cargo.toml" 2>/dev/null; then printf 'cargo test\t\tcargo test --workspace --locked\n'; fi
+}
+
+list() { if [ -f "$conf" ]; then parse_conf; else detect "${1:-HEAD}"; fi; }
+
+case "$cmd" in
+  list) list "${3:-HEAD}" ;;
+  script)
+    base=${3:?usage: mchecks script <dir> <base-ref> <log-dir> [remote|local]}; logd=${4:?log dir}; which=${5:-remote}
+    checks=$(list HEAD) || exit 2
+    cat <<EOF
+#!/usr/bin/env bash
+# mready's checks for $repo (generated by mchecks; $which part). Runs from the repo root; logs beside this script.
+set -uo pipefail
+cd $(printf %q "$dir") || exit 2
+export NO_COLOR=1 FORCE_COLOR=0 CI=1
+logd=$(printf %q "$logd"); base=$(printf %q "$base"); root=\$PWD
+fail=0; n=0
+# Error lines, comparable across trees: colours off, the tree's path made relative, digits as N (line numbers move).
+# A passing or skipped test is never an error line, whatever its title says (bun's "(pass) … after a failed attach",
+# vitest's "✓ … error path"; edmo-integration 2026-12-03).
+errs() { sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' "\$1" | sed -e "s#\$2/##g" | grep -avE '^[[:space:]]*(\((pass|skip|todo)\)|✓|↓)' | grep -aiE 'error|fail|✗|×' | grep -avE '^[[:space:]]*(Tests|Test Files|Duration|Start at)' | sed -E 's/[0-9]+/N/g; s/[[:space:]]+\$//' | sort -u; }
+baseline() { # <command> <head log>: 0 when every error line of the head run is also the base's
+  local bw; bw=\$(mktemp -d) || return 2
+  git archive "\$base" | tar -x -C "\$bw" || { rm -rf "\$bw"; echo "    (no base tree \$base to compare with)"; return 2; }
+  # The lane's installed dependencies, linked in: the base runs with the same toolchain.
+  find . -maxdepth 4 -name node_modules -type d -prune 2>/dev/null | while read -r m; do [ -e "\$bw/\$m" ] || ln -s "\$root/\${m#./}" "\$bw/\$m"; done
+  [ -d target ] && [ ! -e "\$bw/target" ] && ln -s "\$root/target" "\$bw/target"
+  (cd "\$bw" && eval "\$1") >"\$2.base" 2>&1
+  local new; new=\$(comm -23 <(errs "\$2" "\$root") <(errs "\$2.base" "\$bw"))
+  local known; known=\$(errs "\$2" "\$root" | wc -l)
+  # A flaky test defeats a one-shot comparison (edmo-integration 2026-12-03: main's copy went pass/fail/pass). Before
+  # anything counts as new, both sides run once more: a line is new only if the lane fails it both times and the base
+  # passes it both times.
+  if [ -n "\$new" ]; then
+    echo "    (\$(printf '%s\n' "\$new" | wc -l) line(s) look new: running both once more, a flaky test must fail twice)"
+    (eval "\$1") >"\$2.again" 2>&1
+    (cd "\$bw" && eval "\$1") >"\$2.base2" 2>&1
+    new=\$(comm -12 <(printf '%s\n' "\$new") <(errs "\$2.again" "\$root") | comm -23 - <(errs "\$2.base2" "\$bw"))
+  fi
+  rm -rf "\$bw"
+  [ "\$known" -gt 0 ] || { echo "    (it failed with no error lines to compare: counted as a failure)"; return 1; }
+  if [ -n "\$new" ]; then echo "    new against \$base:"; printf '%s\n' "\$new" | head -20 | sed 's/^/      /'; return 1; fi
+  echo "    (\$known error line(s), all also on \$base)"; return 0
+}
+check() { # <name> <flags> <command>
+  n=\$((n + 1)); local log="\$logd/check-\$n.log" rc
+  echo "── \$1: \$3"
+  ( eval "\$3" ) >"\$log" 2>&1; rc=\$?
+  if [ \$rc = 0 ]; then echo "✓ \$1"; return; fi
+  if [[ " \$2 " == *" baseline "* ]] && baseline "\$3" "\$log"; then echo "✓ \$1 (only failures \$base has too)"; return; fi
+  tail -25 "\$log" | sed 's/^/    /'
+  echo "✗ \$1: exit \$rc (\$log)"; fail=1
+}
+EOF
+    printf '%s\n' "$checks" | while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      # Split on each tab: read with a tab IFS would merge an empty flags field away.
+      name=${line%%$'\t'*}; rest=${line#*$'\t'}; flags=${rest%%$'\t'*}; command=${rest#*$'\t'}
+      if [[ " $flags " == *" local "* ]]; then [ "$which" = local ] || continue; else [ "$which" = remote ] || continue; fi
+      printf 'check %q %q %q\n' "$name" "$flags" "$command"
+    done
+    echo 'echo "mchecks: $n check(s), $([ $fail = 0 ] && echo "all passed" || echo "some failed")"'
+    echo 'exit $fail' ;;
+  *) echo "mchecks: unknown command $cmd (list | script)" >&2; exit 2 ;;
+esac

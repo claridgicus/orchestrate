@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# mjob [--repo PATH] [--base REF] [--size 1|2|4|8] [--type feat|fix|docs|chore|refactor|test|ci] <brainz-task-id> [slug]
+# GitHub flow (James 2026-12-03): the lane's git branch is <type>/<slug> (default type from the task: fix, docs, ci,
+# chore or test when its id says so, else feat), pushed at once with itself as upstream; every internal key (the
+# lane record, the worktree dir <repo>-<slug>, the tab, the lead) stays the bare slug (mslug).
+# --size (James 2026-12-02): hours launch → LIVE should take, waits included: 1, 2, 4 or 8 (8 is huge; split bigger
+# work). A lane that overruns it gets a retro (mretro). A bad size stops the launch.
+# Make a git worktree and start a Claude worker on the task in a herdr-app tab (James 2026-11-10:
+# herdr-app + herdr-core replace the old herdr 0.9). One space per repo, "<repo>-lanes", one tab per
+# lane, named after its branch; the worker's terminal is a herdr-core terminal (`t12`), which is the
+# lane's address for mpane/mdone. Prints: <branch> <terminal> <task>.
+# Per-repo extras: ~/.config/orchestrate/<repo-name>/worker-extra.md (appended to the brief),
+# setup.sh (run in the worktree before Claude starts) and launcher (one line: the worker command;
+# MJOB_CLAUDE overrides).
+# --on <machine> (James 2026-11-12: non-critical-path lanes run whole on the Mac): the worktree is made on
+# that machine (~/code/<repo>-<branch>, from its clone ~/mhost/repos/<repo>.git, which fetches the real
+# origin), the brief names its paths, and the tab lives in "<repo>@<machine>" there. The lane record gets
+# a 5th field, the machine. Needs mlanehost-sync <machine> run once (tools, hooks, proxy tunnel).
+set -euo pipefail
+repo="" base="" on="" size="" type=""
+while [[ ${1:-} == --* ]]; do case $1 in --repo) repo=$2; shift 2;; --base) base=$2; shift 2;; --on) on=$2; shift 2;; --size) size=$2; shift 2;; --type) type=$2; shift 2;; *) echo "unknown $1" >&2; exit 2;; esac; done
+task=${1:?usage: mjob [--repo PATH] [--base REF] [--size 1|2|4|8] <task-id> [branch]}
+case ${size%h} in ""|1|2|4|8) ;; *) echo "mjob: --size is 1, 2, 4 or 8 (hours, launch → LIVE); split work bigger than 8 h into tasks" >&2; exit 2;; esac
+branch=${2:-$(echo "$task" | cut -c1-40 | sed 's/-$//')}
+branch=$("$(dirname "$(readlink -f "$0")")/mslug" "$branch")   # a slug given as feat/x is the slug x
+if [ -z "$type" ]; then
+  case "-$task-" in
+    *-fix-*|*-bug-*|*-hotfix-*|*-broken-*|*-red-*|*-flake*|*-flaky-*) type=fix ;;
+    *-docs-*|*-doc-*|*-readme-*) type=docs ;;
+    *-ci-*|*-deploy-ci-*|*-workflow-*|*-pipeline-*) type=ci ;;
+    *-test-*|*-tests-*|*-coverage-*) type=test ;;
+    *-refactor-*) type=refactor ;;
+    *-chore-*|*-bump-*|*-cleanup-*|*-clean-up-*) type=chore ;;
+    *) type=feat ;;
+  esac
+fi
+case $type in feat|fix|docs|chore|refactor|test|ci) ;; *) echo "mjob: --type is feat, fix, docs, chore, refactor, test or ci" >&2; exit 2;; esac
+gbranch="$type/$branch"
+if [ -z "$repo" ]; then repo=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)"); fi
+name=$(basename "$repo")
+skill=$(dirname "$(dirname "$(readlink -f "$0")")"); [ -f "$skill/worker-prompt.md" ] || skill="$HOME/.claude/skills/orchestrate"
+conf="$HOME/.config/orchestrate/$name"
+# The local guard for main (James 2026-12-03: no paid branch protection): installed once per repo.
+"$skill/bin/mguard" status "$repo" 2>/dev/null | grep -qE '^\S+ +guarded' || "$skill/bin/mguard" install "$repo" >&2 || true
+"$skill/bin/mhygiene" sync "$repo" >&2 || echo 'mjob: parent sync blocked; see reason above. New lanes use the fetched remote base.' >&2
+git -C "$repo" fetch -q origin
+if [ -z "$base" ]; then base=origin/$(git -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || echo main); fi
+if [ -n "$on" ]; then
+  [ ! -e "$HOME/.cache/orchestrate/lanes/$branch" ] || { echo 'mjob: lane already registered; resume its worker instead' >&2; exit 1; }
+  target=$(awk -v n="$on" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts")
+  [ -n "$target" ] || { echo "mjob: no host '$on' in ~/.config/orchestrate/hosts" >&2; exit 2; }
+  R() { ssh -o BatchMode=yes -o ConnectTimeout=8 "$target" "source ~/.config/orchestrate/lane-env.sh; $*"; }
+  rhome=$(R 'echo $HOME')
+  url=$(git -C "$repo" remote get-url origin)
+  g="$rhome/mhost/repos/$name.git"; path="$rhome/code/$name-$branch"
+  # Its clone fetches the real origin (mhost pushes this box's refs into the same repo; both are fine).
+  R "set -e; [ -d $g ] || git init -q --bare $g; git --git-dir=$g config remote.origin.url '$url'
+     git --git-dir=$g config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+     git --git-dir=$g fetch -q origin
+     if [ -d $path ]; then
+       [ \"\$(git -C $path symbolic-ref --short HEAD | sed -E 's#^[a-z]+/##')\" = '$branch' ] || exit 1
+       ~/.claude/skills/orchestrate/bin/mhygiene clean $path
+     else
+       if git --git-dir=$g show-ref -q --verify refs/heads/$gbranch; then git --git-dir=$g worktree add -q $path $gbranch
+       elif git --git-dir=$g show-ref -q --verify refs/heads/$branch; then git --git-dir=$g worktree add -q $path $branch
+       else git --git-dir=$g worktree add -q -b $gbranch $path $base; git -C $path push -q -u origin $gbranch || echo 'mjob: first push failed; the worker pushes' >&2; fi
+     fi
+     # Claude stops at 'Do you trust this folder?' in a new folder (and herdr sees no agent until it passes).
+     f=~/.claude.json; [ -f \$f ] || echo '{}' > \$f
+     jq --arg p $path '.projects[\$p] = ((.projects[\$p] // {}) + {hasTrustDialogAccepted: true})' \$f > \$f.mjob && mv \$f.mjob \$f" || { echo "mjob: could not make the worktree on $on" >&2; exit 1; }
+  prompt="$HOME/.cache/orchestrate/prompt-$name-$branch.md"
+  { cat "$skill/worker-prompt.md"; if [ -f "$conf/worker-extra.md" ]; then echo; cat "$conf/worker-extra.md"; fi; } |
+    sed -e "s|{{TASK}}|$task|g" -e "s|{{PATH}}|$path|g" -e "s|{{BRANCH}}|$branch|g" -e "s|{{GITBRANCH}}|$(R "git -C $path symbolic-ref --short -q HEAD" 2>/dev/null || echo "$gbranch")|g" -e "s|{{REPO}}|$g|g" -e "s|{{BASE}}|$base|g" -e "s|$HOME|$rhome|g" > "$prompt"
+  rprompt="$rhome/.cache/orchestrate/prompt-$name-$branch.md"
+  R "mkdir -p ~/.cache/orchestrate && cat > $rprompt" < "$prompt"
+  launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
+  setup=""; [ -x "$conf/setup.sh" ] && setup="$rhome/.config/orchestrate/$name/setup.sh; "
+  cmd="source ~/.config/orchestrate/lane-env.sh; export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $path && ${setup}${launcher} --dangerously-skip-permissions \"\$(cat $rprompt)\"; exec bash -l"
+  out=$(MTAB_MACHINE=$on "$(dirname "$(readlink -f "$0")")/mtab" "$name" "$rhome/code" "$branch" "$path" "$cmd")
+  term=$(jq -r '.terminal // empty' <<<"$out")
+  [ -n "$term" ] || { echo "mjob: herdr-app did not start the worker on $on: $out" >&2; exit 1; }
+  mkdir -p "$HOME/.cache/orchestrate/lanes"
+  printf '%s %s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$path" "$task" "$on" > "$HOME/.cache/orchestrate/lanes/$branch"
+MRETRO_PARENT="$repo" MRETRO_WORKTREE="$path" "$skill/bin/mretro" meta "$branch" "$name" "$task" $size >/dev/null 2>&1 || echo "mjob: lane size not recorded (mretro meta)" >&2
+  echo "$branch $term $task $on"
+  exit 0
+fi
+path="$(dirname "$repo")/$name-$branch"
+if [ -d "$path" ]; then
+  [ "$("$skill/bin/mslug" -C "$path")" = "$branch" ] || { echo 'mjob: existing directory is on a different branch' >&2; exit 1; }
+  "$skill/bin/mhygiene" clean "$path"
+  # Do not replace a live lane record or start a second writer in an existing lane.
+  [ ! -e "$HOME/.cache/orchestrate/lanes/$branch" ] || { echo 'mjob: lane already registered; resume its worker instead' >&2; exit 1; }
+fi
+if [ ! -d "$path" ]; then
+  if git -C "$repo" show-ref -q --verify "refs/heads/$gbranch"; then git -C "$repo" worktree add -q "$path" "$gbranch"
+  elif git -C "$repo" show-ref -q --verify "refs/heads/$branch"; then git -C "$repo" worktree add -q "$path" "$branch"   # a lane from before
+  else
+    # --no-track: the lane's upstream is its own branch on origin (set by the push), never the base it came from.
+    git -C "$repo" worktree add -q --no-track -b "$gbranch" "$path" "$base"
+    git -C "$path" push -q -u origin "$gbranch" 2>/dev/null || echo "mjob: first push of $gbranch failed; the worker pushes it (git push -u origin $gbranch)" >&2
+  fi
+fi
+mkdir -p "$HOME/.cache/orchestrate/lanes"
+prompt="$HOME/.cache/orchestrate/prompt-$name-$branch.md"
+{ cat "$skill/worker-prompt.md"; if [ -f "$conf/worker-extra.md" ]; then echo; cat "$conf/worker-extra.md"; fi; } |
+  sed -e "s|{{TASK}}|$task|g" -e "s|{{PATH}}|$path|g" -e "s|{{BRANCH}}|$branch|g" -e "s|{{GITBRANCH}}|$(git -C "$path" symbolic-ref --short -q HEAD 2>/dev/null || echo "$gbranch")|g" -e "s|{{REPO}}|$repo|g" -e "s|{{BASE}}|$base|g" > "$prompt"
+launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
+setup=""; [ -x "$conf/setup.sh" ] && setup="$conf/setup.sh; "
+# The tab outlives the worker: when Claude exits (a crash, a full disk), a login shell stays in the
+# worktree, so the session can be resumed in place (`claude --resume <id>`, printed on exit).
+cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $path && ${setup}${launcher} --dangerously-skip-permissions \"\$(cat $prompt)\"; exec bash -l"
+# The repo's lanes space (made on first use; James 2026-11-10: lanes live in the repo's own space beside
+# the orchestrator). mtab opens the tab without taking James's view.
+out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$path" "$cmd")
+term=$(jq -r '.terminal // empty' <<<"$out")
+[ -n "$term" ] || { echo "mjob: herdr-app did not start the worker: $out" >&2; exit 1; }
+printf '%s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$path" "$task" > "$HOME/.cache/orchestrate/lanes/$branch"
+MRETRO_PARENT="$repo" MRETRO_WORKTREE="$path" "$skill/bin/mretro" meta "$branch" "$name" "$task" $size >/dev/null 2>&1 || echo "mjob: lane size not recorded (mretro meta)" >&2
+echo "$branch $term $task"

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# mpane <verb> …: one way to talk to a lane's terminal, whichever host runs it.
+#   New lanes (James 2026-11-10): herdr-app + herdr-core, addressed by core terminal (`t12`).
+#   Old lanes, until they finish: the old herdr 0.9, addressed `w8J:p1`.
+#
+#   mpane read <addr> [lines]      the screen plus [lines] of history (default 0)
+#   mpane send <addr> <text>       paste the text and press enter (hc: --force, so a blocked agent gets it too)
+#   mpane keys <addr> <key>…       press keys: enter, esc, up, down, tab, ctrl+c (old herdr names mapped)
+#   mpane agents                   every agent terminal: <addr>\t<status>\t<cwd>  (status: working|blocked|idle|done)
+#   mpane ready <addr>             exit 0 when the terminal can take a typed line right now: its turn is over (idle/done,
+#                                  or `working` only on background shells/monitors with a finished turn on screen) and
+#                                  its prompt box is empty. Otherwise exit 1 and print why (blocked, a turn in progress,
+#                                  a draft in the prompt box). The screen checks are anchored on the prompt box; a herdr
+#                                  0.9 pane is never ready (its box can't be checked). `send` is `hc send --force`: text plus Enter whatever the
+#                                  state, so ask this immediately before every unattended send (merge-watchdog relay,
+#                                  2026-11-28: a merge session with its watches armed reads `working` for good, and its
+#                                  prompt box held a draft a send would have submitted)
+#   mpane tab <addr>               the herdr-app tab id holding a core terminal
+set -uo pipefail
+verb=${1:?usage: mpane read|send|keys|agents|tab …}; shift
+old() { [[ "$1" == *:p* ]]; }
+case "$verb" in
+  read)
+    a=$1; n=${2:-0}
+    if old "$a"; then herdr pane read "$a" 2>/dev/null; else hc read "$a" --lines "$n" 2>/dev/null; fi ;;
+  send)
+    a=$1; shift; text="$*"
+    if old "$a"; then herdr pane send-text "$a" "$text" && herdr pane send-keys "$a" Enter
+    else hc send --force "$a" "$text" >/dev/null; fi ;;
+  keys)
+    a=$1; shift
+    if old "$a"; then
+      for k in "$@"; do
+        case "$k" in enter) k=Enter ;; esc) k=Escape ;; up) k=Up ;; down) k=Down ;; tab) k=Tab ;; esac
+        herdr pane send-keys "$a" "$k"
+      done
+    else
+      ks=(); for k in "$@"; do case "$k" in Enter) k=enter ;; Escape) k=esc ;; Up) k=up ;; Down) k=down ;; Tab) k=tab ;; esac; ks+=("$k"); done
+      hc keys "$a" "${ks[@]}" >/dev/null
+    fi ;;
+  agents)
+    # Old herdr's agents (still running lanes)…
+    herdr agent list 2>/dev/null | jq -r '.result.agents[]? | "\(.pane_id)\t\(.agent_status)\t\(.cwd)"'
+    # …and herdr-app's: status from the app's model, cwd from the core.
+    cwds=$(hc ls --json 2>/dev/null | jq -r '.terminals[]? | "\(.address)\t\(.cwd)"')
+    herdr-app ls 2>/dev/null | jq -r '.spaces[]?.tabs[]?.terminals[]? | select(.status != null) | "\(.terminal)\t\(.status)"' |
+      while IFS=$'\t' read -r t s; do
+        c=$(awk -F'\t' -v t="$t" '$1==t {print $2}' <<<"$cwds"); printf '%s\t%s\t%s\n' "$t" "$s" "$c"
+      done ;;
+  ready)
+    a=${1:?addr}
+    # herdr 0.9 panes: no screen read here to check the prompt box with, so never ready (fails closed)
+    old "$a" && { echo "old herdr pane: its prompt box can't be checked"; exit 1; }
+    j=$(hc get "$a" 2>/dev/null) || { echo gone; exit 1; }
+    st=$(jq -r '.status.state // empty' <<<"$j"); msg=$(jq -r '.status.msg // ""' <<<"$j")
+    case "$st" in
+      idle|done) need_done=0 ;;
+      # Only background shells/monitors keep it `working`: the turn itself must be over on screen.
+      working) [[ "$msg" == *"still running"* ]] || { echo "turn in progress"; exit 1; }; need_done=1 ;;
+      *) echo "${st:-gone}"; exit 1 ;;
+    esac
+    screen=$(hc read "$a" --lines 0 2>/dev/null | grep -v '^[[:space:]]*$')
+    [ "$need_done" = 1 ] && grep -q 'esc to interrupt' <<<"$screen" && { echo "turn in progress"; exit 1; }
+    # Anchored on the prompt box, never a window of lines. The box is: a rule, the ❯ line, a rule. The ❯ line
+    # must be empty and the next line the box's own rule (anything between is a multi-line draft). For a
+    # `working` pane the turn must be over: the last line above the box, after any todo list, is Claude's
+    # finished-turn status line, "<spinner glyph> <verb> for Ns · done H:MM" (tool output that merely says
+    # "· done 3:45", or a new turn running below an old done line, is not it).
+    why=$(LC_ALL=C awk -v need_done="$need_done" '
+      { L[++n] = $0 }
+      function rule(x) { return x ~ /^[ \t]*(\342\224\200)+[ \t]*$/ }
+      END {
+        p = 0; for (i = n; i >= 1; i--) if (L[i] ~ /^[ \t]*\342\235\257/) { p = i; break }
+        if (!p) { print "no prompt box"; exit }
+        if (p < 2 || !rule(L[p - 1])) { print "no prompt box"; exit }
+        rest = L[p]; sub(/^[ \t]*\342\235\257/, "", rest); gsub(/\302\240/, "", rest); gsub(/[ \t]/, "", rest)
+        if (rest != "") { print "draft in the prompt box"; exit }
+        if (p == n || !rule(L[p + 1])) { print "draft in the prompt box"; exit }
+        if (need_done) {
+          k = p - 2
+          # a todo list under the done line: "  ⎿  ☒ step", "     ☐ step" (☐ ☒ ◻ ◼ ✔)
+          while (k >= 1 && L[k] ~ /^[ \t]*(\342\216\277[ \t]*)?(\342\230\220|\342\230\222|\342\227\273|\342\227\274|\342\234\224)/) k--
+          # spinner glyphs: ✻ ✶ ✳ ✢ ✽ · *
+          if (k < 1 || L[k] !~ /^[ \t]*(\342\234\273|\342\234\266|\342\234\263|\342\234\242|\342\234\275|\302\267|\*) .* \302\267 done [0-9][0-9]?:[0-9][0-9]/) { print "turn in progress"; exit }
+        }
+      }' <<<"$screen")
+    [ -z "$why" ] || { echo "$why"; exit 1; }
+    exit 0 ;;
+  tab)
+    herdr-app ls 2>/dev/null | jq -r --arg t "$1" '.spaces[]?.tabs[]? | select(any(.terminals[]?; .terminal==$t)) | .id' | head -1 ;;
+  *) echo "mpane: unknown verb $verb" >&2; exit 2 ;;
+esac

@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+# mremote -- <cmd…>   run a heavy, read-only check (tests, typecheck, lint, coverage) for the current
+# manifold worktree on an EC2 instance in the TEST AWS account, so heavy jobs leave James's machine
+# (James 2026-11-07: "my computer can't be the limiting factor").
+#
+# - A warm POOL (James 2026-11-07): up to MREMOTE_POOL_SIZE on-demand instances (40 GB) that STOP,
+#   never terminate, when idle: a stopped instance keeps its disk (toolchain, node_modules, docker
+#   images and caches) for only the EBS cost, and restarts in ~30 s. A lane claims a stopped pool
+#   instance; when every pool instance is busy, an overflow spot instance (terminates) is launched.
+# - Every boot (systemd unit): shutdown -h +MREMOTE_HARD_MIN as a hard cap; an idle watchdog prunes old
+#   docker data and shuts down after MREMOTE_IDLE_MIN idle minutes (pool: stop; overflow: terminate).
+# - Code: two synthetic commits (origin/main's tree, then HEAD's tree), so `git diff origin/main...HEAD`
+#   works with no history to ship, plus the uncommitted diff and untracked files as an overlay.
+# - Runs via SSM (no inbound ports), returns the command's exit code, prints stdout/stderr after.
+# - Any repo (James 2026-12-03: every lane's verification leaves this machine): the base is the repo's default branch,
+#   the install follows its lockfiles (bun/npm/pnpm/yarn, rustup for Cargo; ~/.config/orchestrate/<repo>/remote-install
+#   overrides), and a ready-check script outside the worktree (mready's) is shipped with its paths rewritten and its
+#   logs brought back. A script that uses other paths of this machine runs locally (75).
+# - MREMOTE_GPU=1: a GPU instance with Chrome on the GPU (BROWSER_PATH=/usr/local/bin/chrome-gpu), for WebGL captures.
+#   MREMOTE_PULL="<paths…>" brings those worktree paths back after the command (e.g. a capture's output dir).
+# - Exit 75 = remote unavailable (no capacity, cap reached, setup missing): the caller runs locally.
+#   mremote --gc   tidy stale/orphaned instances.   mremote --release   give back this worktree's.
+# - MREMOTE_FLEET=us (James 2026-11-26, Brainz decision-ci-runs-on-spot-in-a-us-region-…): the CI gate fleet in the
+#   test account's us-west-2 instead — 16 vCPU Graviton spot (on-demand fallback), the warm pool, the budget's hard
+#   stop and an idempotent launch, all in manifold's infra/alchemy/ops/ci-gate.ts (MREMOTE_GATE_CLI), which this asks
+#   for an instance (acquire/release) and for its sizes (env). Built by manifold's ci stage (bun run ci:deploy).
+# - MANIFOLD_DEPLOYED_SHA (James 2026-12-01, migration-rollout-safety Q5/Q2 option 1): the merge gate's N-1 step
+#   (scripts/migration-n1.ts) needs the releases production may run, which it reads from GitHub — and the instance has
+#   no token, nor those commits. A gate run (MREMOTE_HISTORY=1) of a revision that has the N-1 step resolves them here
+#   (mdeployed-sha: the revision's own reader) unless the caller already did (mtrain exports it); each commit's objects
+#   are shipped beside the bundle (grafted shallow on the instance, so its real id resolves) and the variable is
+#   exported into the remote command. A revision with the step whose releases cannot be resolved or shipped exits 1.
+set -uo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+FLEET=${MREMOTE_FLEET:-}
+if [ "$FLEET" = us ]; then
+  GATE_CLI=${MREMOTE_GATE_CLI:-$HOME/code/manifold/infra/alchemy/ops/ci-gate.ts}
+  [ -f "$GATE_CLI" ] || { echo "mremote: no $GATE_CLI (the gate fleet's launch path)" >&2; exit 75; }
+  gate() { AWS_PROFILE=test bun "$GATE_CLI" "$@"; }
+  gate_env=$(gate env) || { echo "mremote: $GATE_CLI env failed" >&2; exit 75; }
+  eval "$gate_env"
+  P=(--profile test --region "$MREMOTE_REGION")
+else
+  conf="$HOME/.config/orchestrate/mremote.env"
+  [ -f "$conf" ] || { echo "mremote: run mremote-setup first" >&2; exit 75; }
+  # shellcheck disable=SC1090
+  source "$conf"
+  P=(--profile test --region ap-southeast-2)
+fi
+TYPE=${MREMOTE_TYPE:-c7i.4xlarge}
+MAX=${MREMOTE_MAX_INSTANCES:-8}
+POOL=${MREMOTE_POOL_SIZE:-8}
+DISK=${MREMOTE_DISK_GB:-40}
+HARD=${MREMOTE_HARD_MIN:-60}   # James 2026-11-07: 1-hour hard cap unless a job is expected to run longer
+IDLE=${MREMOTE_IDLE_MIN:-5}
+JOBTO=${MREMOTE_JOB_TIMEOUT:-3600}
+BUN_V=${MREMOTE_BUN:-$(git -C "$HOME/code/manifold" show origin/main:.bun-version 2>/dev/null || bun --version 2>/dev/null || echo 1.4.4)}
+NODE_V=$(node --version 2>/dev/null || echo v24.19.0)
+AMI="resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+# MREMOTE_GPU=1 (James 2026-12-03: browser checks and metro's WebGL captures leave this machine): a GPU instance
+# (g4dn.xlarge, NVIDIA T4; the NVIDIA-driver AL2023 image) with Chrome, whose WebGL renders on the GPU through
+# /usr/local/bin/chrome-gpu (ANGLE on EGL; swiftshader flags dropped) and BROWSER_PATH points there. Its own pool
+# (Purpose tag orchestrate-heavy-gpu, MREMOTE_GPU_POOL on-demand that stop when idle, spot overflow to MREMOTE_GPU_MAX).
+GPU=${MREMOTE_GPU:-0}
+PURPOSE=orchestrate-heavy; sfx=""
+if [ "$GPU" = 1 ]; then
+  TYPE=${MREMOTE_GPU_TYPE:-g4dn.xlarge}; MAX=${MREMOTE_GPU_MAX:-6}; POOL=${MREMOTE_GPU_POOL:-2}; DISK=${MREMOTE_GPU_DISK_GB:-100}
+  AMI="resolve:ssm:/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
+  PURPOSE=orchestrate-heavy-gpu; sfx=.gpu
+fi
+state="$HOME/.cache/orchestrate/remote"; mkdir -p "$state"
+log() { echo "mremote: $*" >&2; }
+
+# All tagged instances: id, state, pool(0/1), lane, launch time.
+list() { aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values=$PURPOSE Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Lane`]|[0].Value,LaunchTime]' --output text 2>/dev/null; }
+set_lane() { aws ec2 create-tags "${P[@]}" --resources "$1" --tags Key=Lane,Value="$2" Key=Name,Value="heavy$sfx-${2:-pool}" >/dev/null 2>&1; }
+give_back() { # <id> <pool>
+  if [ "$2" = 1 ]; then aws ec2 stop-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1; set_lane "$1" ""
+  else aws ec2 terminate-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1; fi
+}
+
+if [ "${1:-}" = --gc ] && [ "$FLEET" = us ]; then exit 0; fi  # the gate fleet's idle watchdog and holds tidy themselves
+if [ "${1:-}" = --gc ]; then
+  now=$(date +%s)
+  list | while read -r id st pool lane launched; do
+    [ "$lane" = None ] && lane=""
+    age=$(( (now - $(date -d "$launched" +%s)) / 60 ))
+    gone=0; [ -n "$lane" ] && [ ! -d "$HOME/code/$lane" ] && gone=1
+    if [ "$pool" = 1 ]; then
+      [ "$gone" = 1 ] && { give_back "$id" 1; log "pool $id unassigned from $lane"; }
+    elif [ "$st" != stopped ] && { [ "$age" -gt "$HARD" ] || [ "$gone" = 1 ]; }; then
+      give_back "$id" 0; log "terminated overflow $id ($lane, ${age}m)"
+    fi
+  done
+  [ "$GPU" = 1 ] || MREMOTE_GPU=1 "$0" --gc
+  exit 0
+fi
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { log "not in a git worktree"; exit 75; }
+key=$(basename "$root"); rel=$(realpath --relative-to="$root" "$PWD")
+# The repo's default branch is the base (James 2026-12-03: every repo's checks, not just manifold's; headless is on
+# master). The instance sees it as origin/main and as origin/<that branch>.
+dbase=$(git -C "$root" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+repo_name=$(basename "$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")")
+branch=$(git -C "$root" symbolic-ref --short -q HEAD || echo lane)
+idf="$state/$key$sfx.id"
+
+if [ "${1:-}" = --release ] && [ "$FLEET" = us ]; then gate release "$key"; exit 0; fi
+if [ "${1:-}" = --release ]; then
+  if [ -f "$idf" ]; then
+    id=$(cat "$idf"); pool=$(list | awk -v i="$id" '$1==i{print $3}')
+    give_back "$id" "${pool:-0}"; rm -f "$idf"; log "released $key ($id)"
+  fi; exit 0
+fi
+[ "${1:-}" = -- ] && shift
+[ $# -ge 1 ] || { echo "usage: mremote -- <cmd…>" >&2; exit 2; }
+# A command that declares its own `timeout N` (seconds) is expected to run that long: give it N + 5 min.
+if [ "$1" = timeout ] && [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -gt $((JOBTO - 300)) ]; then JOBTO=$(( $2 + 300 )); fi
+
+# The revision to ship (MREMOTE_REV, else HEAD), and what the gate needs beside it — read before any instance is taken.
+rev=$(git -C "$root" rev-parse "${MREMOTE_REV:-HEAD}^{commit}") || { log "no such revision ${MREMOTE_REV:-HEAD}"; exit 1; }
+# The releases production may run, for the merge gate's N-1 step: resolved for a gate run of a revision that has the
+# step, or as the caller gave them; their objects ride beside the bundle. Fails closed: no gate runs without them.
+deployed=""
+if [ -n "${MANIFOLD_DEPLOYED_SHA:-}" ] || [ "${MREMOTE_HISTORY:-0}" = 1 ]; then
+  deployed=$("$here/mdeployed-sha" "$root" "$rev"); drc=$?
+  case $drc in
+    0) ;;
+    3) deployed="" ;;
+    *) log "the revision has the merge gate's N-1 step and the deployed commit cannot be resolved (above): not running it"; exit 1 ;;
+  esac
+fi
+
+# One remote command per worktree at a time.
+exec 8>"$state/$key.lock"; flock 8
+
+online() { [ "$(aws ssm describe-instance-information "${P[@]}" --filters Key=InstanceIds,Values="$1" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null)" = Online ]; }
+state_of() { aws ec2 describe-instances "${P[@]}" --instance-ids "$1" --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null; }
+wait_ready() { # <id>: running, SSM online and the boot unit done
+  aws ec2 wait instance-running "${P[@]}" --instance-ids "$1" || return 1
+  local i; for i in $(seq 1 90); do online "$1" && break; sleep 4; done
+  online "$1"
+}
+start_stopped() { # <id>
+  local s; s=$(state_of "$1")
+  [ "$s" = stopping ] && aws ec2 wait instance-stopped "${P[@]}" --instance-ids "$1"
+  [ "$(state_of "$1")" = running ] || aws ec2 start-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1 || return 1
+  wait_ready "$1"
+}
+
+boot_ud() { # user-data: install once; a systemd unit does the per-boot work (cap, docker, watchdog)
+  cat <<EOF
+#!/bin/bash
+dnf install -y -q docker git tar gzip zstd unzip jq procps-ng >/var/log/mremote-boot.log 2>&1
+systemctl enable docker
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$BUN_V" >>/var/log/mremote-boot.log 2>&1
+$([ "$GPU" = 1 ] && cat <<'G'
+printf '[google-chrome]\nname=google-chrome\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\nenabled=1\ngpgcheck=1\ngpgkey=https://dl.google.com/linux/linux_signing_key.pub\n' > /etc/yum.repos.d/google-chrome.repo
+dnf install -y -q google-chrome-stable >>/var/log/mremote-boot.log 2>&1
+cat > /usr/local/bin/chrome-gpu <<'W'
+#!/bin/bash
+# Chrome with WebGL on the instance's NVIDIA GPU (ANGLE on EGL; Vulkan gives no WebGL here). Software-GL flags the
+# caller passes (swiftshader, --disable-gpu) are dropped so the GPU is used.
+a=(); for x in "$@"; do case "$x" in --use-angle=swiftshader|--enable-unsafe-swiftshader|--use-gl=swiftshader|--disable-gpu|--use-angle=swiftshader-webgl) ;; *) a+=("$x") ;; esac; done
+exec /opt/google/chrome/chrome --use-gl=angle --use-angle=gl-egl --ignore-gpu-blocklist --enable-gpu "${a[@]}"
+W
+chmod 755 /usr/local/bin/chrome-gpu
+G
+)
+cat > /usr/local/bin/mremote-boot <<'B'
+#!/bin/bash
+shutdown -h +$HARD
+systemctl start docker
+touch /run/mremote.last /run/mremote.ready
+while sleep 30; do
+  [ -e /run/mremote.busy ] && continue
+  if [ \$(( \$(date +%s) - \$(stat -c %Y /run/mremote.last) )) -gt $((IDLE*60)) ]; then
+    docker system prune -af --filter until=72h >/dev/null 2>&1
+    shutdown -h now
+  fi
+done
+B
+chmod +x /usr/local/bin/mremote-boot
+cat > /etc/systemd/system/mremote-boot.service <<'U'
+[Unit]
+Description=mremote per-boot cap and idle watchdog
+After=network-online.target docker.service
+[Service]
+ExecStart=/usr/local/bin/mremote-boot
+Restart=always
+[Install]
+WantedBy=multi-user.target
+U
+systemctl daemon-reload
+systemctl enable --now mremote-boot.service
+EOF
+}
+
+launch() { # <pool 0|1> → new instance id
+  local pool=$1 n; n=$(list | awk '$2!="stopped"' | wc -l)
+  [ "$n" -lt "$MAX" ] || { log "cap of $MAX running instances reached"; return 1; }
+  local ud; ud=$(mktemp); boot_ud > "$ud"
+  local common=(--image-id "$AMI" --instance-type "$TYPE"
+    --iam-instance-profile Name="$MREMOTE_PROFILE_NAME" --security-group-ids "$MREMOTE_SG"
+    --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":$DISK,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]"
+    --metadata-options HttpTokens=required --user-data "file://$ud"
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Purpose,Value=$PURPOSE},{Key=Pool,Value=$pool},{Key=Lane,Value=$key},{Key=Name,Value=heavy$sfx-$key}]"
+    --query 'Instances[0].InstanceId' --output text)
+  local id
+  if [ "$pool" = 1 ]; then
+    id=$(aws ec2 run-instances "${P[@]}" --instance-initiated-shutdown-behavior stop "${common[@]}" 2>/dev/null)
+  else
+    id=$(aws ec2 run-instances "${P[@]}" --instance-initiated-shutdown-behavior terminate \
+      --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' "${common[@]}" 2>/dev/null) \
+      || id=$(aws ec2 run-instances "${P[@]}" --instance-initiated-shutdown-behavior terminate "${common[@]}" 2>/dev/null)
+  fi
+  rm -f "$ud"
+  [ -n "$id" ] || { log "run-instances failed"; return 1; }
+  log "launched $([ "$pool" = 1 ] && echo pool || echo overflow) $id for $key"
+  wait_ready "$id" || { log "$id never came online"; return 1; }
+  echo "$id"
+}
+
+acquire() { # → instance id for this worktree
+  local id="" mine st pool lane
+  [ -f "$idf" ] && mine=$(cat "$idf") || mine=""
+  if [ -n "$mine" ]; then
+    read -r st pool lane < <(list | awk -v i="$mine" '$1==i{print $2, $3, $4}')
+    if [ -n "${st:-}" ] && [ "$lane" = "$key" ]; then
+      case "$st" in running|pending) wait_ready "$mine" && { echo "$mine"; return 0; } ;;
+        stopped|stopping) start_stopped "$mine" && { echo "$mine"; return 0; } ;; esac
+    fi
+    rm -f "$idf"
+  fi
+  # Claim a free (stopped, unassigned or orphaned) pool instance; one claim at a time machine-wide.
+  exec 7>"$state/pool$sfx.lock"; flock 7
+  local cand; cand=$(list | awk '$3=="1" && ($2=="stopped"||$2=="stopping") {print $1, $4}' | while read -r i l; do
+      if [ "$l" = None ] || [ -z "$l" ] || [ ! -d "$HOME/code/$l" ]; then echo "$i"; break; fi; done)
+  if [ -n "$cand" ]; then
+    set_lane "$cand" "$key"; echo "$cand" > "$idf"; flock -u 7
+    log "claimed pool $cand for $key"
+    start_stopped "$cand" && { echo "$cand"; return 0; }
+    return 1
+  fi
+  local pools; pools=$(list | awk '$3=="1"' | wc -l)
+  if [ "$pools" -lt "$POOL" ]; then
+    id=$(launch 1) || { flock -u 7; return 1; }
+  else
+    id=$(launch 0) || { flock -u 7; return 1; }
+  fi
+  echo "$id" > "$idf"; flock -u 7; echo "$id"
+}
+
+acquire_us() { # a fresh gate instance from the fleet's launch path; one acquire at a time machine-wide
+  exec 7>"$state/pool-us.lock"; flock 7
+  local id; id=$(gate acquire "$key") || { flock -u 7; return 1; }
+  flock -u 7
+  wait_ready "$id" || { log "$id never came online"; gate release "$key" "$id" >/dev/null 2>&1; return 1; }
+  echo "$id"
+}
+if [ "$FLEET" = us ]; then
+  id=$(acquire_us) || exit 75
+  # A fresh instance a run (James 2026-11-26): it is terminated when this run ends, however it ends.
+  trap 'gate release "$key" "$id" >/dev/null 2>&1' EXIT
+else id=$(acquire) || exit 75; fi
+[ -n "$id" ] || exit 75
+
+# --- ship the code ------------------------------------------------------------------------
+export GIT_AUTHOR_NAME=mremote GIT_AUTHOR_EMAIL=mremote@local GIT_COMMITTER_NAME=mremote GIT_COMMITTER_EMAIL=mremote@local
+export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z" GIT_COMMITTER_DATE="2000-01-01T00:00:00Z"
+# MREMOTE_REV=<sha> ships exactly that commit and nothing uncommitted (a merge gate vouching for a SHA must run that
+# SHA). MREMOTE_HISTORY=1 replays the real commits from the merge base (each message, trailers and author kept), so a
+# gate that reads history (lint:limits' Limits-Approved-By, per-commit checks) sees it; otherwise one synthetic commit.
+if [ "${MREMOTE_HISTORY:-0}" = 1 ] && [ "$(git -C "$root" rev-list --merges "$dbase..$rev" | wc -l)" = 0 ]; then
+  mb=$(git -C "$root" merge-base "$dbase" "$rev")
+  B=$(git -C "$root" commit-tree "$mb^{tree}" -m base </dev/null)
+  H=$B
+  for c in $(git -C "$root" rev-list --reverse "$mb..$rev"); do
+    H=$(GIT_AUTHOR_NAME="$(git -C "$root" log -1 --format=%an "$c")" GIT_AUTHOR_EMAIL="$(git -C "$root" log -1 --format=%ae "$c")" \
+      GIT_AUTHOR_DATE="$(git -C "$root" log -1 --format=%aI "$c")" \
+      git -C "$root" commit-tree "$c^{tree}" -p "$H" -m "$(git -C "$root" log -1 --format=%B "$c")" </dev/null)
+  done
+else
+  # A gate that reads history must get it: merge commits cannot be replayed, so it runs where the history is.
+  [ "${MREMOTE_HISTORY:-0}" = 1 ] && { log "$dbase..$rev holds merge commits, which mremote cannot ship as history: run it locally"; exit 75; }
+  B=$(git -C "$root" commit-tree "$(git -C "$root" rev-parse "$dbase^{tree}")" -m base </dev/null)
+  H=$(git -C "$root" commit-tree "$rev^{tree}" -p "$B" -m head </dev/null)
+fi
+git -C "$root" update-ref "refs/mremote/$key/base" "$B"; git -C "$root" update-ref "refs/mremote/$key/head" "$H"
+dkey=""
+if [ -n "$deployed" ]; then
+  # Each release's commit and whole tree, less what the bundle's two trees already carry (usually a few dozen objects).
+  dkey="bundles/$key-$H-deployed-$(printf '%s' "$deployed" | sha1sum | cut -c1-12).pack"
+  if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$dkey" >/dev/null 2>&1; then
+    tmpd=$(mktemp -d)
+    git -C "$root" rev-list --objects --no-walk "$B" "$H" | cut -d' ' -f1 | sort -u > "$tmpd/have"
+    git -C "$root" rev-list --objects --no-walk ${deployed//,/ } > "$tmpd/want" \
+      && sort -u -k1,1 "$tmpd/want" | join -v1 - "$tmpd/have" | git -C "$root" pack-objects -q --stdout > "$tmpd/deployed.pack" \
+      && [ -s "$tmpd/deployed.pack" ] || { rm -rf "$tmpd"; log "the deployed commit's objects could not be packed: not running the gate"; exit 1; }
+    aws s3 cp --quiet "${P[@]}" "$tmpd/deployed.pack" "s3://$MREMOTE_BUCKET/$dkey" || { rm -rf "$tmpd"; log "the deployed commit's objects could not be uploaded: not running the gate"; exit 1; }
+    rm -rf "$tmpd"
+  fi
+  log "production may run ${deployed//,/, } (MANIFOLD_DEPLOYED_SHA): its objects ship with the code"
+fi
+bkey="bundles/$key-$H.bundle"  # refs inside are named per worktree, so the bundle is too
+if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/dev/null 2>&1; then
+  tmpb=$(mktemp --suffix=.bundle)
+  git -C "$root" bundle create -q "$tmpb" "refs/mremote/$key/head" "refs/mremote/$key/base" 2>/dev/null
+  aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/$bkey" || { rm -f "$tmpb"; log "bundle upload failed"; exit 75; }
+  rm -f "$tmpb"
+fi
+ov=$(mktemp -d)
+# A ready-check script outside the worktree (mready writes its typecheck/tests scripts into its own tmp dir, and they
+# write per-workspace logs beside themselves; James 2026-12-03: every verification leaves this machine): ship a copy
+# with the worktree's path and its own dir rewritten for the instance; its logs come back into that dir after.
+script_dir=""
+args=("$@"); j=0
+while [ "${args[$j]:-}" = timeout ] || [[ "${args[$j]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${args[$j]:-}" = env ] || [[ "${args[$j]:-}" =~ ^[A-Z_][A-Z0-9_]*= ]]; do j=$((j+1)); done
+sc=${args[$j]:-}
+if [[ "$sc" = /* ]] && [ -f "$sc" ] && [[ "$(realpath "$sc")" != "$root"/* ]]; then
+  script_dir=$(dirname "$(realpath "$sc")")
+  sed -e "s#$root#/work/$key#g" -e "s#$script_dir#/tmp/$key-logs#g" "$sc" > "$ov/script.sh"
+  # Anything else of this machine's in it (another tool's path): it can't run there.
+  if grep -q "$HOME/" "$ov/script.sh"; then rm -rf "$ov"; log "$(basename "$sc") uses this machine's paths: run it locally"; exit 75; fi
+  args[$j]="/tmp/$key-script.sh"; set -- "${args[@]}"
+fi
+if [ -n "${MREMOTE_REV:-}" ]; then : > "$ov/changes.patch"; tar -czf "$ov/untracked.tgz" -T /dev/null
+else
+  git -C "$root" diff --binary HEAD > "$ov/changes.patch"
+  git -C "$root" ls-files -o --exclude-standard -z | tar --null -C "$root" -T - -czf "$ov/untracked.tgz" 2>/dev/null || tar -czf "$ov/untracked.tgz" -T /dev/null
+fi
+okey="overlays/$key-$(date +%s%N).tgz"; tar -C "$ov" -czf "$ov.tgz" changes.patch untracked.tgz $([ -n "$script_dir" ] && echo script.sh)
+lkey="logs/$key-$(date +%s%N).tgz"
+pkey="pull/$key-$(date +%s%N).tgz"   # MREMOTE_PULL="<paths…>" (relative to the worktree): what the command made comes back
+aws s3 cp --quiet "${P[@]}" "$ov.tgz" "s3://$MREMOTE_BUCKET/$okey" || { log "overlay upload failed"; exit 75; }
+rm -rf "$ov" "$ov.tgz"
+
+# --- the remote script ----------------------------------------------------------------------
+# Two parts: root readies the instance (markers, timers, the toolchain's versions); the work (fetch, install, the
+# command) runs as `gate` on the CI gate fleet (MREMOTE_FLEET=us), so a lane's install cannot change the toolchain
+# the next lane runs, and as root on the Sydney pool as before.
+cmd=$(printf '%q ' "$@")
+# The install, by the repo's lockfiles (James 2026-12-03: every repo, not only bun ones), in every folder that has one;
+# ~/.config/orchestrate/<repo>/remote-install (shell) overrides it.
+install_for() { # <dir relative to the root>: install lines for the lockfiles the revision has there
+  local d=$1 p; p=${d:+$d/}
+  local files; files=$(git -C "$root" ls-tree --name-only "$rev" -- "${p}bun.lock" "${p}bun.lockb" "${p}package-lock.json" "${p}pnpm-lock.yaml" "${p}yarn.lock" "${p}Cargo.toml" 2>/dev/null)
+  local c="cd \$w/${d:-.}"
+  case "$files" in *bun.lock*) echo "($c && { bun install --silent >>/tmp/$key-install.log 2>&1 || bun install --silent >>/tmp/$key-install.log 2>&1; }) || { echo 'mremote: bun install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *package-lock.json*) echo "($c && npm ci --no-audit --no-fund --loglevel=error >>/tmp/$key-install.log 2>&1) || { echo 'mremote: npm ci failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *pnpm-lock.yaml*) echo "($c && corepack enable >/dev/null 2>&1; pnpm install --frozen-lockfile --silent >>/tmp/$key-install.log 2>&1) || { echo 'mremote: pnpm install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *yarn.lock*) echo "($c && corepack enable >/dev/null 2>&1; yarn install --immutable >>/tmp/$key-install.log 2>&1) || { echo 'mremote: yarn install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+  esac
+  case "$files" in *Cargo.toml*) echo "[ -x \$HOME/.cargo/bin/cargo ] || curl --proto =https -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>/tmp/$key-install.log 2>&1; . \$HOME/.cargo/env" ;; esac
+}
+if [ -s "$HOME/.config/orchestrate/$repo_name/remote-install" ]; then install_block=$(cat "$HOME/.config/orchestrate/$repo_name/remote-install")
+else
+  # Every folder of the revision with a lockfile (a monorepo's packages install on their own; one package's tests can
+  # start another's app), the root first, at most 12; node_modules and vendored trees never count.
+  install_block=""
+  while read -r dir; do install_block+=$(install_for "$dir")$'\n'; done < <(
+    git -C "$root" ls-tree -r --name-only "$rev" | grep -E '(^|/)(bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.toml)$' \
+      | grep -vE '(^|/)(node_modules|vendor|third_party)/' | xargs -r -n1 dirname | sed 's#^\.$##' | sort -u | head -12)
+  install_block+=$'\n''[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent >/dev/null 2>&1)'
+fi
+bunv=$(git -C "$root" show "$rev:.bun-version" 2>/dev/null || echo "$BUN_V")
+# The deployed commits' objects, indexed, grafted shallow (their real ids resolve, their parents are not needed) and
+# checked whole; then MANIFOLD_DEPLOYED_SHA for the command. Only when there is something to ship.
+deployed_ship=""
+[ -n "$dkey" ] && deployed_ship=$(cat <<EOF
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/$dkey /tmp/$key-deployed.pack && git index-pack --stdin </tmp/$key-deployed.pack >/dev/null \
+  || { echo "mremote: the deployed commit's objects did not arrive"; exit 1; }
+rm -f /tmp/$key-deployed.pack
+for s in ${deployed//,/ }; do
+  touch .git/shallow; grep -qx \$s .git/shallow || echo \$s >> .git/shallow
+  git update-ref refs/mremote/deployed/\$s \$s
+  # Every object of its tree present: rev-list stops on a missing tree, cat-file reports a missing blob.
+  git rev-list --objects --no-walk \$s > /tmp/$key-deployed.objs 2>/dev/null \
+    && [ "\$(cut -d' ' -f1 /tmp/$key-deployed.objs | git cat-file --batch-check | awk '/ missing\$/ { n++ } END { print n + 0 }')" = 0 ] \
+    || { echo "mremote: the deployed commit \$s arrived incomplete"; exit 1; }
+  rm -f /tmp/$key-deployed.objs
+done
+export MANIFOLD_DEPLOYED_SHA=$deployed
+EOF
+)
+work=$(cat <<EOF
+set -o pipefail
+w=/work/$key; mkdir -p /work; find /work -mindepth 1 -maxdepth 1 ! -name $key -exec rm -rf {} + 2>/dev/null; mkdir -p \$w; cd \$w
+[ -d .git ] || { git init -q; git config user.email r@l; git config user.name r; }
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/$bkey /tmp/$key.bundle
+git fetch -q /tmp/$key.bundle "+refs/mremote/$key/head:refs/mremote/head" "+refs/mremote/$key/base:refs/remotes/origin/main" $([ "$dbase" = origin/main ] || echo "+refs/mremote/$key/base:refs/remotes/$dbase") || exit 1
+git checkout -q -f -B $branch refs/mremote/head || exit 1
+git clean -qfdx -e node_modules -e '**/node_modules' -e .bun
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/$okey /tmp/$key-ov.tgz && mkdir -p /tmp/$key-ov && tar -xzf /tmp/$key-ov.tgz -C /tmp/$key-ov
+[ -s /tmp/$key-ov/changes.patch ] && git apply --binary --whitespace=nowarn /tmp/$key-ov/changes.patch
+tar -xzf /tmp/$key-ov/untracked.tgz -C \$w
+[ -f /tmp/$key-ov/script.sh ] && { install -m 755 /tmp/$key-ov/script.sh /tmp/$key-script.sh; rm -rf /tmp/$key-logs; mkdir -p /tmp/$key-logs; }
+rm -rf /tmp/$key-ov /tmp/$key-ov.tgz /tmp/$key.bundle
+$deployed_ship
+# mremote: install
+$install_block
+cd \$w/$rel && $cmd; rc=\$?
+$([ -n "${MREMOTE_PULL:-}" ] && printf 'cd /work/%s && tar -czf /tmp/%s-pull.tgz --ignore-failed-read %s 2>/dev/null; aws s3 cp --quiet /tmp/%s-pull.tgz s3://%s/%s && rm -f /tmp/%s-pull.tgz\n' "$key" "$key" "$MREMOTE_PULL" "$key" "$MREMOTE_BUCKET" "$pkey" "$key")
+if [ -d /tmp/$key-logs ]; then tar -czf /tmp/$key-logs.tgz -C /tmp/$key-logs . && aws s3 cp --quiet /tmp/$key-logs.tgz s3://$MREMOTE_BUCKET/$lkey; rm -rf /tmp/$key-logs /tmp/$key-logs.tgz /tmp/$key-script.sh; fi
+exit \$rc
+EOF
+)
+work64=$(printf '%s' "$work" | base64 -w0)
+run=$(cat <<EOF
+set -o pipefail
+# A fresh instance may still be installing its toolchain: wait for the boot unit's ready marker.
+for i in \$(seq 1 120); do [ -f /run/mremote.ready ] && break; sleep 5; done
+[ -f /run/mremote.ready ] || { echo "mremote: instance never became ready"; exit 1; }
+touch /run/mremote.busy /run/mremote.last /run/mremote.used
+shutdown -c 2>/dev/null; shutdown -h +$(( JOBTO / 60 + 5 )) 2>/dev/null
+trap 'rm -f /run/mremote.busy; touch /run/mremote.last; shutdown -c 2>/dev/null; shutdown -h +$HARD 2>/dev/null' EXIT
+export AWS_DEFAULT_REGION=${MREMOTE_REGION:-ap-southeast-2} PATH=/usr/local/bin:\$PATH MANIFOLD_TEST_SHARDS=\${MANIFOLD_TEST_SHARDS:-8} CI=1
+$([ "$GPU" = 1 ] && echo 'export BROWSER_PATH=/usr/local/bin/chrome-gpu')
+# Same Node as the orchestrator's machine (Angular's CLI needs a recent one): installed once, kept on disk.
+na=\$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')
+[ "\$(node --version 2>/dev/null)" = "v24.19.0" ] || { curl -fsSL https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-\$na.tar.xz -o /tmp/node.txz && tar -xJf /tmp/node.txz -C /usr/local --strip-components=1 && rm -f /tmp/node.txz; }
+# The revision's Bun (.bun-version), whatever the image baked.
+[ "\$(bun --version 2>/dev/null)" = "$bunv" ] || curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$bunv" >/dev/null 2>&1
+echo $work64 | base64 -d > /tmp/mremote-work.sh && chmod 755 /tmp/mremote-work.sh
+if id gate >/dev/null 2>&1 && [ "$FLEET" = us ]; then
+  mkdir -p /work && chown gate:gate /work
+  sudo -u gate -H env AWS_DEFAULT_REGION=\$AWS_DEFAULT_REGION PATH=\$PATH MANIFOLD_TEST_SHARDS=\$MANIFOLD_TEST_SHARDS CI=1 bash /tmp/mremote-work.sh
+else
+  HOME=/root bash /tmp/mremote-work.sh
+fi
+EOF
+)
+# Where SSM writes this run's output: on the gate fleet, the instance's own session prefix (`<role id>:<instance id>`,
+# its aws:userid), the only place its role may write, so no other guest can replace it.
+outp="out/$key"
+if [ "$FLEET" = us ]; then
+  roleid=$(cat "$state/ci-gate-role-id" 2>/dev/null) || roleid=""
+  [ -n "$roleid" ] || { roleid=$(aws iam get-role --profile test --role-name manifold-ci-gate --query Role.RoleId --output text) && echo "$roleid" > "$state/ci-gate-role-id"; } || { log "cannot read the gate role's id"; exit 75; }
+  outp="out/$roleid:$id"
+fi
+b64=$(printf '%s' "$run" | base64 -w0)
+params=$(jq -nc --arg c "echo $b64 | base64 -d > /tmp/mremote-run.sh && bash /tmp/mremote-run.sh" --arg t "$JOBTO" '{commands:[$c],executionTimeout:[$t]}')
+cid=$(aws ssm send-command "${P[@]}" --instance-ids "$id" --document-name AWS-RunShellScript --parameters "$params" \
+  --timeout-seconds 600 --output-s3-bucket-name "$MREMOTE_BUCKET" --output-s3-key-prefix "$outp" --query Command.CommandId --output text) \
+  || { log "send-command failed"; exit 75; }
+log "running on $id ($TYPE): $*"
+while :; do
+  st=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id "$id" --query Status --output text 2>/dev/null)
+  case "$st" in Pending|InProgress|Delayed|"") sleep 10 ;; *) break ;; esac
+done
+rc=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id "$id" --query ResponseCode --output text 2>/dev/null)
+pre="$outp/$cid/$id/awsrunShellScript/0.awsrunShellScript"
+aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stdout" - 2>/dev/null
+aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stderr" - >&2 2>/dev/null
+if [ -n "${MREMOTE_PULL:-}" ]; then
+  tp=$(mktemp) && aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pkey" "$tp" 2>/dev/null && tar -xzf "$tp" -C "$root" \
+    && log "pulled back: $MREMOTE_PULL" || log "nothing pulled back for: $MREMOTE_PULL"
+  rm -f "$tp"
+fi
+if [ -n "$script_dir" ]; then
+  tl=$(mktemp) && aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$lkey" "$tl" 2>/dev/null && tar -xzf "$tl" -C "$script_dir" \
+    && find "$script_dir" -type f -newer "$tl" -o -type f -name '*.log' | while read -r f; do sed -i -e "s#/work/$key#$root#g" -e "s#/tmp/$key-logs#$script_dir#g" "$f" 2>/dev/null; done
+  rm -f "$tl"
+fi
+[ "$st" = Success ] || log "status $st"
+case "$rc" in ''|-1) [ "$st" = Success ] && exit 0; exit 1 ;; *) exit "$rc" ;; esac
