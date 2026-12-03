@@ -70,6 +70,8 @@ if [ "$GPU" = 1 ]; then
 fi
 state="$HOME/.cache/orchestrate/remote"; mkdir -p "$state"
 log() { echo "mremote: $*" >&2; }
+# A lane's folder still exists: ~/code/<lane>, or an msecscan scan tree (~/.cache/orchestrate/secscan/<repo>/<lane>).
+lane_alive() { [ -d "$HOME/code/$1" ] || compgen -G "$HOME/.cache/orchestrate/secscan/*/$1" >/dev/null; }
 
 # All tagged instances: id, state, pool(0/1), lane, launch time.
 list() { aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values=$PURPOSE Name=instance-state-name,Values=pending,running,stopping,stopped \
@@ -86,7 +88,7 @@ if [ "${1:-}" = --gc ]; then
   list | while read -r id st pool lane launched; do
     [ "$lane" = None ] && lane=""
     age=$(( (now - $(date -d "$launched" +%s)) / 60 ))
-    gone=0; [ -n "$lane" ] && [ ! -d "$HOME/code/$lane" ] && gone=1
+    gone=0; [ -n "$lane" ] && ! lane_alive "$lane" && gone=1
     if [ "$pool" = 1 ]; then
       [ "$gone" = 1 ] && { give_back "$id" 1; log "pool $id unassigned from $lane"; }
     elif [ "$st" != stopped ] && { [ "$age" -gt "$HARD" ] || [ "$gone" = 1 ]; }; then
@@ -238,7 +240,7 @@ acquire() { # → instance id for this worktree
   # Claim a free (stopped, unassigned or orphaned) pool instance; one claim at a time machine-wide.
   exec 7>"$state/pool$sfx.lock"; flock 7
   local cand; cand=$(list | awk '$3=="1" && ($2=="stopped"||$2=="stopping") {print $1, $4}' | while read -r i l; do
-      if [ "$l" = None ] || [ -z "$l" ] || [ ! -d "$HOME/code/$l" ]; then echo "$i"; break; fi; done)
+      if [ "$l" = None ] || [ -z "$l" ] || ! lane_alive "$l"; then echo "$i"; break; fi; done)
   if [ -n "$cand" ]; then
     set_lane "$cand" "$key"; echo "$cand" > "$idf"; flock -u 7
     log "claimed pool $cand for $key"
@@ -356,7 +358,8 @@ install_for() { # <dir relative to the root>: install lines for the lockfiles th
   esac
   case "$files" in *Cargo.toml*) echo "[ -x \$HOME/.cargo/bin/cargo ] || curl --proto =https -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>/tmp/$key-install.log 2>&1; . \$HOME/.cargo/env" ;; esac
 }
-if [ -s "$HOME/.config/orchestrate/$repo_name/remote-install" ]; then install_block=$(cat "$HOME/.config/orchestrate/$repo_name/remote-install")
+if [ "${MREMOTE_NO_INSTALL:-0}" = 1 ]; then install_block="true"   # a scan (msecscan) needs no dependencies
+elif [ -s "$HOME/.config/orchestrate/$repo_name/remote-install" ]; then install_block=$(cat "$HOME/.config/orchestrate/$repo_name/remote-install")
 else
   # Every folder of the revision with a lockfile (a monorepo's packages install on their own; one package's tests can
   # start another's app), the root first, at most 12; node_modules and vendored trees never count.
