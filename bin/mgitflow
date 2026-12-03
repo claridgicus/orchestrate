@@ -18,6 +18,15 @@
 #   mgitflow ready <dir> <ready-file> [<review-file>]
 #                                         at JOB READY: the PR body carries the READY block, a draft PR is marked
 #                                         ready, the review verdict is commented (once per HEAD). Best effort.
+#   mgitflow sign <dir> <context> <description> [--sha <sha>]
+#                                         sign a commit off on GitHub (James 2026-12-03: "we should be signing the PR's
+#                                         that we've tested locally"): a commit status, state success, on <sha>
+#                                         (default HEAD). Contexts: orchestrate/ready (mready's checks and review passed
+#                                         at that commit), orchestrate/gate (the merge train's gate passed with it in).
+#                                         Commit statuses are free on every plan; the PR's checks list shows them green.
+#   mgitflow signed <dir> <context>       exit 0 iff a success status <context> is on exactly the PR's current head
+#                                         (the latest status of that context counts); 1 if not, or no open PR
+#   Not GitHub: sign/signed do nothing and say why (signed exits 0, so such repos aren't blocked).
 # MGITFLOW_GH overrides the gh binary (tests).
 set -uo pipefail
 TYPES='feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert'
@@ -26,7 +35,8 @@ FIX="^(fixup|squash|amend)! "
 gh=${MGITFLOW_GH:-gh}
 verb=${1:-}; dir=${2:-.}; shift 2 2>/dev/null || shift $#
 base=""
-args=(); while [ $# -gt 0 ]; do case $1 in --base) base=$2; shift 2;; *) args+=("$1"); shift;; esac; done
+sha_opt=""
+args=(); while [ $# -gt 0 ]; do case $1 in --base) base=$2; shift 2;; --sha) sha_opt=$2; shift 2;; *) args+=("$1"); shift;; esac; done
 cd "$dir" 2>/dev/null || { echo "mgitflow: no such directory $dir" >&2; exit 2; }
 gb=$(git symbolic-ref --short -q HEAD) || { echo "mgitflow: detached HEAD" >&2; exit 2; }
 [ -n "$base" ] || base=$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
@@ -109,5 +119,23 @@ case "$verb" in
       fi
     fi
     exit 0 ;;
-  *) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  sign)
+    ctx=${args[0]:?usage: mgitflow sign <dir> <context> <description> [--sha <sha>]}; desc=${args[1]:-signed off}
+    [ "$github" = 1 ] || { echo "mgitflow: origin isn't GitHub (${origin:-none}); nothing to sign"; exit 0; }
+    sha=${sha_opt:-$(git rev-parse HEAD)}
+    # gh fills {owner}/{repo} from this checkout's remote
+    if "$gh" api -X POST "repos/{owner}/{repo}/statuses/$sha" -f state=success -f context="$ctx" \
+         -f description="$(printf '%s' "$desc" | cut -c1-140)" >/dev/null 2>&1; then
+      echo "mgitflow: signed $ctx on ${sha:0:12}"
+    else echo "mgitflow: could not sign $ctx on ${sha:0:12} (gh api statuses failed)" >&2; exit 1; fi ;;
+  signed)
+    ctx=${args[0]:?usage: mgitflow signed <dir> <context>}
+    [ "$github" = 1 ] || { echo "mgitflow: origin isn't GitHub; no sign-off to check"; exit 0; }
+    j=$(pr_json) || { echo "mgitflow: no open PR for $gb" >&2; exit 1; }
+    sha=$(jq -r .headRefOid <<<"$j")
+    # statuses come newest first: the latest of this context decides
+    st=$("$gh" api "repos/{owner}/{repo}/commits/$sha/statuses" --jq "[.[] | select(.context == \"$ctx\")][0].state // empty" 2>/dev/null)
+    if [ "$st" = success ]; then echo "mgitflow: $ctx signed on ${sha:0:12}"; exit 0; fi
+    echo "mgitflow: $ctx not signed on the PR head ${sha:0:12}${st:+ (latest: $st)}" >&2; exit 1 ;;
+  *) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

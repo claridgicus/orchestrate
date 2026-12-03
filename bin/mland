@@ -36,7 +36,7 @@ if git log --format=%B origin/main..HEAD | grep -q '^Manifold-Gate: light'; then
   git merge-base --is-ancestor origin/main HEAD || { echo "mland: origin/main moved during checks; re-run" >&2; exit 1; }
   "$helper" clean "$PWD"
   [ "$(git rev-parse HEAD)" = "$source" ] || { echo 'mland: HEAD moved during gate' >&2; exit 1; }
-  taskset -c 0-7 git push -q origin "$source:refs/heads/main"
+  ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin "$source:refs/heads/main"
   echo "mland: pushed $source"; finish_landing; exit 0
 fi
 if ! mheavy bun run typecheck >"$log" 2>&1; then { grep -E 'error TS|Exited with code|✗' "$log" | head -20; tail -15 "$log"; } ; echo "mland: typecheck FAILED, not pushed" >&2; exit 1; fi
@@ -46,6 +46,6 @@ git fetch -q origin
 git merge-base --is-ancestor origin/main HEAD || { echo "mland: origin/main moved during checks; re-run" >&2; exit 1; }
 "$helper" clean "$PWD"
 [ "$(git rev-parse HEAD)" = "$source" ] || { echo 'mland: HEAD moved during gate' >&2; exit 1; }
-taskset -c 0-7 git push -q origin "$source:refs/heads/main"
+ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin "$source:refs/heads/main"
 echo "mland: pushed $source"
 finish_landing

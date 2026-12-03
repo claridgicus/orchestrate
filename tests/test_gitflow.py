@@ -1,6 +1,7 @@
 """GitHub flow for lanes (James 2026-12-03): mslug, mgitflow, and mtrain landing one squashed commit per lane, through
 its PR when it has one. Real Git; `gh` faked (GitHub's squash merge done on the origin by the fake)."""
 import json
+from pathlib import Path
 import os
 import subprocess
 import unittest
@@ -44,6 +45,22 @@ elif a[:2] == ['pr', 'merge']:
     git('-c', 'user.name=GitHub', '-c', 'user.email=gh@x', 'commit', '-q', '--allow-empty', '-m', subj, '-m', body, cwd=w)
     git('push', '-q', 'origin', 'HEAD:main', cwd=w)
     pr.update(state='MERGED', merged=git('rev-parse', 'HEAD', cwd=w)); save()
+elif a and a[0] == 'api':
+    import re
+    path = next(x for x in a[1:] if x.startswith('repos/'))
+    post = re.match(r'repos/\{owner\}/\{repo\}/statuses/(\w+)$', path)
+    if post and '-X' in a and a[a.index('-X') + 1] == 'POST':
+        if st.get('fail_sign'): sys.exit(1)
+        f = dict(a[i + 1].split('=', 1) for i, x in enumerate(a) if x == '-f')
+        st.setdefault('statuses', {}).setdefault(post.group(1), []).insert(0, f); save()
+        print('{}'); sys.exit(0)
+    get = re.match(r'repos/\{owner\}/\{repo\}/commits/(\w+)/statuses$', path)
+    if get:
+        ctx = re.search(r'\.context == "([^"]+)"', a[a.index('--jq') + 1]).group(1)
+        for x in st.get('statuses', {}).get(get.group(1), []):
+            if x['context'] == ctx: print(x['state']); break
+        sys.exit(0)
+    sys.exit(1)
 elif a[:2] == ['pr', 'close']:
     b, pr = by(a[2]); pr['state'] = 'CLOSED'; save()
 '''
@@ -58,6 +75,10 @@ class GitFlowTest(test_mtrain_app.TrainAppTest):
         self.state.write_text(json.dumps({'origin': str(self.remote), 'prs': {}}))
         self.script('gh', FAKE_GH)
         self.env.update({'FAKE_GH_STATE': str(self.state), 'MGITFLOW_GH': str(self.fake / 'gh')})
+        # A passing mready: signs the lane off (orchestrate/ready) at HEAD, as the real one does after its checks.
+        self.script('fake-mready', f'#!/bin/sh\necho "fake mready in $PWD" >> "{self.root}/mready.calls"\n'
+                                   f'[ -e "$PWD/.fail-ready" ] && exit 1\ngit push -q 2>/dev/null\nexec {BIN}/mgitflow sign "$PWD" orchestrate/ready "fake mready"\n')
+        self.env['MTRAIN_MREADY'] = str(self.fake / 'fake-mready')
 
     def github(self):
         """Make origin look like GitHub (its URL names github.com) so mgitflow asks gh for PRs."""
@@ -166,11 +187,22 @@ class GitFlowTest(test_mtrain_app.TrainAppTest):
         receipt = json.loads(self.call(BIN / 'mhygiene', 'receipt', a).stdout)
         self.assertEqual(receipt['landed'], st['prs']['feat/cart']['merged'])
 
-    def test_a_pr_behind_the_gated_head_sends_the_train_by_push_and_closes_the_pr(self):
+    def test_a_pr_behind_the_lane_gets_its_ready_checks_which_push_and_sign_then_lands_through_it(self):
         self.github()
         a = self.typed_lane('cart', 'feat(cart): totals', pr=11)
         (a / 'late.txt').write_text('x'); self.git('add', '-A', path=a); self.git('commit', '-qm', 'feat: late', path=a)
-        # not pushed: the PR's head isn't the commit the gate saw
+        # not pushed: the PR's head isn't the lane's HEAD, so it was never signed off there
+        p = self.call(BIN / 'mtrain', a)
+        self.assertIn("isn't signed off", p.stdout)
+        self.assertIn('via PRs #11', p.stdout)
+        self.git('cat-file', '-e', 'origin/main:late.txt')
+
+    def test_a_pr_moved_after_the_train_was_built_sends_it_by_push_and_closes_the_pr(self):
+        self.github()
+        a = self.typed_lane('cart', 'feat(cart): totals', pr=11)
+        # MTRAIN_SIGNOFF=0: the sign-off step is skipped, so the gated head and the PR's head differ at landing
+        (a / 'late.txt').write_text('x'); self.git('add', '-A', path=a); self.git('commit', '-qm', 'feat: late', path=a)
+        self.env['MTRAIN_SIGNOFF'] = '0'
         p = self.call(BIN / 'mtrain', a)
         self.assertIn("PR head isn't the gated commit", p.stdout)
         self.assertIn('squashed push', p.stdout)
@@ -186,6 +218,66 @@ class GitFlowTest(test_mtrain_app.TrainAppTest):
         self.call(BIN / 'mhygiene', 'receipt', a)                  # cart landed and has its receipt
         self.call(BIN / 'mhygiene', 'receipt', b, ok=False)        # shoes didn't
 
+
+    # sign-off (James 2026-12-03: "signing the PR's that we've tested locally and test them if we haven't")
+
+    def statuses(self, sha):
+        return json.loads(self.state.read_text()).get('statuses', {}).get(sha, [])
+
+    def head(self, wt):
+        return self.git('rev-parse', 'HEAD', path=wt).stdout.strip()
+
+    def test_sign_and_signed_follow_the_pr_head(self):
+        self.github()
+        a = self.typed_lane('cart', 'feat(cart): totals', pr=11)
+        self.gitflow('signed', a, 'orchestrate/ready', ok=False)
+        self.gitflow('sign', a, 'orchestrate/ready', 'typecheck, test (AWS) + review CLEAN')
+        self.gitflow('signed', a, 'orchestrate/ready')
+        self.assertEqual(self.statuses(self.head(a))[0]['state'], 'success')
+        self.gitflow('signed', a, 'orchestrate/gate', ok=False)        # another context isn't signed by this
+        # a new commit pushed to the PR: the old sign-off no longer counts
+        (a / 'more.txt').write_text('x'); self.git('add', '-A', path=a); self.git('commit', '-qm', 'fix: more', path=a)
+        self.git('push', '-q', path=a)
+        self.gitflow('signed', a, 'orchestrate/ready', ok=False)
+
+    def test_sign_is_a_no_op_off_github(self):
+        a = self.typed_lane('cart', 'feat(cart): totals')
+        self.assertIn("isn't GitHub", self.gitflow('sign', a, 'orchestrate/ready', 'x').stdout)
+        self.gitflow('signed', a, 'orchestrate/ready')                 # never blocks a non-GitHub repo
+
+    def test_a_signed_lane_is_not_retested_and_gets_the_gate_sign_off_before_it_merges(self):
+        self.github()
+        a = self.typed_lane('cart', 'feat(cart): totals', pr=11)
+        self.gitflow('sign', a, 'orchestrate/ready', 'mready passed')
+        p = self.call(BIN / 'mtrain', a)
+        self.assertIn('via PRs #11', p.stdout)
+        self.assertFalse((self.root / 'mready.calls').exists())           # already tested at that commit
+        sha = self.statuses_sha = [k for k, v in json.loads(self.state.read_text())['statuses'].items()][0]
+        self.assertEqual({x['context'] for x in self.statuses(sha)}, {'orchestrate/ready', 'orchestrate/gate'})
+        calls = (Path(str(self.state) + '.calls')).read_text().splitlines()
+        gate = next(i for i, c in enumerate(calls) if 'context=orchestrate/gate' in c)
+        merge = next(i for i, c in enumerate(calls) if c.startswith('pr merge'))
+        self.assertLess(gate, merge)                                       # signed before it merged
+
+    def test_an_unsigned_lane_is_tested_before_it_merges_and_dropped_if_it_fails(self):
+        self.github()
+        a = self.typed_lane('cart', 'feat(cart): totals', pr=11)
+        b = self.typed_lane('shoes', 'fix(shoes): sizes', kind='fix', pr=12)
+        (b / '.fail-ready').write_text('')                                # its ready checks fail (untracked: not shipped)
+        p = self.call(BIN / 'mtrain', a, b)
+        self.assertIn('cart passed its ready checks and is signed off', p.stdout)
+        self.assertIn('dropped: repo-shoes (not signed off', p.stdout)
+        self.assertIn('via PRs #11', p.stdout)
+        self.assertEqual(json.loads(self.state.read_text())['prs']['fix/shoes']['state'], 'OPEN')
+
+    def test_a_sign_off_that_cannot_be_written_merges_nothing(self):
+        self.github()
+        a = self.typed_lane('cart', 'feat(cart): totals', pr=11)
+        self.gitflow('sign', a, 'orchestrate/ready', 'mready passed')
+        st = json.loads(self.state.read_text()); st['fail_sign'] = True; self.state.write_text(json.dumps(st))
+        p = self.call(BIN / 'mtrain', a, ok=False)
+        self.assertIn('nothing merged', p.stderr)
+        self.assertEqual(json.loads(self.state.read_text())['prs']['feat/cart']['state'], 'OPEN')
 
     # cleanup
 

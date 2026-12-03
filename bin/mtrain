@@ -3,6 +3,9 @@
 # GitHub flow (James 2026-12-03): each lane is squashed to ONE commit titled like its PR (mgitflow message); a train whose
 # lanes all have open GitHub PRs at their gated heads lands by squash-merging the PRs in order (--match-head-commit),
 # then checks origin/main's tree is the gated train's; otherwise one push of the squashed train (PRs closed with a pointer).
+# Sign-off (James 2026-12-03): a PR lane needs orchestrate/ready (mready) on its head, or it runs mready now; after the
+# gate each head is signed orchestrate/gate; nothing merges without both. Pushes to main carry ORCHESTRATE_LAND=1, which
+# the local main guard (mguard's pre-push hook) requires.
 # Builds a train on a scratch worktree off origin/main, cherry-picking each branch's commits in the
 # order given; a branch that does not apply cleanly is dropped from the train (reported, left as is).
 # Then runs `bun run gate:merge` once on the train's tip (it stamps HEAD for the pre-push hook) and
@@ -96,6 +99,26 @@ if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
   grep -q ': P2ONLY$' "$rlog" && echo "mtrain: P2-only findings land as follow-ups: file each in Brainz from ~/.cache/orchestrate/followups/"
   set -- "${passing[@]}"
   [ $# -gt 0 ] || { echo "mtrain: every lane has a P1; nothing to land" >&2; exit 1; }
+fi
+# Sign-off (James 2026-12-03: "we should be signing the PR's that we've tested locally and test them if we haven't
+# before we merge"). A lane with an open GitHub PR needs orchestrate/ready (mready's commit status) on its PR head: a lane
+# that never passed mready at that commit runs it now (mready --no-rebase, its checks on AWS through mheavy; it signs on
+# success). One that still isn't signed is dropped before the train is built. Lanes without a PR land by push as before.
+if [ "${MTRAIN_SIGNOFF:-1}" = 1 ]; then
+  signed=(); slog=$(mktemp)
+  for wt in "$@"; do
+    pj=$("$here/mgitflow" pr "$wt" 2>/dev/null) || { signed+=("$wt"); continue; }
+    if [ "$(jq -r .headRefOid <<<"$pj")" = "$(git -C "$wt" rev-parse HEAD)" ] && "$here/mgitflow" signed "$wt" orchestrate/ready >/dev/null 2>&1; then
+      signed+=("$wt"); continue
+    fi
+    echo "mtrain: $(basename "$wt") isn't signed off (orchestrate/ready) at its PR head: running its ready checks now"
+    if ( cd "$wt" && timeout "${MTRAIN_SIGNOFF_TIMEOUT:-3600}" "${MTRAIN_MREADY:-mready}" --no-rebase ) >>"$slog" 2>&1 \
+       && "$here/mgitflow" signed "$wt" orchestrate/ready >/dev/null 2>&1; then
+      echo "mtrain: $(basename "$wt") passed its ready checks and is signed off"; signed+=("$wt")
+    else echo "dropped: $(basename "$wt") (not signed off: its ready checks failed or didn't sign; log $slog)"; fi
+  done
+  set -- "${signed[@]}"
+  [ $# -gt 0 ] || { echo "mtrain: no lane is signed off; nothing to land" >&2; exit 1; }
 fi
 cd "$train" || { echo "mtrain: train worktree $train missing; nothing done" >&2; exit 1; }
 
@@ -369,11 +392,24 @@ fi
 gh=${MGITFLOW_GH:-gh}
 landed_at=(); partial=0
 if [ "$pr_mode" = 1 ]; then
+  # The gate passed with every lane's head in it: sign each (orchestrate/gate) before anything merges.
+  for i in "${!paths[@]}"; do
+    "$here/mgitflow" sign "${paths[$i]}" orchestrate/gate "merge gate passed in train $(git rev-parse --short "$lanes_tip")" --sha "${sources[$i]}" \
+      || { echo "mtrain: could not sign ${landed[$i]} off (orchestrate/gate); nothing merged" >&2; exit 1; }
+  done
   for i in "${!paths[@]}"; do
     n=${prs[$i]}; gb=$(git -C "${paths[$i]}" symbolic-ref --short HEAD)
     title=$("$here/mgitflow" title "${paths[$i]}" --base "$train_base")
     body=$("$here/mgitflow" message "${paths[$i]}" --base "$train_base" | tail -n +3)
     ( cd "${paths[$i]}" && "$gh" pr ready "$n" >/dev/null 2>&1; true )
+    # Nothing merges without both sign-offs on its head (James 2026-12-03).
+    unsigned=""
+    for c in orchestrate/ready orchestrate/gate; do "$here/mgitflow" signed "${paths[$i]}" "$c" >/dev/null 2>&1 || unsigned+=" $c"; done
+    if [ -n "$unsigned" ]; then
+      echo "mtrain: PR #$n (${landed[$i]}) is missing its sign-off ($unsigned ) at ${sources[$i]:0:12}; ${i} lane(s) before it are on main. Nothing more merged." >&2
+      [ "$i" = 0 ] && exit 1
+      paths=("${paths[@]:0:$i}"); sources=("${sources[@]:0:$i}"); landed=("${landed[@]:0:$i}"); partial=1; break
+    fi
     if ! ( cd "${paths[$i]}" && "$gh" pr merge "$n" --squash --match-head-commit "${sources[$i]}" --subject "$title (#$n)" --body "$body" ); then
       echo "mtrain: merging PR #$n (${landed[$i]}) failed; ${i} lane(s) before it are on main. Nothing more merged." >&2
       [ "$i" = 0 ] && exit 1
@@ -394,12 +430,12 @@ if [ "$pr_mode" = 1 ]; then
     regen=$(git rev-parse HEAD)
     git reset -q --hard origin/main && git cherry-pick --allow-empty "$regen" >/dev/null 2>&1 \
       && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$regen^{tree}")" ] \
-      && taskset -c 0-7 git push -q origin HEAD:main || { echo "mtrain: the PRs are merged but the regenerated-artifacts commit didn't land; push it by hand from $train" >&2; exit 1; }
+      && ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin HEAD:main || { echo "mtrain: the PRs are merged but the regenerated-artifacts commit didn't land; push it by hand from $train" >&2; exit 1; }
   else
     git reset -q --hard origin/main
   fi
 else
-  taskset -c 0-7 git push -q origin HEAD:main || exit 1
+  ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin HEAD:main || exit 1
   # A lane that does have a PR (in a train that landed by push): close it, pointing at the commit, and drop its branch.
   for i in "${!paths[@]}"; do
     j=$("$here/mgitflow" pr "${paths[$i]}" 2>/dev/null) || continue

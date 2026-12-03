@@ -40,6 +40,8 @@ if [ -z "$repo" ]; then repo=$(dirname "$(git rev-parse --path-format=absolute -
 name=$(basename "$repo")
 skill=$(dirname "$(dirname "$(readlink -f "$0")")"); [ -f "$skill/worker-prompt.md" ] || skill="$HOME/.claude/skills/orchestrate"
 conf="$HOME/.config/orchestrate/$name"
+# The local guard for main (James 2026-12-03: no paid branch protection): installed once per repo.
+"$skill/bin/mguard" status "$repo" 2>/dev/null | grep -qE '^\S+ +guarded' || "$skill/bin/mguard" install "$repo" >&2 || true
 "$skill/bin/mhygiene" sync "$repo" >&2 || echo 'mjob: parent sync blocked; see reason above. New lanes use the fetched remote base.' >&2
 git -C "$repo" fetch -q origin
 if [ -z "$base" ]; then base=origin/$(git -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || echo main); fi
