@@ -64,6 +64,10 @@ case "$verb" in
       idle|done) need_done=0 ;;
       # Only background shells/monitors keep it `working`: the turn itself must be over on screen.
       working) [[ "$msg" == *"still running"* ]] || { echo "turn in progress"; exit 1; }; need_done=1 ;;
+      # A turn that ended on an API error (the gateway's 503 "no auth candidates" when the account pool is spent, a
+      # 429/rate limit, overloaded): the turn is over and the prompt is back, so it can take a "continue"
+      # (James 2026-12-03: 47 sessions sat in error after the pool ran out). Any other error is not ready.
+      error) [[ "$msg" =~ (API\ Error|auth_not_found|rate.limit|429|503|529|overloaded) ]] || { echo "error"; exit 1; }; need_done=0 ;;
       *) echo "${st:-gone}"; exit 1 ;;
     esac
     screen=$(hc read "$a" --lines 0 2>/dev/null | grep -v '^[[:space:]]*$')
