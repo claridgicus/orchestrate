@@ -39,6 +39,17 @@ for wt in "$@"; do
 done
 cd "$repo"
 git fetch -q origin || exit 1
+# An app repo (James 2026-12-03: mready for every project): neither manifold (main's tree has scripts/lint-any.ts) nor
+# a Shopify theme. Its gate is its own ready checks (mchecks: ~/.config/orchestrate/<repo>/checks, the same list
+# mready-app runs), on AWS through mremote, with no install/regeneration here and no bisect: a failed gate pushes
+# nothing (land the lanes one at a time). The train lands on main only: a repo whose default branch is another is refused.
+app=0
+if ! git cat-file -e origin/main:scripts/lint-any.ts 2>/dev/null && [ "${theme:-0}" != 1 ]; then
+  app=1
+  dflt=$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+  [ "$dflt" = origin/main ] || { echo "mtrain: $(basename "$repo") lands on ${dflt#origin/}, not main, and mtrain lands only on main: nothing done" >&2; exit 2; }
+  git rev-parse -q --verify origin/main >/dev/null || { echo "mtrain: $(basename "$repo") has no origin/main: nothing done" >&2; exit 2; }
+fi
 
 # Stop on red (James 2026-11-24).
 if [ "${MTRAIN_ALLOW_ON_RED:-0}" != 1 ]; then
@@ -109,6 +120,7 @@ build_train() {
   echo "train: ${landed[*]:-none}"; [ ${#dropped[@]} -gt 0 ] && printf 'dropped: %s\n' "${dropped[@]}"; dropped=()
   [ ${#landed[@]} -gt 0 ] || return 1
   [ "${MTRAIN_SKIP_PREP:-0}" = 1 ] && return 0   # tests only
+  [ "$app" = 1 ] && return 0                     # an app repo: its checks install what they need; nothing to regenerate
   # A hung install held every landing for 2.5 h on 2026-10-31; give it ten minutes, then one retry.
   { timeout 600 mheavy bun install --silent >/dev/null 2>&1 || timeout 600 mheavy bun install --silent >/dev/null 2>&1; } || { echo "mtrain: bun install failed" >&2; return 1; }
   # infra/alchemy is its own project; the root install does not reach it, and the gate tests it.
@@ -147,7 +159,49 @@ deployed_releases() {
   esac
 }
 
+# install_app: every lockfile folder of the train tip, here (only when AWS can't take the gate).
+install_app() {
+  local d
+  for d in $(git ls-tree -r --name-only HEAD | grep -E '(^|/)(bun\.lockb?|package-lock\.json)$' | grep -vE '(^|/)node_modules/' | xargs -r -n1 dirname | sort -u); do
+    case "$(ls "$d" | grep -m1 -E '^(bun\.lockb?|package-lock\.json)$')" in
+      bun.lock*) (cd "$d" && timeout 900 mheavy bun install --silent) ;;
+      package-lock.json) (cd "$d" && timeout 900 mheavy npm ci --no-audit --no-fund --loglevel=error) ;;
+    esac || { echo "mtrain: install failed in $d"; return 1; }
+  done
+}
+# run_app_gate: the repo's ready checks on the train tip (an app repo); gate_ok=1|0. On AWS first (mremote ships the tip
+# and installs every lockfile folder there); 75 = AWS can't take it: here on the landing block after an install.
+run_app_gate() {
+  log=$(mktemp); local ld="$log.d" rc
+  gate_ok=1; mkdir -p "$ld"
+  "$here/mchecks" script "$PWD" origin/main "$ld" remote > "$ld/mready-checks.sh" && "$here/mchecks" script "$PWD" origin/main "$ld" local > "$ld/local-checks.sh" \
+    || { echo "mtrain: the repo's checks could not be read" | tee "$log"; gate_ok=0; return; }
+  chmod +x "$ld/mready-checks.sh" "$ld/local-checks.sh"
+  : > "$log"; local installed=0 ran=0
+  if grep -q '^check ' "$ld/mready-checks.sh"; then
+    ran=1; echo "mtrain: app gate (the repo's ready checks) on the train tip (log $log)"
+    "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
+    if [ $rc = 75 ]; then
+      echo "mtrain: AWS can't take the gate (75); it runs here" | tee -a "$log"
+      install_app >>"$log" 2>&1 || { gate_ok=0; return; }; installed=1
+      MHEAVY_LANDING=1 timeout 3700 mheavy timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
+    fi
+    [ $rc = 0 ] || gate_ok=0
+  fi
+  if grep -q '^check ' "$ld/local-checks.sh"; then
+    ran=1; [ $installed = 1 ] || { install_app >>"$log" 2>&1 || { gate_ok=0; return; }; }
+    MHEAVY_LANDING=1 timeout 3700 mheavy timeout 3600 "$ld/local-checks.sh" >>"$log" 2>&1 || gate_ok=0
+  fi
+  [ $ran = 1 ] || { echo "mtrain: $(basename "$repo") has no checks; the reviews are its gate" | tee -a "$log"; return; }
+  # A pass needs its proof: every part that ran printed its summary line.
+  local parts=0; grep -q '^check ' "$ld/mready-checks.sh" && parts=$((parts + 1)); grep -q '^check ' "$ld/local-checks.sh" && parts=$((parts + 1))
+  if [ "$gate_ok" = 1 ] && [ "$(grep -c '^mchecks: .* all passed' "$log")" -lt "$parts" ]; then
+    echo "mtrain: the app gate exited 0 without its summary line; treating it as FAILED" | tee -a "$log"; gate_ok=0
+  fi
+}
+
 run_gate() {
+  if [ "$app" = 1 ]; then run_app_gate; return; fi
   deployed_releases
   log=$(mktemp); gate_ok=1
   if [ "${MTRAIN_GATE_FLEET:-0}" = 1 ] && [ -f scripts/fleet-gate.ts ]; then
@@ -250,6 +304,10 @@ show_failures() { grep -E '\(fail\)|failed \(exit|error TS|✗' "$log" | head -2
 
 build_train "$@" || exit 1
 run_gate
+if [ $gate_ok = 0 ] && [ "$app" = 1 ]; then
+  grep -E '^(✗ |    )' "$log" | head -40; tail -3 "$log"
+  echo "mtrain: app gate FAILED, nothing pushed (log $log; a failed app gate is not bisected: land the lanes one at a time)" >&2; exit 1
+fi
 if [ $gate_ok = 0 ]; then
   triage
   if [ "$verdict" = pass ]; then
