@@ -47,10 +47,13 @@ while :; do
   declare -A lane_t=() lane_p=()
   for rf in "$HOME"/.cache/orchestrate/lanes/*; do
     [ -f "$rf" ] || continue
-    read -r rt _ rp _ < "$rf"; lane_t[$rt]=$(basename "$rf"); lane_p[$rp]=$(basename "$rf")
+    read -r rt _ rp _ < "$rf"
+    [ -n "$rt" ] && lane_t[$rt]=$(basename "$rf"); [ -n "$rp" ] && lane_p[$rp]=$(basename "$rf")
   done
   mpane agents | awk -F'\t' -v self="$self" '$1 != self' |
   while IFS=$'\t' read -r pane status cwd; do
+    # A pane with no folder (or no id) can't be a lane, and an empty key is a bash error ("bad array subscript").
+    [ -n "$pane" ] && [ -n "$cwd" ] || continue
     slug=${lane_t[$pane]:-${lane_p[$cwd]:-}}
     [ -n "$slug" ] || continue                                   # not a registered lane
     [ -z "$prefix" ] || case "$(basename "$cwd")" in "$prefix"*) ;; *) continue ;; esac
