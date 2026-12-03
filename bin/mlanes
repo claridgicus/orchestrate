@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mlanes [--once] [--repo-prefix manifold-]: stream lane events forever, one line per event, for the
+# mlanes [--once] [--repo-prefix <repo>-] [--branch <slug>]: stream lane events forever, one line per event, for the
 # orchestrator's Monitor tool. It never exits, so nothing goes unseen between watchers. Signals are
 # deterministic, not guessed from pane text:
 #   READY   <branch> <sha>  mready's marker (~/.cache/orchestrate/ready/<branch>) names the branch's
@@ -16,11 +16,15 @@
 # --branch <b> (James 2026-11-26, lane managers): watch only that lane, with its own event state, so a
 # lane manager sees every event of its lane. Without --branch, lanes that have a manager
 # (~/.cache/orchestrate/leads/<branch>) are skipped: their manager owns them, not the orchestrator.
-once=0; prefix=manifold-; only=""
+# Which panes are lanes (James 2026-12-03: lane managers outside manifold saw nothing; the default prefix was
+# `manifold-`, so email's mcp-outbox-edit questions went unseen): the lane registry, ~/.cache/orchestrate/lanes/<slug>
+# ("<terminal> <tab> <worktree> <task> [machine]"), by terminal or by worktree. --repo-prefix still narrows it.
+once=0; prefix=""; only=""
 while [ $# -gt 0 ]; do case $1 in --once) once=1; shift;; --repo-prefix) prefix=$2; shift 2;; --branch) only=$2; shift 2;; *) shift;; esac; done
 self=${HERDR_PANE_ID:-}
 st="$HOME/.cache/orchestrate/watch"; rd="$HOME/.cache/orchestrate/ready"; leads="$HOME/.cache/orchestrate/leads"
 [ -n "$only" ] && st="$HOME/.cache/orchestrate/watch-lead/$only"
+[ -n "${MLANES_STATE:-}" ] && st=$MLANES_STATE   # test seam: event state elsewhere (a trial run steals nothing)
 mkdir -p "$st" "$rd"
 announce() { # <key> <line>: print once per key
   local f="$st/$(printf '%s' "$1" | tr '/ ' '__')"
@@ -39,10 +43,18 @@ lane_remote() { # <machine> <cwd>
 tail_of() { mpane read "$1" 2>/dev/null | grep -v '^\s*$' | grep -vE '^(─|  ⏵⏵|❯|.*Auto-update|.*Update installed|.*/clear to save|.*esc to interrupt)' | tail -n "${2:-3}"; }
 while :; do
   # Both hosts (James 2026-11-10: herdr-app replaces herdr 0.9; old lanes finish where they are).
+  # The registry, this pass: terminal → slug and worktree → slug.
+  declare -A lane_t=() lane_p=()
+  for rf in "$HOME"/.cache/orchestrate/lanes/*; do
+    [ -f "$rf" ] || continue
+    read -r rt _ rp _ < "$rf"; lane_t[$rt]=$(basename "$rf"); lane_p[$rp]=$(basename "$rf")
+  done
   mpane agents | awk -F'\t' -v self="$self" '$1 != self' |
   while IFS=$'\t' read -r pane status cwd; do
-    case "$(basename "$cwd")" in "$prefix"*) ;; *) continue ;; esac
-    if [ -n "$only" ]; then case "$(basename "$cwd")" in *"-$only") ;; *) continue ;; esac; fi
+    slug=${lane_t[$pane]:-${lane_p[$cwd]:-}}
+    [ -n "$slug" ] || continue                                   # not a registered lane
+    [ -z "$prefix" ] || case "$(basename "$cwd")" in "$prefix"*) ;; *) continue ;; esac
+    if [ -n "$only" ] && [ "$slug" != "$only" ]; then case "$(basename "$cwd")" in *"-$only") ;; *) continue ;; esac; fi
     rhost=""; case "$pane" in */*) rhost=${pane%%/*} ;; esac
     if [ -n "$rhost" ]; then
       snap=$(lane_remote "$rhost" "$cwd") || continue
@@ -53,13 +65,16 @@ while :; do
       [ -d "$cwd" ] || continue
       branch=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$cwd" 2>/dev/null) || continue
       head=$(git -C "$cwd" rev-parse HEAD 2>/dev/null) || continue
-      own=$(git -C "$cwd" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
-      plus=$(git -C "$cwd" cherry origin/main HEAD 2>/dev/null | grep -c '^+')
+      base=$(git -C "$cwd" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)   # the repo's default branch
+      own=$(git -C "$cwd" rev-list --count "$base..HEAD" 2>/dev/null || echo 0)
+      plus=$(git -C "$cwd" cherry "$base" HEAD 2>/dev/null | grep -c '^+')
       dirty=$(git -C "$cwd" status --porcelain 2>/dev/null | grep -vc '^??')
     fi
     case "$branch" in main|master|integrate) continue ;; esac
-    if [ -n "$only" ]; then [ "$branch" = "$only" ] || continue
-    else [ -f "$leads/$branch" ] && continue; fi
+    # The lane's registry name (what mjob, mlead and the merge queue call it) decides --branch and whether it has a
+    # manager; the git branch's slug can differ (a renamed branch: lane ai-assistant on branch ai-eval).
+    if [ -n "$only" ]; then [ "$slug" = "$only" ] || [ "$branch" = "$only" ] || continue
+    else { [ -f "$leads/$slug" ] || [ -f "$leads/$branch" ]; } && continue; fi
     # A branch whose every commit is already on main (landed, possibly as a cherry-pick) is done: skip it.
     # …but a lane with no commits of its own yet (just started) is not landed: never skip that one, or
     # its rate-limit stalls go unseen (two lanes sat 12 h on a 429 on 2026-11-06).
