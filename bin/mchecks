@@ -85,7 +85,9 @@ export NO_COLOR=1 FORCE_COLOR=0 CI=1
 logd=$(printf %q "$logd"); base=$(printf %q "$base"); root=\$PWD
 fail=0; n=0
 # Error lines, comparable across trees: colours off, the tree's path made relative, digits as N (line numbers move).
-errs() { sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' "\$1" | sed -e "s#\$2/##g" | grep -aiE 'error|fail|✗|×' | grep -avE '^[[:space:]]*(Tests|Test Files|Duration|Start at)' | sed -E 's/[0-9]+/N/g; s/[[:space:]]+\$//' | sort -u; }
+# A passing or skipped test is never an error line, whatever its title says (bun's "(pass) … after a failed attach",
+# vitest's "✓ … error path"; edmo-integration 2026-12-03).
+errs() { sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' "\$1" | sed -e "s#\$2/##g" | grep -avE '^[[:space:]]*(\((pass|skip|todo)\)|✓|↓)' | grep -aiE 'error|fail|✗|×' | grep -avE '^[[:space:]]*(Tests|Test Files|Duration|Start at)' | sed -E 's/[0-9]+/N/g; s/[[:space:]]+\$//' | sort -u; }
 baseline() { # <command> <head log>: 0 when every error line of the head run is also the base's
   local bw; bw=\$(mktemp -d) || return 2
   git archive "\$base" | tar -x -C "\$bw" || { rm -rf "\$bw"; echo "    (no base tree \$base to compare with)"; return 2; }
@@ -95,6 +97,15 @@ baseline() { # <command> <head log>: 0 when every error line of the head run is 
   (cd "\$bw" && eval "\$1") >"\$2.base" 2>&1
   local new; new=\$(comm -23 <(errs "\$2" "\$root") <(errs "\$2.base" "\$bw"))
   local known; known=\$(errs "\$2" "\$root" | wc -l)
+  # A flaky test defeats a one-shot comparison (edmo-integration 2026-12-03: main's copy went pass/fail/pass). Before
+  # anything counts as new, both sides run once more: a line is new only if the lane fails it both times and the base
+  # passes it both times.
+  if [ -n "\$new" ]; then
+    echo "    (\$(printf '%s\n' "\$new" | wc -l) line(s) look new: running both once more, a flaky test must fail twice)"
+    (eval "\$1") >"\$2.again" 2>&1
+    (cd "\$bw" && eval "\$1") >"\$2.base2" 2>&1
+    new=\$(comm -12 <(printf '%s\n' "\$new") <(errs "\$2.again" "\$root") | comm -23 - <(errs "\$2.base2" "\$bw"))
+  fi
   rm -rf "\$bw"
   [ "\$known" -gt 0 ] || { echo "    (it failed with no error lines to compare: counted as a failure)"; return 1; }
   if [ -n "\$new" ]; then echo "    new against \$base:"; printf '%s\n' "\$new" | head -20 | sed 's/^/      /'; return 1; fi

@@ -116,6 +116,29 @@ class ChecksTest(unittest.TestCase):
         self.assertIn('✗ typecheck', p.stdout)
         self.assertIn('no error lines to compare', p.stdout)
 
+    def test_baseline_ignores_passing_tests_named_after_failures(self):
+        t = 'test.sh'
+        self.commit({t: 'cat out.txt; grep -q "^(fail)" out.txt && exit 1; exit 0\n',
+                     'out.txt': '(fail) known broken on main\n'}, push=True)
+        self.conf.write_text('test: sh test.sh [baseline]\n')
+        # the lane adds a PASSING test whose title says "failed": not a new error line
+        self.commit({'out.txt': '(fail) known broken on main\n(pass) retries after a failed attach and refuses errors\n'})
+        p, _ = self.script()
+        self.assertIn('✓ test (only failures origin/main has too)', p.stdout)
+
+    def test_baseline_reruns_before_counting_a_flaky_failure(self):
+        # The lane's run fails one extra test the first time only (flaky): the second run of both sides clears it.
+        t = 'test.sh'
+        self.commit({t: 'n=$(cat .runs 2>/dev/null || echo 0); echo $((n+1)) > .runs\n'
+                        'echo "(fail) known broken on main"\n'
+                        '[ "$n" = 0 ] && [ -f lane.txt ] && echo "(fail) flaky photo hash test"\n'
+                        'exit 1\n', '.gitignore': '.runs\n'}, push=True)
+        self.conf.write_text('test: sh test.sh [baseline]\n')
+        self.commit({'lane.txt': 'x\n'})
+        p, _ = self.script()
+        self.assertIn('running both once more', p.stdout)
+        self.assertIn('✓ test (only failures origin/main has too)', p.stdout)
+
     def test_script_is_self_contained_for_shipping(self):
         self.commit({'ok.sh': 'exit 0\n'}, push=True)
         self.conf.write_text('good: sh ok.sh\n')
