@@ -60,6 +60,6 @@ Not routed: the `mwatchdog` systemd timer runs with no repo, so it always uses m
   # set name: orchestrate-<v> and a repo-specific description in its SKILL.md frontmatter
   mroute install
   ```
-- Push branches to `origin` to keep the history: `git push origin main 'project/*'`.
+- Push branches to `origin` to keep the history: `git push origin main 'refs/heads/project/*:refs/heads/project/*'`.
 
 Secrets and machine-specific settings stay in `~/.config/orchestrate/<repo>/`, outside git.
