@@ -28,7 +28,7 @@ review_id() { # <wt> [base-ref]
   echo "${p:-empty}"
 }
 
-review_file() { local br; br=$(git -C "$1" symbolic-ref --short -q HEAD || git -C "$1" rev-parse --short HEAD); echo "$HOME/.cache/orchestrate/review-$br.md"; }
+review_file() { local br; br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$1"); echo "$HOME/.cache/orchestrate/review-$br.md"; }
 
 # The severity of the review's answer (the text after Codex's last "codex" line): findings are tagged
 # [P0]..[P3] by the prompt; an older review without tags falls back to any bare P0/P1 mention.
@@ -56,7 +56,7 @@ verdict() { # <wt>
   if ! grep -aqx "REVIEWED-DIFF $id" "$f" && ! grep -aqx "REVIEWED-SHA $sha" "$f"; then echo NONE; return; fi
   v=$(classify "$f")
   if [ "$v" = P2ONLY ]; then
-    br=$(git -C "$wt" symbolic-ref --short -q HEAD || git -C "$wt" rev-parse --short HEAD)
+    br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$wt")
     mkdir -p "$HOME/.cache/orchestrate/followups"
     local out="$HOME/.cache/orchestrate/followups/$br-${id:0:8}.md"
     [ -f "$out" ] || { echo "# Follow-ups from the Codex review of $br (diff $id, $sha): P2 or lower, landed per the stopping rule"; echo

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # mtrain <worktree>…: land several reviewed worker branches with ONE merge gate.
+# GitHub flow (James 2026-12-03): each lane is squashed to ONE commit titled like its PR (mgitflow message); a train whose
+# lanes all have open GitHub PRs at their gated heads lands by squash-merging the PRs in order (--match-head-commit),
+# then checks origin/main's tree is the gated train's; otherwise one push of the squashed train (PRs closed with a pointer).
 # Builds a train on a scratch worktree off origin/main, cherry-picking each branch's commits in the
 # order given; a branch that does not apply cleanly is dropped from the train (reported, left as is).
 # Then runs `bun run gate:merge` once on the train's tip (it stamps HEAD for the pre-push hook) and
@@ -98,7 +101,20 @@ cd "$train" || { echo "mtrain: train worktree $train missing; nothing done" >&2;
 
 # build_train <worktree>…: the train from origin/main (as fetched at the start) with these lanes, then the shared
 # artifacts regenerated once over the combination. Sets landed/dropped/sources/paths.
-landed=(); dropped=(); sources=(); paths=()
+landed=(); dropped=(); sources=(); paths=(); lanes_tip=""
+# squash_lane <wt> <before> <base> <head>: fold the lane's just-picked commits into one, authored by the lane's first
+# commit's author, with mgitflow's message (the PR title and body, PR: #n, the trailers; else the first conventional
+# subject and the rest as a list). commit-tree: no hooks run on the train, as with cherry-pick.
+squash_lane() {
+  local wt=$1 before=$2 base=$3 head=$4 msgf c
+  msgf=$(mktemp)
+  "$here/mgitflow" message "$wt" --base "$base" > "$msgf" 2>/dev/null && [ -s "$msgf" ] || printf 'chore: land %s\n' "$(basename "$wt")" > "$msgf"
+  c=$(GIT_AUTHOR_NAME="$(git log -1 --format=%an "$(git rev-list --reverse "$base..$head" | head -1)")" \
+      GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae "$(git rev-list --reverse "$base..$head" | head -1)")" \
+      git commit-tree "$(git write-tree)" -p "$before" -F "$msgf") || { rm -f "$msgf"; return 1; }
+  rm -f "$msgf"
+  git reset -q "$c"
+}
 build_train() {
   git reset -q --hard "$train_base" || return 1
   landed=(); sources=(); paths=()
@@ -114,9 +130,15 @@ build_train() {
     commits=$(git rev-list --reverse "$base..$head")
     [ -n "$commits" ] || { dropped+=("$name (nothing to land)"); continue; }
     before=$(git rev-parse HEAD)
-    if git cherry-pick --allow-empty $commits >/dev/null 2>&1; then landed+=("$name"); sources+=("$head"); paths+=("$wt")
+    if git cherry-pick --allow-empty $commits >/dev/null 2>&1; then
+      # GitHub flow (James 2026-12-03): main gets ONE commit per lane, titled like its PR (review fix-ups folded in).
+      if [ "${MTRAIN_NO_SQUASH:-0}" != 1 ] && ! squash_lane "$wt" "$before" "$base" "$head"; then
+        git reset -q --hard "$before"; dropped+=("$name (could not squash)"); continue
+      fi
+      landed+=("$name"); sources+=("$head"); paths+=("$wt")
     else git cherry-pick --abort >/dev/null 2>&1; git reset -q --hard "$before"; dropped+=("$name (conflict)"); fi
   done
+  lanes_tip=$(git rev-parse HEAD)   # the lanes alone, before any regenerated-artifacts commit
   echo "train: ${landed[*]:-none}"; [ ${#dropped[@]} -gt 0 ] && printf 'dropped: %s\n' "${dropped[@]}"; dropped=()
   [ ${#landed[@]} -gt 0 ] || return 1
   [ "${MTRAIN_SKIP_PREP:-0}" = 1 ] && return 0   # tests only
@@ -331,9 +353,63 @@ fi
 [ "${MTRAIN_DRY_PUSH:-0}" = 1 ] && { echo "mtrain: would push $(git rev-parse --short HEAD): ${landed[*]}"; pushed=0; exit 0; }   # tests only
 git fetch -q origin || exit 1
 git merge-base --is-ancestor origin/main HEAD || { echo "mtrain: origin/main moved during the gate; re-run" >&2; exit 1; }
-taskset -c 0-7 git push -q origin HEAD:main || exit 1
+# GitHub flow (James 2026-12-03): each lane lands through its pull request, squash-merged in train order, pinned to the
+# exact commit the gate passed (--match-head-commit); then origin/main's tree must be the gated train's (before any
+# regenerated-artifacts commit, which goes on top by push). A train where any lane has no open GitHub PR at its gated
+# head (GitLab, a local origin, a lane from before) lands by one push of the squashed train, as before.
+prs=(); pr_mode=0
+if [ "${MTRAIN_PR:-1}" = 1 ]; then
+  pr_mode=1
+  for i in "${!paths[@]}"; do
+    j=$("$here/mgitflow" pr "${paths[$i]}" 2>/dev/null) || { pr_mode=0; echo "mtrain: no open GitHub PR for ${landed[$i]}: the train lands by push"; break; }
+    [ "$(jq -r .headRefOid <<<"$j")" = "${sources[$i]}" ] || { pr_mode=0; echo "mtrain: ${landed[$i]}'s PR head isn't the gated commit: the train lands by push"; break; }
+    prs+=("$(jq -r .number <<<"$j")")
+  done
+fi
+gh=${MGITFLOW_GH:-gh}
+landed_at=(); partial=0
+if [ "$pr_mode" = 1 ]; then
+  for i in "${!paths[@]}"; do
+    n=${prs[$i]}; gb=$(git -C "${paths[$i]}" symbolic-ref --short HEAD)
+    title=$("$here/mgitflow" title "${paths[$i]}" --base "$train_base")
+    body=$("$here/mgitflow" message "${paths[$i]}" --base "$train_base" | tail -n +3)
+    ( cd "${paths[$i]}" && "$gh" pr ready "$n" >/dev/null 2>&1; true )
+    if ! ( cd "${paths[$i]}" && "$gh" pr merge "$n" --squash --match-head-commit "${sources[$i]}" --subject "$title (#$n)" --body "$body" ); then
+      echo "mtrain: merging PR #$n (${landed[$i]}) failed; ${i} lane(s) before it are on main. Nothing more merged." >&2
+      [ "$i" = 0 ] && exit 1
+      paths=("${paths[@]:0:$i}"); sources=("${sources[@]:0:$i}"); landed=("${landed[@]:0:$i}"); partial=1; break
+    fi
+    landed_at+=("$( cd "${paths[$i]}" && "$gh" pr view "$n" --json mergeCommit -q .mergeCommit.oid )")
+    # The branch is deleted on origin once merged (not by gh's --delete-branch, which would also switch the lane's worktree).
+    git push -q origin --delete "$gb" >/dev/null 2>&1 || true
+    echo "mtrain: merged PR #$n (${landed[$i]}) as ${landed_at[$i]:0:12}"
+  done
+  git fetch -q origin || exit 1
+  if [ "$partial" = 0 ] && [ "$(git rev-parse 'origin/main^{tree}')" != "$(git rev-parse "$lanes_tip^{tree}")" ]; then
+    echo "mtrain: origin/main after the PR merges is not the gated train (tree $(git rev-parse --short 'origin/main^{tree}') vs $(git rev-parse --short "$lanes_tip^{tree}")); nothing more pushed: inspect (never force)" >&2
+    exit 1
+  fi
+  if [ "$(git rev-parse HEAD)" != "$lanes_tip" ] && [ "$partial" = 0 ]; then
+    # the train's regenerated-artifacts commit, onto the merged main
+    regen=$(git rev-parse HEAD)
+    git reset -q --hard origin/main && git cherry-pick --allow-empty "$regen" >/dev/null 2>&1 \
+      && [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$regen^{tree}")" ] \
+      && taskset -c 0-7 git push -q origin HEAD:main || { echo "mtrain: the PRs are merged but the regenerated-artifacts commit didn't land; push it by hand from $train" >&2; exit 1; }
+  else
+    git reset -q --hard origin/main
+  fi
+else
+  taskset -c 0-7 git push -q origin HEAD:main || exit 1
+  # A lane that does have a PR (in a train that landed by push): close it, pointing at the commit, and drop its branch.
+  for i in "${!paths[@]}"; do
+    j=$("$here/mgitflow" pr "${paths[$i]}" 2>/dev/null) || continue
+    n=$(jq -r .number <<<"$j"); gb=$(git -C "${paths[$i]}" symbolic-ref --short HEAD)
+    ( cd "${paths[$i]}" && "$gh" pr close "$n" --comment "Landed on main in $(git -C "$train" rev-parse --short HEAD) by the merge train (squashed)." >/dev/null 2>&1 ) \
+      && git push -q origin --delete "$gb" >/dev/null 2>&1
+  done
+fi
 pushed=1
-echo "mtrain: pushed $(git rev-parse --short HEAD): ${landed[*]}"
+echo "mtrain: pushed $(git rev-parse --short HEAD) ($([ "$pr_mode" = 1 ] && echo "via PRs ${prs[*]/#/#}" || echo "squashed push")): ${landed[*]}"
 # The CI gate fleet's nightly image warms its caches from main: hand it the main just pushed (best effort, quiet).
 if [ -f infra/alchemy/ops/ci-gate.ts ] && [ -d infra/alchemy/node_modules ]; then
   git fetch -q origin main 2>/dev/null; AWS_PROFILE=test timeout 120 bun infra/alchemy/ops/ci-gate.ts bake-source >/dev/null 2>&1 || true
@@ -341,7 +417,8 @@ fi
 landed_sha=$(git rev-parse HEAD)
 receipt_failed=0
 for i in "${!paths[@]}"; do
-  "$helper" record "${paths[$i]}" --source "${sources[$i]}" --landed "$landed_sha" || receipt_failed=1
+  "$helper" record "${paths[$i]}" --source "${sources[$i]}" --landed "${landed_at[$i]:-$landed_sha}" || receipt_failed=1
 done
 "$helper" sync "$repo" || echo 'mtrain: PUSH SUCCEEDED; parent sync blocked (see reason above)' >&2
 [ "$receipt_failed" = 0 ] || { echo 'mtrain: PUSH SUCCEEDED but receipt recording failed; retain lanes and recover receipts before cleanup' >&2; exit 1; }
+[ "$partial" = 0 ] || { echo "mtrain: PARTIAL: only ${landed[*]} landed (their receipts are recorded); re-queue the rest" >&2; exit 1; }

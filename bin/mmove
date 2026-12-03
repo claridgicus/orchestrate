@@ -8,7 +8,7 @@ set -euo pipefail
 src=${1:?usage: mmove <pane|terminal> [message]}; msg=${2:-"You were moved to a new terminal (herdr-app); nothing else changed. Carry on exactly where you were."}
 cwd=$(mpane agents | awk -F'\t' -v a="$src" '$1==a {print $3}' | head -1)
 [ -n "$cwd" ] && [ -d "$cwd" ] || { echo "mmove: $src isn't a live agent with a worktree" >&2; exit 1; }
-branch=$(git -C "$cwd" symbolic-ref --short -q HEAD)
+branch=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$cwd")
 repo=$(dirname "$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir)"); name=$(basename "$repo")
 proj="$HOME/.claude/projects/$(echo "$cwd" | sed 's#[/.]#-#g')"
 sid=$(ls -t "$proj"/*.jsonl 2>/dev/null | head -1 | xargs -r basename | sed 's/\.jsonl$//')

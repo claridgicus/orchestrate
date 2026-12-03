@@ -17,6 +17,17 @@ class Blocked(Exception):
     pass
 
 
+LANE_TYPES = ('feat', 'fix', 'docs', 'chore', 'refactor', 'test', 'ci', 'perf', 'build', 'style', 'revert')
+
+
+def lane_slug(branch):
+    """The lane key for a git branch (mslug): <type>/<slug> → <slug>; any other slash flattened."""
+    head, _, rest = branch.partition('/')
+    if rest and head in LANE_TYPES:
+        branch = rest
+    return branch.replace('/', '-')
+
+
 def run(*cmd):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -113,7 +124,7 @@ def reviewed(path):
     branch = git(path, 'symbolic-ref', '--short', 'HEAD')
     sha = git(path, 'rev-parse', 'HEAD')
     cache = Path.home() / '.cache/orchestrate'
-    text = (cache / f'review-{branch}.md').read_text()
+    text = (cache / f'review-{lane_slug(branch)}.md').read_text()
     lines = text.splitlines()
     # A review covers its exact commit, or (James 2026-11-24, verdicts stick) the same diff: mreview-cache's
     # identity, the patch-id of the lane's diff against origin/main, which a clean rebase leaves unchanged.

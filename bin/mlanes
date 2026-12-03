@@ -33,7 +33,7 @@ announce() { # <key> <line>: print once per key
 lane_remote() { # <machine> <cwd>
   local t; t=$(awk -v n="$1" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts"); [ -n "$t" ] || return 1
   timeout 20 ssh -n -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=auto -o "ControlPath=$HOME/.cache/orchestrate/hosts/ssh-%C" -o ControlPersist=10m "$t" \
-    "source ~/.config/orchestrate/lane-env.sh; cd '$2' 2>/dev/null || exit 1; b=\$(git symbolic-ref --short -q HEAD) || exit 1
+    "source ~/.config/orchestrate/lane-env.sh; cd '$2' 2>/dev/null || exit 1; b=\$(git symbolic-ref --short -q HEAD | sed -E 's#^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/##; s#/#-#g') || exit 1
      echo \"\$b|\$(git rev-parse HEAD)|\$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)|\$(git cherry origin/main HEAD 2>/dev/null | grep -c '^+')|\$(git status --porcelain | grep -vc '^??')|\$(cat ~/.cache/orchestrate/ready/\$b 2>/dev/null)\"" 2>/dev/null
 }
 tail_of() { mpane read "$1" 2>/dev/null | grep -v '^\s*$' | grep -vE '^(─|  ⏵⏵|❯|.*Auto-update|.*Update installed|.*/clear to save|.*esc to interrupt)' | tail -n "${2:-3}"; }
@@ -51,7 +51,7 @@ while :; do
       [ -n "$marker" ] && echo "$marker" > "$rd/$branch"
     else
       [ -d "$cwd" ] || continue
-      branch=$(git -C "$cwd" symbolic-ref --short -q HEAD 2>/dev/null) || continue
+      branch=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$cwd" 2>/dev/null) || continue
       head=$(git -C "$cwd" rev-parse HEAD 2>/dev/null) || continue
       own=$(git -C "$cwd" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
       plus=$(git -C "$cwd" cherry origin/main HEAD 2>/dev/null | grep -c '^+')

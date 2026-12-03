@@ -18,6 +18,18 @@ fi
 [ -n "$recfile" ] || { echo 'mdone: no registered lane; nothing removed (legacy workspaces require manual inspection)'; exit 0; }
 read -r term tab path task machine < "$recfile"
 branch=$(basename "$recfile")
+# GitHub flow (James 2026-12-03): the lane's own branch on origin goes too, but only once its work is on main: its PR
+# merged (GitHub), or (any other origin) the landing receipt verified below. Never a branch whose PR isn't merged.
+gitbranch=""; drop_remote=0
+if [ -z "${machine:-}" ] && [ -d "$path" ]; then
+  gitbranch=$(git -C "$path" symbolic-ref --short -q HEAD || true)
+  if [ -n "$gitbranch" ] && [ -n "$(git -C "$path" ls-remote --heads origin "$gitbranch" 2>/dev/null)" ]; then
+    "$bin/mgitflow" merged "$path" >/dev/null 2>&1; mrc=$?
+    if [ $mrc = 0 ]; then drop_remote=1
+    elif [ $mrc = 3 ] && [[ "$gitbranch" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then drop_remote=1; fi
+  fi
+  parent_dir=$(dirname "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir)")
+fi
 "$helper" idle "$path" --terminal "$term"
 if [ -n "${machine:-}" ]; then
   target=$(awk -v n="$machine" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts")
@@ -40,6 +52,9 @@ fi
 "$bin/mpanel-close" "$term" "$tab" || echo "mdone: lane removed; its panel ($term) is still open" >&2
 if [ -z "${machine:-}" ]; then
   "$HOME/.local/bin/stack-teardown" "$path" || true
+fi
+if [ "$drop_remote" = 1 ] && [ "$gitbranch" != main ] && [ "$gitbranch" != master ]; then
+  git -C "$parent_dir" push -q origin --delete "$gitbranch" 2>/dev/null && echo "mdone: deleted origin/$gitbranch (landed)"
 fi
 rm -f "$recfile" "$HOME/.cache/orchestrate/ready/$branch"
 echo "mdone: cleaned $branch"
