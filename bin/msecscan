@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""msecscan: periodic security scanning of every active repo (James 2026-12-03: ".deepsec and other security toolkits
+run periodically on a project"; all active repos, scheduled only, findings to Brainz + the orchestrator).
+
+What is scanned: origin/<default branch> of the repo, in a scan worktree of its own
+(~/.cache/orchestrate/secscan/<repo>/<repo>-secscan, detached, refreshed each run), never a lane or the parent checkout.
+
+  fast (daily)    gitleaks over the default branch's history (here, pinned through mheavy: it needs real history;
+                  incremental after the first run), then osv-scanner (every lockfile), semgrep (OSS rules,
+                  --metrics=off) and trivy (misconfigurations) on AWS through mremote, falling back to a pinned
+                  local docker run only when AWS can't take it (exit 75).
+  deep (weekly)   alternating: deepsec (`deepsec scan` + `process --agent claude` + `export`, in the repo's .deepsec
+                  workspace) and Cloudflare's security-audit skill (a headless, read-only `claude -p` audit of the
+                  scan tree following ~/.claude/skills/security-audit, its ledger in ~/security-audit-skill/<repo>/
+                  run-<N>). A repo with no deepsec workspace gets the skill every time. Due early when 200+ commits
+                  landed since the last deep run. At most MSECSCAN_DEEP_SLOTS (1) deep runs at once.
+
+Findings are normalised to {tool, rule, severity, file, line, title, evidence, fingerprint}; the fingerprint is stable
+across runs (tool + rule + file + a normalised, secret-masked snippet; never line numbers). Only NEW ones are reported:
+each critical/high/medium as a Brainz task tagged `security` (one digest task for the lows), through a headless claude
+with only the repo vault's task tools; then one NOTE to the repo's orchestrator; critical ones also page James through
+the watchdog (secscan/<repo>/page.pending). A finding that is gone on the next run of the same tool is noted resolved.
+Secret values never leave the scanner: gitleaks runs with --redact, and every evidence string is masked.
+
+  msecscan <repo> --fast|--deep [--dry-run]   run one layer now (--dry-run: show what would run)
+  msecscan status                              last runs, open findings, next due, per repo
+  msecscan due [--launch]                      what is due; --launch starts at most one fast and one deep, detached
+                                               (mwatchdog calls this every pass)
+  msecscan suppress <repo> <fingerprint> <reason…>   accept a finding (~/.config/orchestrate/<repo>/security-ignore)
+
+Per repo, ~/.config/orchestrate/<repo>/security (optional, key=value lines): `scan=off`, `deep=off`, `deepsec=off`,
+`skill=off`, `profile=quick|standard|deep` (the skill's audit profile, default standard), `deepsec_project=<id>`.
+State and raw outputs: ~/.cache/orchestrate/secscan/<repo>/ (state.json, runs/<stamp>-<layer>/).
+"""
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = HOME / '.cache/orchestrate'
+SEC = CACHE / 'secscan'
+CONF = HOME / '.config/orchestrate'
+CODE = Path(os.environ.get('MSECSCAN_CODE', HOME / 'code'))
+HERE = Path(os.environ.get('MSECSCAN_TOOLS') or Path(__file__).resolve().parent)   # MSECSCAN_TOOLS: test seam
+GITLEAKS = os.environ.get('MSECSCAN_GITLEAKS', str(SEC / 'bin/gitleaks'))
+SKILL = Path(os.environ.get('MSECSCAN_SKILL', HOME / '.claude/skills/security-audit'))
+AUDITS = Path(os.environ.get('MSECSCAN_AUDITS', HOME / 'security-audit-skill'))
+FAST_EVERY = float(os.environ.get('MSECSCAN_FAST_H', '24')) * 3600
+DEEP_EVERY = float(os.environ.get('MSECSCAN_DEEP_D', '7')) * 86400
+DEEP_COMMITS = int(os.environ.get('MSECSCAN_DEEP_COMMITS', '200'))
+DEEP_SLOTS = int(os.environ.get('MSECSCAN_DEEP_SLOTS', '1'))
+MODEL = os.environ.get('MSECSCAN_MODEL', 'claude-opus-5-5')
+IMAGES = {
+    'osv': 'ghcr.io/google/osv-scanner:v2.7.0',
+    'semgrep': 'semgrep/semgrep:1.187.0',
+    'trivy': 'aquasec/trivy:0.76.2',
+}
+SEVS = ['critical', 'high', 'medium', 'low']
+QUOTA = re.compile(r'usage limit|rate.?limit|quota|429|credit balance|overloaded', re.I)
+
+
+# ── helpers ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def run(cmd, cwd=None, env=None, timeout=3600, stdout=None):
+    try:
+        p = subprocess.run([str(c) for c in cmd], cwd=cwd, env={**os.environ, **(env or {})}, timeout=timeout,
+                           stdout=stdout if stdout is not None else subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return p.returncode, (p.stdout or '') if stdout is None else '', p.stderr or ''
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 124, '', str(e)
+
+
+def git(path, *a):
+    rc, out, _ = run(['git', '-C', path, *a], timeout=600)
+    return out.strip() if rc == 0 else None
+
+
+SECRETISH = re.compile(r'(?i)((?:api[_-]?key|secret|token|passw(?:or)?d|pwd|auth|bearer|private[_-]?key)'
+                       r'["\'\s:=]+)(["\']?)[^\s"\'`,;]{6,}')
+
+
+def mask(text):
+    """Never let a credential through: key=value secrets, long high-entropy runs, PEM bodies."""
+    if not text:
+        return ''
+    t = str(text)
+    t = re.sub(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)', '<redacted private key>', t, flags=re.S)
+    t = SECRETISH.sub(lambda m: m.group(1) + m.group(2) + '<redacted>', t)
+    t = re.sub(r'(?<![A-Za-z0-9/+_-])[A-Za-z0-9+/_=-]{32,}(?![A-Za-z0-9/+_-])', '<redacted>', t)
+    return t
+
+
+def norm_snippet(s):
+    return re.sub(r'\s+', ' ', re.sub(r'\d+', 'N', mask(s or ''))).strip()[:300]
+
+
+def fingerprint(tool, rule, file, snippet):
+    return hashlib.sha1(f'{tool}|{rule}|{file}|{norm_snippet(snippet)}'.encode()).hexdigest()[:16]
+
+
+def sev(s):
+    s = str(s or '').lower()
+    if s in ('critical', 'crit', 'p0'):
+        return 'critical'
+    if s in ('high', 'error', 'high_bug', 'p1'):
+        return 'high'
+    if s in ('medium', 'moderate', 'warning', 'p2', 'bug'):
+        return 'medium'
+    return 'low'
+
+
+def finding(tool, rule, severity, file, line, title, evidence, snippet=None, fp=None):
+    file = re.sub(r'^/src/', '', str(file or ''))      # the scanners' container mount, never part of the path
+    return {'tool': tool, 'rule': str(rule), 'severity': sev(severity), 'file': str(file or ''),
+            'line': int(line) if str(line or '').isdigit() else None, 'title': mask(title)[:200],
+            'evidence': mask(evidence)[:600],
+            'fingerprint': fp or fingerprint(tool, rule, file, snippet if snippet is not None else title)}
+
+
+# ── parsers (one per tool) ─────────────────────────────────────────────────────────────────────────────────────────
+
+def parse_gitleaks(path):
+    out = []
+    for r in json.loads(Path(path).read_text() or '[]') or []:
+        rule, f = r.get('RuleID', 'secret'), r.get('File', '')
+        # the commit is part of the identity (a secret in history stays a finding until rotated and suppressed);
+        # the value itself is never used, not even hashed
+        out.append(finding('gitleaks', rule, 'high', f, r.get('StartLine'),
+                           f'{r.get("Description") or rule} in {f}',
+                           f'commit {str(r.get("Commit", ""))[:12]} by {r.get("Author", "?")}: secret redacted',
+                           snippet=f'{rule}|{f}|{r.get("Commit", "")}'))
+    return out
+
+
+def osv_severity(v, groups):
+    for g in groups or []:
+        if v.get('id') in (g.get('ids') or []) and g.get('max_severity'):
+            try:
+                x = float(g['max_severity'])
+                return 'critical' if x >= 9 else 'high' if x >= 7 else 'medium' if x >= 4 else 'low'
+            except ValueError:
+                pass
+    ds = (v.get('database_specific') or {}).get('severity')
+    return ds or 'medium'
+
+
+def parse_osv(path):
+    out = []
+    data = json.loads(Path(path).read_text() or '{}') or {}
+    for res in data.get('results', []):
+        src = (res.get('source') or {}).get('path', '')
+        for pkg in res.get('packages', []):
+            p = pkg.get('package', {})
+            name, ver = p.get('name', '?'), p.get('version', '?')
+            for v in pkg.get('vulnerabilities', []):
+                vid = v.get('id', '?')
+                out.append(finding('osv', vid, osv_severity(v, pkg.get('groups')), src, None,
+                                   f'{name}@{ver}: {v.get("summary") or vid}',
+                                   f'{vid} {",".join(v.get("aliases", [])[:3])} in {src}',
+                                   snippet=f'{name}@{ver}'))
+    return out
+
+
+def parse_semgrep(path):
+    out = []
+    for r in (json.loads(Path(path).read_text() or '{}') or {}).get('results', []):
+        ex = r.get('extra', {})
+        lines = ex.get('lines', '')
+        out.append(finding('semgrep', r.get('check_id', '?'), ex.get('severity'), r.get('path', ''),
+                           (r.get('start') or {}).get('line'), ex.get('message', r.get('check_id', '')).split('\n')[0],
+                           lines, snippet=lines))
+    return out
+
+
+def parse_trivy(path):
+    out = []
+    for res in (json.loads(Path(path).read_text() or '{}') or {}).get('Results', []) or []:
+        tgt = res.get('Target', '')
+        for m in res.get('Misconfigurations', []) or []:
+            cm = m.get('CauseMetadata') or {}
+            out.append(finding('trivy', m.get('ID', '?'), m.get('Severity'), tgt, cm.get('StartLine'),
+                               m.get('Title', m.get('ID', '')), m.get('Message', ''),
+                               snippet=f'{m.get("ID")}|{m.get("Title")}|{cm.get("Resource", "")}'))
+    return out
+
+
+def parse_deepsec(path):
+    out = []
+    for r in json.loads(Path(path).read_text() or '[]') or []:
+        md = r.get('metadata') or {}
+        lines = md.get('lineNumbers') or []
+        slug = md.get('vulnSlug') or 'finding'
+        title = re.sub(r'^\[[A-Z_]+\]\s*', '', r.get('title', ''))
+        out.append(finding('deepsec', slug, md.get('severity') or r.get('severity'), md.get('filePath', ''),
+                           lines[0] if lines else None, title, (r.get('description') or '')[:600],
+                           snippet=f'{slug}|{title}'))
+    return out
+
+
+def parse_skill(run_dir):
+    out = []
+    f = Path(run_dir) / 'findings.json'
+    if not f.is_file():
+        return out
+    data = json.loads(f.read_text() or '[]')
+    items = data.get('findings', data) if isinstance(data, dict) else data
+    for r in items or []:
+        if str(r.get('verdict', 'confirmed')).lower() not in ('confirmed', 'true-positive', 'valid'):
+            continue
+        ev = r.get('evidence') or r.get('trace') or []
+        first = ev[0] if isinstance(ev, list) and ev and isinstance(ev[0], dict) else {}
+        file, line = first.get('file') or r.get('file', ''), first.get('line') or r.get('line')
+        fp = r.get('fingerprint')
+        out.append(finding('security-audit', r.get('kind') or r.get('attack_class') or 'audit', r.get('severity'),
+                           file, line, r.get('title', ''), r.get('description') or r.get('root_cause', ''),
+                           snippet=r.get('title', ''),
+                           fp=hashlib.sha1(f'security-audit|{fp}'.encode()).hexdigest()[:16] if fp else None))
+    return out
+
+
+# ── repos, state, scan tree ────────────────────────────────────────────────────────────────────────────────────────
+
+def repo_conf(repo):
+    c = {}
+    f = CONF / repo / 'security'
+    if f.is_file():
+        for line in f.read_text().splitlines():
+            if '=' in line and not line.lstrip().startswith('#'):
+                k, v = line.split('=', 1)
+                c[k.strip()] = v.strip()
+    return c
+
+
+def repos():
+    out = []
+    for d in sorted(CONF.iterdir()) if CONF.is_dir() else []:
+        p = CODE / d.name
+        if d.is_dir() and (p / '.git').exists() and git(p, 'remote', 'get-url', 'origin') \
+                and repo_conf(d.name).get('scan', 'on') != 'off':
+            out.append(d.name)
+    return out
+
+
+def state_of(repo):
+    try:
+        return json.loads((SEC / repo / 'state.json').read_text())
+    except (OSError, ValueError):
+        return {'seen': {}}
+
+
+def save_state(repo, st):
+    d = SEC / repo
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / '.state.json.tmp'
+    tmp.write_text(json.dumps(st, indent=1))
+    tmp.replace(d / 'state.json')
+
+
+def default_ref(parent):
+    return git(parent, 'symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD') or 'origin/main'
+
+
+def scan_tree(repo):
+    """A detached worktree of the parent at origin/<default>, refreshed; never a lane or the parent itself."""
+    parent = CODE / repo
+    ref = default_ref(parent)
+    git(parent, 'fetch', '-q', 'origin', ref.split('/', 1)[1])
+    tree = SEC / repo / f'{repo}-secscan'
+    if not (tree / '.git').exists():
+        git(parent, 'worktree', 'prune')
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        if git(parent, 'worktree', 'add', '-q', '--detach', str(tree), ref) is None:
+            raise RuntimeError(f'could not create the scan tree {tree}')
+    git(tree, 'checkout', '-q', '-f', '--detach', ref)
+    git(tree, 'clean', '-qfdx')
+    return tree, ref, git(tree, 'rev-parse', 'HEAD')
+
+
+def suppressed(repo):
+    f = CONF / repo / 'security-ignore'
+    return {l.split()[0] for l in f.read_text().splitlines() if l.strip() and not l.startswith('#')} if f.is_file() else set()
+
+
+# ── the fast layer ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+REMOTE_SCRIPT = r'''set -u
+mkdir -p .secscan-out
+cs=${MSECSCAN_CPUSET:+--cpuset-cpus=$MSECSCAN_CPUSET}
+d() { docker run --rm $cs -v "$PWD:/src:ro" "$@"; }
+mkdir -p /var/tmp/secscan-trivy 2>/dev/null || true
+d {osv} scan source -r --format json /src > .secscan-out/osv.json 2> .secscan-out/osv.err; echo "osv $?" >> .secscan-out/rc
+d -e HOME=/tmp {semgrep} semgrep scan --config p/default --metrics=off --json --quiet /src > .secscan-out/semgrep.json 2> .secscan-out/semgrep.err; echo "semgrep $?" >> .secscan-out/rc
+d -v /var/tmp/secscan-trivy:/root/.cache {trivy} fs --scanners misconfig --format json --quiet /src > .secscan-out/trivy.json 2> .secscan-out/trivy.err; echo "trivy $?" >> .secscan-out/rc
+exit 0
+'''.replace('{osv}', IMAGES['osv']).replace('{semgrep}', IMAGES['semgrep']).replace('{trivy}', IMAGES['trivy'])
+
+
+def fast(repo, out, dry):
+    parent = CODE / repo
+    st = state_of(repo)
+    tree, ref, sha = scan_tree(repo)
+    found, ran, notes = [], [], []
+    # gitleaks: real history, so here, pinned (mheavy), incremental from the last scanned commit of the default branch
+    last = st.get('gitleaks_sha')
+    rng = f'{last}..{ref}' if last and git(parent, 'merge-base', '--is-ancestor', last, ref) is not None else ref
+    if dry:
+        print(f'would: gitleaks {repo} --log-opts={rng}; osv/semgrep/trivy on AWS over {tree} @ {sha[:12]}')
+        return
+    # the rest on AWS (no installs: MREMOTE_NO_INSTALL), outputs pulled back
+    env = {'MREMOTE_NO_INSTALL': '1', 'MREMOTE_PULL': '.secscan-out', 'MREMOTE_JOB_TIMEOUT': '3600'}
+    rc, o, e = run([HERE / 'mremote', '--', 'bash', '-c', REMOTE_SCRIPT], cwd=tree, env=env, timeout=4200)
+    where = 'AWS'
+    if rc == 75:   # AWS couldn't take it: here, containers pinned to a worker block
+        where = 'here (AWS unavailable)'
+        rc, o, e = run(['bash', '-c', REMOTE_SCRIPT], cwd=tree, env={'MSECSCAN_CPUSET': os.environ.get('MSECSCAN_CPUSET', '16-23')}, timeout=4200)
+    so = tree / '.secscan-out'
+    rcs = dict(l.split() for l in (so / 'rc').read_text().splitlines() if len(l.split()) == 2) if (so / 'rc').is_file() else {}
+    for tool, parser, ok in (('osv', parse_osv, {'0', '1'}), ('semgrep', parse_semgrep, {'0', '1'}), ('trivy', parse_trivy, {'0'})):
+        f = so / f'{tool}.json'
+        if tool == 'osv' and rcs.get(tool) == '128':   # no lockfiles at all: ran, nothing to check
+            ran.append(tool)
+        elif f.is_file() and f.stat().st_size and rcs.get(tool) in ok:
+            try:
+                found += parser(f)
+                ran.append(tool)
+            except ValueError:
+                notes.append(f'{tool}: unreadable output')
+        else:
+            err = (so / f'{tool}.err').read_text()[-200:] if (so / f'{tool}.err').is_file() else e[-200:]
+            notes.append(f'{tool} did not run (rc {rcs.get(tool, rc)}): {mask(err).strip()}')
+        if f.is_file():   # raw outputs are kept for reference, masked: a scanner's matched line can hold a secret
+            (out / f.name).write_text(mask(f.read_text(errors='replace')))
+    # gitleaks last, capped (queue + run, MSECSCAN_GITLEAKS_WAIT): it needs real history, so it runs here through
+    # mheavy, and a busy machine must not stall the AWS scanners (James 2026-12-04: a fast scan waited 46 min for it)
+    gl = out / 'gitleaks.json'
+    rc, _, err = run([HERE / 'mheavy', GITLEAKS, 'git', parent, f'--log-opts={rng}', '--redact=100', '--no-banner',
+                      '--report-format', 'json', '--report-path', gl, '--exit-code', '0'], timeout=float(os.environ.get('MSECSCAN_GITLEAKS_WAIT', '1800')))
+    if rc == 0 and gl.is_file():
+        found += parse_gitleaks(gl)
+        gl.write_text(mask(gl.read_text(errors='replace')))   # belt and braces on top of --redact
+        ran.append('gitleaks')
+        st['gitleaks_sha'] = sha
+    elif rc == 124:
+        notes.append('gitleaks skipped: no free core block in time (the machine is busy); the next run catches up')
+    else:
+        notes.append(f'gitleaks failed: {mask(err).strip()[-200:]}')
+    git(tree, 'clean', '-qfdx')
+    st['last_fast'] = time.time()
+    st['last_fast_sha'] = sha
+    report(repo, st, 'fast', ran, found, notes + [f'ran on {where} at {ref} {sha[:12]}'], out)
+
+
+# ── the deep layer ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+def deep_slot():
+    SEC.mkdir(parents=True, exist_ok=True)
+    for i in range(DEEP_SLOTS):
+        fh = open(SEC / f'deep.slot{i}', 'a')
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            fh.close()
+    return None
+
+
+def deep_kind(repo, st):
+    c = repo_conf(repo)
+    ws = CODE / repo / '.deepsec'
+    has_ds = ws.is_dir() and (ws / 'node_modules/.bin/deepsec').exists() and c.get('deepsec', 'on') != 'off'
+    has_sk = SKILL.is_dir() and c.get('skill', 'on') != 'off'
+    if has_ds and (st.get('last_deep_kind') != 'deepsec' or not has_sk):
+        return 'deepsec'
+    return 'skill' if has_sk else ('deepsec' if has_ds else None)
+
+
+def deep(repo, out, dry):
+    st = state_of(repo)
+    kind = deep_kind(repo, st)
+    if not kind:
+        print(f'{repo}: no deep scanner available (no deepsec workspace, skill missing or off)')
+        return
+    tree, ref, sha = scan_tree(repo)
+    if dry:
+        print(f'would: {kind} deep scan of {repo} @ {sha[:12]}')
+        return
+    slot = deep_slot()
+    if slot is None:
+        print(f'{repo}: a deep scan is already running (MSECSCAN_DEEP_SLOTS={DEEP_SLOTS}); the next pass retries')
+        return
+    found, ran, notes, quota = [], [], [], False
+    started = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+    if kind == 'deepsec':
+        ws = CODE / repo / '.deepsec'
+        ds = ws / 'node_modules/.bin/deepsec'
+        proj = repo_conf(repo).get('deepsec_project')
+        pa = ['--project-id', proj] if proj else []
+        log = []
+        for cmd, to in ((['scan', '--root', tree, *pa], 3600),
+                        (['process', '--agent', 'claude', '--concurrency', '2', '--root', tree, *pa], 6 * 3600)):
+            rc, o, e = run([ds, *cmd], cwd=ws, timeout=to)
+            log.append(o[-4000:] + e[-4000:])
+            if rc:
+                quota = bool(QUOTA.search(o + e))
+                notes.append(f'deepsec {cmd[0]} failed (rc {rc})' + (': quota' if quota else ''))
+                break
+        (out / 'deepsec.log').write_text(mask('\n'.join(log)))
+        if not notes:
+            f = out / 'deepsec.json'
+            rc, _, e = run([ds, 'export', '--format', 'json', '--since', started, *pa], cwd=ws, timeout=600, stdout=open(f, 'w'))
+            if rc == 0:
+                found, ran = parse_deepsec(f), ['deepsec']
+            else:
+                notes.append('deepsec export failed')
+    else:
+        AUDITS.mkdir(parents=True, exist_ok=True)
+        base = AUDITS / repo
+        n = 1 + max([int(p.name.split('-')[1]) for p in base.glob('run-*') if p.name.split('-')[1].isdigit()] or [0])
+        rd = base / f'run-{n}'
+        profile = repo_conf(repo).get('profile', 'standard')
+        brief = (f'Run a full security audit of the codebase at {tree} (repo `{repo}`, source ref {ref} {sha}) following '
+                 f'the security-audit skill exactly: read {SKILL}/SKILL.md first and the reference files it points to. '
+                 f'Profile: {profile}. Output directory: {rd} (create it; read prior runs in {base} as the skill says). '
+                 f'Rules for this unattended run: read-only on the target; never run, build or install the target code '
+                 f'(no sandbox here, so record execution-dependent checks as gaps); never contact any network host, '
+                 f'deployed service or URL; never print or store a secret value (write <redacted>); write files only into '
+                 f'{rd}. Validate findings.json and coverage-ledger.json with the skill\'s validators '
+                 f'(`node {SKILL}/validate-findings.cjs {rd}/findings.json` and validate-coverage-ledger.cjs). '
+                 f'End your answer with one line: AUDIT-DONE {rd}')
+        tools = ['Read', 'Grep', 'Glob', 'Agent', 'Task', f'Write({rd}/**)', f'Edit({rd}/**)', 'Bash(git log:*)',
+                 'Bash(git show:*)', 'Bash(git ls-files:*)', f'Bash(node {SKILL}/validate-findings.cjs:*)',
+                 f'Bash(node {SKILL}/validate-coverage-ledger.cjs:*)', f'Bash(mkdir -p {rd}:*)']
+        cmd = ['claude', '-p', '--model', MODEL, '--restricted', '--strict-mcp-config',
+               '--tools', 'Read,Grep,Glob,Bash,Write,Edit,Agent', '--allowedTools', *tools,
+               '--disallowedTools', 'WebFetch', 'WebSearch', 'NotebookEdit', '--permission-mode', 'dontAsk',
+               '--no-session-persistence', '--output-format', 'text', '--add-dir', str(SKILL), '--add-dir', str(base),
+               '--', brief]
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDECODE'}
+        rd.mkdir(parents=True, exist_ok=True)
+        try:
+            p = subprocess.run(cmd, cwd=str(tree), env=env, capture_output=True, text=True, timeout=8 * 3600,
+                               stdin=subprocess.DEVNULL)
+            rc, o, e = p.returncode, p.stdout, p.stderr
+        except (OSError, subprocess.TimeoutExpired) as x:
+            rc, o, e = 124, '', str(x)
+        (out / 'skill.log').write_text(mask((o or '')[-8000:] + '\n' + (e or '')[-4000:]))
+        if (rd / 'findings.json').is_file():
+            try:
+                found, ran = parse_skill(rd), ['security-audit']
+            except ValueError:
+                notes.append(f'security-audit: unreadable {rd}/findings.json')
+        else:
+            quota = bool(QUOTA.search((o or '') + (e or '')))
+            notes.append(f'security-audit made no findings.json (rc {rc})' + (': quota' if quota else ''))
+        notes.append(f'audit report: {rd}')
+    slot.close()
+    git(tree, 'clean', '-qfdx')
+    if quota:
+        st.setdefault('skipped', []).append({'at': time.time(), 'kind': kind, 'why': 'quota'})
+        st['last_deep_try'] = time.time()
+        save_state(repo, st)
+        print(f'{repo}: {kind} skipped: quota (not a finding); retried after MSECSCAN_QUOTA_H')
+        return
+    st['last_deep'] = time.time()
+    st['last_deep_sha'] = sha
+    st['last_deep_kind'] = kind
+    report(repo, st, 'deep', ran, found, notes + [f'{kind} at {ref} {sha[:12]}'], out)
+
+
+# ── report: new, resolved, Brainz, the orchestrator, James ─────────────────────────────────────────────────────────
+
+def report(repo, st, layer, ran, found, notes, out):
+    seen = st.setdefault('seen', {})
+    ignore = suppressed(repo)
+    now = time.time()
+    cur = {f['fingerprint']: f for f in found}
+    (out / 'findings.json').write_text(json.dumps(list(cur.values()), indent=1))
+    new = [f for fp, f in cur.items() if fp not in seen and fp not in ignore]
+    resolved = [s for fp, s in seen.items() if s.get('tool') in ran and fp not in cur and not s.get('resolved')]
+    for fp, f in cur.items():
+        e = seen.setdefault(fp, {**f, 'first': now})
+        e.update(last=now, resolved=None)
+    for s in resolved:
+        s['resolved'] = now
+    st.setdefault('runs', []).append({'at': now, 'layer': layer, 'ran': ran, 'found': len(cur), 'new': len(new),
+                                      'resolved': len(resolved), 'notes': notes, 'dir': str(out)})
+    st['runs'] = st['runs'][-60:]
+    save_state(repo, st)
+    order = {s: i for i, s in enumerate(SEVS)}
+    new.sort(key=lambda f: order[f['severity']])
+    counts = {s: sum(1 for f in new if f['severity'] == s) for s in SEVS}
+    tasks = brainz_tasks(repo, new, out) if new else ''
+    open_n = sum(1 for s in seen.values() if not s.get('resolved') and s['fingerprint'] not in ignore)
+    head = (f'msecscan {layer} ({", ".join(ran) or "nothing ran"}): {len(new)} new '
+            f'({", ".join(f"{v} {k}" for k, v in counts.items() if v) or "none"}), {len(resolved)} resolved, {open_n} open.')
+    top = ' | '.join(f'[{f["severity"]}] {f["title"]} ({f["file"]}{":" + str(f["line"]) if f["line"] else ""}; {f["tool"]})'
+                     for f in new[:6])
+    msg = (head + (f' New: {top}.' if top else '') + (f' Brainz: {tasks}.' if tasks else '')
+           + (f' Notes: {"; ".join(notes)}.' if notes else '') + f' Details: {out}/findings.json.'
+           + (' Put critical/high ones to James; fix lanes only with his yes.' if counts['critical'] or counts['high'] else ''))
+    print(msg)
+    if new or resolved:
+        run([HERE / 'mevent', 'send', repo, 'msecscan', 'orch', 'NOTE', mask(msg)], timeout=60)
+    if counts['critical']:
+        crit = '; '.join(f'{f["title"]} ({f["file"]})' for f in new if f['severity'] == 'critical')[:400]
+        (SEC / repo / 'page.pending').write_text(mask(f'{repo}: {counts["critical"]} critical security finding(s): {crit}'))
+
+
+def brainz_tasks(repo, new, out):
+    """New findings → tasks in the repo's vault, through a headless claude with only the task tools."""
+    parent = CODE / repo
+    mcpf = CACHE / f'mcp-{repo}.json'
+    try:
+        projects = json.loads((HOME / '.claude.json').read_text()).get('projects', {})
+        servers = {k: v for k, v in projects.get(str(parent), {}).get('mcpServers', {}).items() if k.startswith('brainz')}
+        if servers:
+            mcpf.write_text(json.dumps({'mcpServers': servers}))
+    except (OSError, ValueError):
+        servers = {}
+    if not servers and not mcpf.is_file():
+        return 'no Brainz vault for this repo'
+    main = [f for f in new if f['severity'] != 'low'][:25]
+    rest = [f for f in new if f not in main]
+    payload = json.dumps({'tasks': main, 'digest': rest}, indent=1)
+    (out / 'brainz-request.json').write_text(payload)
+    brief = (f'You file security findings from an automated scan of `{repo}` into its Brainz vault. You only use the Brainz '
+             f'tools. For each item in "tasks": first `list_tasks` / `search_concepts` for an open task whose body contains '
+             f'`secscan-fingerprint: <fingerprint>`; if one exists, skip it. Otherwise `create_task` with title '
+             f'"[security/<severity>] <title>", tags ["security", "severity:<severity>", "tool:<tool>"], codeAreas [<file>], '
+             f'and a body with: what the scanner found (evidence, file:line, rule), why it matters, a suggested fix, and the '
+             f'line `secscan-fingerprint: <fingerprint>`. If "digest" is not empty, create ONE task "[security/low] {len(rest)} '
+             f'low-severity findings in {repo}" listing each (title, file, rule, fingerprint), tags ["security", "severity:low"]. '
+             f'Never include secret values. End with one line: TASKS: <the task ids you created, comma-separated, or none>.\n\n'
+             f'{payload}')
+    tools = ['mcp__brainz__create_task', 'mcp__brainz__list_tasks', 'mcp__brainz__search_concepts', 'mcp__brainz__get_concept']
+    cmd = ['claude', '-p', '--model', os.environ.get('MSECSCAN_TASK_MODEL', 'claude-sonnet-5-5'), '--restricted',
+           '--strict-mcp-config', '--mcp-config', str(mcpf), '--tools', '', '--allowedTools', *tools,
+           '--permission-mode', 'dontAsk', '--no-session-persistence', '--output-format', 'text', '--', brief]
+    env = {k: v for k, v in os.environ.items() if k != 'CLAUDECODE'}
+    try:
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1800, stdin=subprocess.DEVNULL,
+                           cwd=str(out))
+        line = next((l for l in reversed(p.stdout.splitlines()) if l.startswith('TASKS:')), None)
+        (out / 'brainz.log').write_text(mask(p.stdout[-6000:] + p.stderr[-2000:]))
+        return line[len('TASKS:'):].strip() if line else f'filing failed (exit {p.returncode}; {out}/brainz.log)'
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f'filing failed ({e})'
+
+
+# ── scheduling ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def due():
+    now, fast_due, deep_due = time.time(), [], []
+    for r in repos():
+        st = state_of(r)
+        if now - st.get('last_fast', 0) >= FAST_EVERY:
+            fast_due.append((st.get('last_fast', 0), r))
+        if repo_conf(r).get('deep', 'on') == 'off' or not deep_kind(r, st):
+            continue
+        if now - st.get('last_deep_try', 0) < float(os.environ.get('MSECSCAN_QUOTA_H', '12')) * 3600 \
+                and st.get('last_deep_try', 0) > st.get('last_deep', 0):
+            continue                                     # a quota skip: wait before retrying
+        old = now - st.get('last_deep', 0) >= DEEP_EVERY
+        moved = False
+        if not old and st.get('last_deep_sha'):
+            n = git(CODE / r, 'rev-list', '--count', f'{st["last_deep_sha"]}..{default_ref(CODE / r)}')
+            moved = bool(n and n.isdigit() and int(n) >= DEEP_COMMITS)
+        if old or moved:
+            deep_due.append((st.get('last_deep', 0), r))
+    return [r for _, r in sorted(fast_due)], [r for _, r in sorted(deep_due)]
+
+
+def running(repo, layer):
+    f = SEC / repo / f'{layer}.lock'
+    if not f.exists():
+        return False
+    fh = open(f, 'a')
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        fh.close()
+
+
+def launch(repo, layer):
+    SEC.joinpath(repo).mkdir(parents=True, exist_ok=True)
+    log = open(SEC / repo / f'{layer}.log', 'a')
+    subprocess.Popen([sys.argv[0], repo, f'--{layer}'], stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                     start_new_session=True)
+    print(f'launched {layer} scan of {repo}')
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0 if a else 2
+    if a[0] == 'status':
+        for r in repos():
+            st = state_of(r)
+            last = lambda k: time.strftime('%m-%d %H:%M', time.localtime(st[k])) if st.get(k) else 'never'
+            open_n = sum(1 for s in st.get('seen', {}).values() if not s.get('resolved'))
+            print(f'{r:26} fast {last("last_fast"):12} deep {last("last_deep"):12} ({st.get("last_deep_kind", "-"):8}) open {open_n}')
+        return 0
+    if a[0] == 'due':
+        fd, dd = due()
+        busy_deep = any(running(r, 'deep') for r in repos())
+        print('fast due:', ' '.join(fd) or 'none')
+        print('deep due:', ' '.join(dd) or 'none', '(one running)' if busy_deep else '')
+        if '--launch' in a:
+            fr = next((r for r in fd if not running(r, 'fast')), None)
+            if fr and not any(running(r, 'fast') for r in repos()):
+                launch(fr, 'fast')
+            dr = next((r for r in dd if not running(r, 'deep')), None)
+            if dr and not busy_deep:
+                launch(dr, 'deep')
+        return 0
+    if a[0] == 'suppress':
+        if len(a) < 4:
+            print('usage: msecscan suppress <repo> <fingerprint> <reason…>', file=sys.stderr)
+            return 2
+        f = CONF / a[1] / 'security-ignore'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with open(f, 'a') as h:
+            h.write(f'{a[2]}  {" ".join(a[3:])}  ({os.environ.get("USER", "?")}, {time.strftime("%Y-%m-%d")})\n')
+        print(f'suppressed {a[2]} in {a[1]}')
+        return 0
+    repo = a[0]
+    layer = 'deep' if '--deep' in a else 'fast' if '--fast' in a else None
+    if not layer or repo not in repos():
+        print(f'msecscan: usage: msecscan <repo> --fast|--deep [--dry-run] (repo must be active: {", ".join(repos())})', file=sys.stderr)
+        return 2
+    dry = '--dry-run' in a
+    SEC.joinpath(repo).mkdir(parents=True, exist_ok=True)
+    lock = open(SEC / repo / f'{layer}.lock', 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f'{repo}: a {layer} scan is already running')
+        return 0
+    out = SEC / repo / 'runs' / f'{time.strftime("%Y%m%d-%H%M%S")}-{layer}'
+    if not dry:
+        out.mkdir(parents=True, exist_ok=True)
+    (fast if layer == 'fast' else deep)(repo, out, dry)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -274,6 +274,24 @@ for repo in "${repos[@]}"; do
   check_parent "$repo"
 done
 [ $# = 0 ] && check_errored
+# Security scanning (James 2026-12-03): msecscan launches at most one due fast scan and one due deep scan, detached,
+# every MWATCHDOG_SECSCAN_MIN (15); a scan that found something critical leaves secscan/<repo>/page.pending, which goes
+# to James here (desktop + phone) and is then cleared. MWATCHDOG_SECSCAN=0 turns both off.
+if [ "${MWATCHDOG_SECSCAN:-1}" = 1 ] && [ $# = 0 ]; then
+  for pf in "$base"/secscan/*/page.pending; do
+    [ -f "$pf" ] || continue
+    sr=$(basename "$(dirname "$pf")"); smsg=$(head -c 600 "$pf")
+    if [ "$dry" = 1 ]; then echo "PAGE $sr: $smsg"; continue; fi
+    alert "$sr" "secscan-critical" "$smsg" || true
+    phone "$sr" "secscan-critical" merge "$smsg"
+    rm -f "$pf"
+  done
+  slast=$(cat "$state/secscan.last" 2>/dev/null || echo 0)
+  if [ $(( now - slast )) -ge $(( ${MWATCHDOG_SECSCAN_MIN:-15} * 60 )) ]; then
+    if [ "$dry" = 1 ]; then "$(tool msecscan)" due
+    else echo "$now" > "$state/secscan.last"; timeout 300 "$(tool msecscan)" due --launch >> "$state/secscan.log" 2>&1; fi
+  fi
+fi
 # Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
 # repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
 # cleaned up. MWATCHDOG_SWEEP=0 turns it off; MWATCHDOG_RETRO=0 turns off the retro scan that runs with it.
