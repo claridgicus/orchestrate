@@ -48,6 +48,17 @@ REPORT_EVERY = 24 * 3600
 LEAD_QUIET_H = float(os.environ.get('MSWEEP_LEAD_QUIET_H', '6'))   # a manager heard on the bus lately is kept
 
 
+LANE_TYPES = ('feat', 'fix', 'docs', 'chore', 'refactor', 'test', 'ci', 'perf', 'build', 'style', 'revert')
+
+
+def lane_slug(branch):
+    """The lane key for a git branch (mslug): <type>/<slug> → <slug>; any other slash flattened."""
+    head, _, rest = branch.partition('/')
+    if rest and head in LANE_TYPES:
+        branch = rest
+    return branch.replace('/', '-')
+
+
 def run(*cmd, env=None, timeout=300):
     try:
         p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout,
@@ -241,6 +252,18 @@ class Sweep:
         if cherry is None:
             self.say('held', lane, f'cannot compare with {target}')
             return
+        # GitHub flow: a lane squash-merged through its PR has no patch-equal commit on main; the merged PR is the proof.
+        rc, merge_oid, _ = run(HERE / 'mgitflow', 'merged', lane.wt, timeout=120)
+        if rc == 0 and merge_oid and not (git(lane.wt, 'status', '--porcelain', '--untracked-files=all') or ''):
+            if self.dry:
+                self.say('would', lane, f'its PR is merged ({merge_oid[:12]}) → receipt + mdone')
+                return
+            rc2, _, err2 = run(HERE / 'mhygiene', 'record', lane.wt, '--source', 'HEAD', '--landed', merge_oid, '--target', target)
+            if rc2 == 0:
+                self.mdone(lane, f'its PR merged as {merge_oid[:12]}')
+            else:
+                self.say('held', lane, f'PR merged but no receipt: {last_line(err2).replace("mhygiene BLOCKED: ", "")}')
+            return
         unlanded = sum(1 for l in cherry.splitlines() if l.startswith('+'))
         dirty = git(lane.wt, 'status', '--porcelain', '--untracked-files=all') or ''
         own = own_commits(lane.wt, branch)
@@ -361,6 +384,11 @@ class Sweep:
                 sf.write_text(json.dumps(seen))
 
 
+def remote_branch_exists(wt, gitbranch):
+    rc, out, _ = run('git', '-C', wt, 'ls-remote', '--heads', 'origin', gitbranch, timeout=60)
+    return rc == 0 and bool(out.strip())
+
+
 def archive(branch):
     f = LANES / branch
     if not f.is_file():
@@ -378,7 +406,8 @@ def archive(branch):
             state = rows[lane.term][0]
             if not (state in ('idle', 'done') or (state == 'working' and turn_over(lane.term))):
                 sys.exit(f'msweep: the doer {lane.term} is {state}; stop it first')
-        if git(lane.wt, 'symbolic-ref', '--short', '-q', 'HEAD') != branch:
+        gitbranch = git(lane.wt, 'symbolic-ref', '--short', '-q', 'HEAD') or ''
+        if lane_slug(gitbranch) != branch:
             sys.exit(f'msweep: {lane.wt} is not on {branch}')
         if git(lane.wt, 'status', '--porcelain', '--untracked-files=all'):
             for cmd in (['add', '-A'], ['commit', '-q', '--no-verify', '-m', f'archive: uncommitted work when {branch} was closed']):
@@ -395,7 +424,10 @@ def archive(branch):
         rc, _, err = run('git', '-C', lane.wt, 'worktree', 'remove', lane.wt)
         if rc:
             sys.exit(f'msweep: archived, but the worktree was not removed: {err}')
-        run('git', '-C', lane.parent, 'update-ref', '-d', f'refs/heads/{branch}', head)
+        run('git', '-C', lane.parent, 'update-ref', '-d', f'refs/heads/{gitbranch}', head)
+        if remote_branch_exists(lane.parent, gitbranch):
+            # its own pushed branch (GitHub flow) is now archive/<slug> on origin: the working branch goes
+            run('git', '-C', lane.parent, 'push', '-q', 'origin', f':refs/heads/{gitbranch}')
     Sweep(False).gone(lane, rows)
 
 

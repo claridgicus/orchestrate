@@ -13,7 +13,7 @@ set -euo pipefail
 wt=${1:?usage: mreview <worktree> [focus…]}; shift
 cd "$wt"
 git fetch -q origin
-branch=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
+branch=$("$(dirname "$(readlink -f "$0")")/mslug")
 repo=$(git rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
 # The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review.
 base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)}

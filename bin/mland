@@ -4,6 +4,11 @@
 set -euo pipefail
 wt=${1:?usage: mland <worktree> [test paths…]}; shift
 cd "$wt"
+# GitHub flow (James 2026-12-03): a <type>/<slug> lane lands through its PR, squashed: that is mtrain with one lane.
+if [[ "$(git symbolic-ref --short -q HEAD)" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
+  echo "mland: a GitHub-flow lane lands through mtrain (squashed, via its PR)" >&2
+  exec "$(dirname "$(readlink -f "$0")")/mtrain" "$PWD"
+fi
 helper="$(dirname "$(readlink -f "$0")")/mhygiene"
 "$helper" clean "$PWD"
 git fetch -q origin
