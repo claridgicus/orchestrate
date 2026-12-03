@@ -80,6 +80,12 @@ class GuardTest(unittest.TestCase):
         self.assertIn('core.hooksPath', p.stdout + p.stderr)
         self.assertIn('NOT guarded', self.guard('status').stdout)
 
+    def test_hooks_path_naming_its_own_hooks_dir_is_plain(self):
+        self.run_('git', '-C', self.repo, 'config', 'core.hooksPath', str(self.repo / '.git/hooks'))
+        self.guard('install', self.repo)
+        self.commit('two')
+        self.push('HEAD:main', ok=False)
+
     def test_no_origin_head_guards_main_and_master(self):
         self.run_('git', '-C', self.repo, 'remote', 'set-head', 'origin', '-d')
         self.guard('install', self.repo)

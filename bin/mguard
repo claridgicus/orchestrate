@@ -16,6 +16,9 @@ MARK="# mguard: local guard for the default branch"
 hooks_dir() { # the repo's hooks dir, or empty + reason on stderr when hooks are managed elsewhere
   local d=$1 hp
   hp=$(git -C "$d" config --get core.hooksPath 2>/dev/null)
+  local own; own="$(git -C "$d" rev-parse --path-format=absolute --git-common-dir)/hooks"
+  # core.hooksPath naming the repo's own .git/hooks is the plain hooks dir under another name
+  if [ -n "$hp" ] && [ "$(cd "$d" && realpath -m "$hp")" = "$(realpath -m "$own")" ]; then hp=""; fi
   if [ -n "$hp" ]; then echo "hooks live in core.hooksPath=$hp (a hook manager); not overwriting them" >&2; return 1; fi
   echo "$(git -C "$d" rev-parse --path-format=absolute --git-common-dir)/hooks"
 }
