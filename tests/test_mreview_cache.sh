@@ -60,6 +60,9 @@ check "a follow-ups write that fails leaves no partial file" 0 "$(find "$HOME/.c
 review clean; check "CLEAN review → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
 review noverdict; check "no VERDICT line → ERROR" ERROR "$("$MRC" verdict "$lane")"
 review p1clean; check "a leading [P1] beats VERDICT: CLEAN → P1" P1 "$("$MRC" verdict "$lane")"
+# A finding tag after a Unicode space (here an en space, U+2002) is still a finding.
+{ echo codex; printf '\xe2\x80\xa2\xe2\x80\x82[P1] lost update\n- [P2] nit\n'; echo "VERDICT: FINDINGS"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
+check "•<en space>[P1] → P1" P1 "$("$MRC" verdict "$lane")"
 # An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
 { echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
 check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"

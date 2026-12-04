@@ -146,5 +146,7 @@ if [ "${NF_READY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
   rv2=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" verdict "$root")
   [[ "$rv2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "ready: NOT ready — the review verdict for ${sha:0:7} reads ${rv2:-nothing} on re-check (only CLEAN or P2ONLY lands); re-run ready.sh --no-rebase." >&2; exit 1; }
 fi
-mkdir -p "$(dirname "$marker")" && echo "$sha $onto $(date -Is)" > "$marker" || { echo "ready: could not write the ready marker $marker" >&2; exit 1; }
+# Written whole or not at all (temp + rename): a short write must not leave a marker naming the sha.
+mkdir -p "$(dirname "$marker")" && mt=$(mktemp "$marker.XXXXXX" 2>/dev/null) && echo "$sha $onto $(date -Is)" > "$mt" && mv -f "$mt" "$marker" \
+  || { rm -f "${mt:-}"; echo "ready: could not write the ready marker $marker" >&2; exit 1; }
 echo "ready: ready. Report JOB READY with this block. Do not push."

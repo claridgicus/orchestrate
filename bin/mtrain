@@ -466,6 +466,11 @@ if [ "$pr_mode" = 1 ]; then
     git reset -q --hard origin/main
   fi
 else
+  # The verdicts once more, right before this push (the PR lookups above take time; a review corrected meanwhile).
+  if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+    for i in "${!paths[@]}"; do v=$(lane_verdict "$i"); [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] \
+      || { echo "mtrain: ${landed[$i]}'s review reads $v at the push; nothing pushed" >&2; exit 1; }; done
+  fi
   ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin HEAD:main || exit 1
   # A lane that does have a PR (in a train that landed by push): close it, pointing at the commit, and drop its branch.
   for i in "${!paths[@]}"; do
