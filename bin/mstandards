@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""mstandards: a weekly coding-standards visit per repo that PROPOSES lint rules (James 2026-12-05: "a project ops agent
+for our projects to maintain coding standards and linting rules … banning comments, migrating string content into
+programmatic rules"). It never edits a repo, opens a lane or runs a repo's tooling: it reports to the repo's
+orchestrator, James picks, and accepted proposals become lanes like any other work.
+
+Each visit, read-only, on a scan tree of the repo's default branch (~/.cache/orchestrate/standards/<repo>/<repo>-standards):
+  - the lint setup: biome.json, eslint config, clippy.toml / Cargo [lints], package.json lint/check scripts,
+    scripts/lint-*.ts, the repo's checks file (~/.config/orchestrate/<repo>/checks);
+  - the prose rules: CLAUDE.md / AGENTS.md, ~/.config/orchestrate/<repo>/worker-extra.md and lead-extra.md
+    (and the repo's Brainz decisions, when it has a vault and the agent is claude);
+  - what keeps going wrong: retros (~/.cache/orchestrate/retros/<repo>/), review P2 follow-ups that name the repo,
+    security-scan findings (~/.cache/orchestrate/secscan/<repo>/);
+  - manifold's scripts/lint-*.ts as a menu of proven rules, and a shared menu (no comments, no `any`, no console
+    logging, no hard-coded secrets or URLs, …) mapped to the repo's own linter.
+A headless read-only agent (MSTANDARDS_AGENT or the repo's `agent=`: claude (MSTANDARDS_MODEL, default Sonnet) or codex)
+writes up to MSTANDARDS_MAX (8) ranked proposals: the rule, the prose it replaces (file:line) or the recurring finding it
+prevents, the linter it belongs in (a native Biome/ESLint/clippy rule if one exists, else a repo lint script in the
+repo's style), today's violations (counted by searching the tree), autofixable or not, and a ratchet baseline.
+Report: ~/.cache/orchestrate/standards/<repo>/<date>.md and .json; one NOTE to the repo's orch on the bus.
+
+  mstandards <repo> [--dry-run]                    a visit now (--dry-run: gather the context, no agent, no note)
+  mstandards decide <repo> <id> accept|reject|in-place [why]   James's call on a proposal (never proposed again)
+  mstandards due [--launch]                        repos due (weekly, staggered, one at a time); --launch starts one
+  mstandards status                                last visit, open proposals and next due per repo
+A repo's ~/.config/orchestrate/<repo>/standards (key=value lines): `standards=off`, `agent=claude|codex`,
+`weekday=mon…sun`. A repo with no commits since its last visit is skipped. A quota failure is a skip, retried
+after MSTANDARDS_QUOTA_H (12).
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = HOME / '.cache/orchestrate'
+STD = CACHE / 'standards'
+CONF = HOME / '.config/orchestrate'
+CODE = Path(os.environ.get('MSTANDARDS_CODE', HOME / 'code'))
+HERE = Path(os.environ.get('MSTANDARDS_TOOLS') or Path(__file__).resolve().parent)
+AGENT = os.environ.get('MSTANDARDS_AGENT', 'claude')
+MODEL = os.environ.get('MSTANDARDS_MODEL', 'claude-sonnet-5-5')
+MAXP = int(os.environ.get('MSTANDARDS_MAX', '8'))
+EVERY = float(os.environ.get('MSTANDARDS_DAYS', '7')) * 86400
+QUOTA_WAIT = float(os.environ.get('MSTANDARDS_QUOTA_H', '12')) * 3600
+QUOTA = re.compile(r'usage limit|rate.?limit|quota|429|credit balance|overloaded', re.I)
+DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
+SHARED_MENU = [
+    'no comments in source (the code and its names explain themselves; generated files and license headers excepted)',
+    'no `any` / unchecked casts in TypeScript', 'no console.log / dbg! / println! debugging left in app code',
+    'no hard-coded secrets, tokens or credentials', 'no hard-coded environment URLs or hostnames (config only)',
+    'no disabled tests (.skip / .only / #[ignore]) without a tracked reason',
+    'no TODO/FIXME without a task id', 'errors are typed (no throw of strings / unwrap() in app code)',
+]
+
+
+def run(cmd, cwd=None, env=None, timeout=3600):
+    try:
+        p = subprocess.run([str(c) for c in cmd], cwd=cwd, env={**os.environ, **(env or {})}, timeout=timeout,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout or '', p.stderr or ''
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 124, '', str(e)
+
+
+def git(path, *a):
+    rc, out, _ = run(['git', '-C', path, *a], timeout=600)
+    return out.strip() if rc == 0 else None
+
+
+def conf(repo):
+    c = {}
+    f = CONF / repo / 'standards'
+    if f.is_file():
+        for line in f.read_text().splitlines():
+            line = line.split('#', 1)[0].strip()
+            if line == 'off':
+                c['standards'] = 'off'
+            elif '=' in line:
+                k, v = line.split('=', 1)
+                c[k.strip()] = v.strip()
+    return c
+
+
+def repos():
+    out = []
+    for d in sorted(CONF.iterdir()) if CONF.is_dir() else []:
+        p = CODE / d.name
+        if d.is_dir() and (p / '.git').exists() and git(p, 'remote', 'get-url', 'origin') \
+                and conf(d.name).get('standards', 'on') != 'off':
+            out.append(d.name)
+    return out
+
+
+def state_of(repo):
+    try:
+        return json.loads((STD / repo / 'state.json').read_text())
+    except (OSError, ValueError):
+        return {'proposals': {}}
+
+
+def save_state(repo, st):
+    d = STD / repo
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / '.state.json.tmp'
+    tmp.write_text(json.dumps(st, indent=1))
+    tmp.replace(d / 'state.json')
+
+
+def default_ref(parent):
+    return git(parent, 'symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD') or 'origin/main'
+
+
+def scan_tree(repo, fetch=True):
+    parent = CODE / repo
+    ref = default_ref(parent)
+    if fetch:
+        git(parent, 'fetch', '-q', 'origin', ref.split('/', 1)[1])
+    tree = STD / repo / f'{repo}-standards'
+    if not (tree / '.git').exists():
+        git(parent, 'worktree', 'prune')
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        if git(parent, 'worktree', 'add', '-q', '--detach', str(tree), ref) is None:
+            raise RuntimeError(f'could not create the scan tree {tree}')
+    git(tree, 'checkout', '-q', '-f', '--detach', ref)
+    git(tree, 'clean', '-qfdx')
+    return tree, ref, git(tree, 'rev-parse', 'HEAD')
+
+
+# ── context ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def clip(text, n=6000):
+    return text if len(text) <= n else text[:n] + f'\n… ({len(text) - n} more characters, read the file for the rest)'
+
+
+def read(p, n=6000):
+    try:
+        return clip(Path(p).read_text(errors='replace'), n)
+    except OSError:
+        return None
+
+
+def lint_setup(tree):
+    out = []
+    names = ['biome.json', 'biome.jsonc', '.eslintrc', '.eslintrc.json', '.eslintrc.js', '.eslintrc.cjs', 'eslint.config.js',
+             'eslint.config.mjs', 'eslint.config.ts', 'clippy.toml', '.clippy.toml', 'rustfmt.toml', 'Cargo.toml',
+             '.editorconfig', 'tsconfig.json', '.theme-check.yml', 'ruff.toml', 'pyproject.toml']
+    for f in sorted(tree.rglob('*')):
+        if not f.is_file() or any(x in f.parts for x in ('node_modules', '.git', 'target', 'dist', 'build', '.next')):
+            continue
+        rel = f.relative_to(tree)
+        if len(rel.parts) > 3:
+            continue
+        if f.name in names or (f.name.startswith('lint-') and f.suffix in ('.ts', '.js', '.mjs', '.py', '.sh')):
+            txt = read(f, 2500)
+            if f.name == 'Cargo.toml' and txt and '[lints' not in txt and 'clippy' not in txt:
+                continue
+            out.append(f'### {rel}\n```\n{txt}\n```')
+        elif f.name == 'package.json':
+            try:
+                scripts = json.loads(f.read_text()).get('scripts', {})
+            except (OSError, ValueError):
+                continue
+            keep = {k: v for k, v in scripts.items() if re.search(r'lint|check|format|biome|eslint|typecheck', k + ' ' + v)}
+            if keep:
+                out.append(f'### {rel} (lint/check scripts)\n```json\n{json.dumps(keep, indent=1)[:2500]}\n```')
+    return out
+
+
+def prose(repo, tree):
+    out = []
+    for f in sorted(list(tree.glob('CLAUDE.md')) + list(tree.glob('AGENTS.md')) + list(tree.glob('*/CLAUDE.md'))
+                    + list(tree.glob('*/AGENTS.md')) + list(tree.glob('docs/CONVENTIONS*.md'))):
+        out.append(f'### {f.relative_to(tree)} (in the repo)\n```\n{read(f, 8000)}\n```')
+    for name in ('worker-extra.md', 'lead-extra.md', 'checks'):
+        t = read(CONF / repo / name, 6000)
+        if t:
+            out.append(f'### ~/.config/orchestrate/{repo}/{name}\n```\n{t}\n```')
+    return out
+
+
+def evidence(repo):
+    out = []
+    for f in sorted((CACHE / 'retros' / repo).glob('*.md'))[-6:]:
+        if not f.name.endswith('.evidence.md'):
+            out.append(f'### retro {f.stem}\n{read(f, 2500)}')
+    fu = CACHE / 'followups'
+    hits = []
+    for f in sorted(fu.glob('*.md'), key=lambda p: p.stat().st_mtime, reverse=True) if fu.is_dir() else []:
+        t = read(f, 3000) or ''
+        if f'/code/{repo}-' in t or f'/code/{repo}/' in t or f'`{repo}`' in t:
+            hits.append(f'### review follow-up {f.stem}\n{t}')
+        if len(hits) >= 12:
+            break
+    out += hits
+    try:
+        st = json.loads((CACHE / 'secscan' / repo / 'state.json').read_text())
+        rules = {}
+        for fp, v in (st.get('seen') or {}).items():
+            if isinstance(v, dict):
+                rules[f"{v.get('tool', '?')}:{v.get('rule', '?')}"] = rules.get(f"{v.get('tool', '?')}:{v.get('rule', '?')}", 0) + 1
+        if rules:
+            top = sorted(rules.items(), key=lambda kv: -kv[1])[:20]
+            out.append('### security-scan findings still open (tool:rule × count)\n' + '\n'.join(f'- {k} × {n}' for k, n in top))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def manifold_menu():
+    d = CODE / 'manifold' / 'scripts'
+    out = []
+    for f in sorted(d.glob('lint-*.ts')) if d.is_dir() else []:
+        head = []
+        for line in (read(f, 3000) or '').splitlines():
+            if line.startswith('//') or line.startswith(' *') or line.startswith('/*'):
+                head.append(line.strip('/* ').strip())
+            elif head:
+                break
+        out.append(f'- {f.name}: {" ".join(head)[:300] or "(no header)"}')
+    return out
+
+
+def decided(st):
+    return {k: v for k, v in st.get('proposals', {}).items() if v.get('status') in ('accepted', 'rejected', 'in-place')}
+
+
+def context(repo, tree, st):
+    parts = [f'# Standards context for `{repo}`', '', '## Lint setup today', *(lint_setup(tree) or ['(none found)']),
+             '', '## Prose rules (candidates to turn into programmatic rules)', *(prose(repo, tree) or ['(none found)']),
+             '', '## What keeps going wrong', *(evidence(repo) or ['(no retros, follow-ups or scan findings yet)']),
+             '', '## Shared menu (map each that fits to this repo\'s linter)', *[f'- {m}' for m in SHARED_MENU],
+             '', '## manifold\'s proven rules (scripts/lint-*.ts), to port where they fit', *(manifold_menu() or ['(not readable)'])]
+    d = decided(st)
+    if d:
+        parts += ['', '## Already decided by James (never propose these again, nor near-duplicates)']
+        parts += [f'- {k} [{v["status"]}]: {v.get("title", "")} {("— " + v["why"]) if v.get("why") else ""}' for k, v in d.items()]
+    open_ = {k: v for k, v in st.get('proposals', {}).items() if v.get('status') == 'proposed'}
+    if open_:
+        parts += ['', '## Proposed before and still awaiting James (re-propose only with fresher counts, same id)']
+        parts += [f'- {k}: {v.get("title", "")}' for k, v in open_.items()]
+    return '\n'.join(parts)
+
+
+# ── the visit ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def brief(repo, tree, ctx_file, out_file):
+    return f'''You are the coding-standards agent for the repo `{repo}` (a read-only scan tree at {tree}). James wants each
+project's standards enforced by its own linter, not by prose an agent may ignore: prose rules become programmatic lint
+rules, and recurring mistakes become rules that stop them. You PROPOSE; you change nothing in the repo.
+
+Read {ctx_file} first: the repo's lint setup, its prose rules, what keeps going wrong, the shared menu, manifold's
+proven rules, and what James already decided. Then look at the code itself (Read, Grep, Glob; git log/show) as far as
+you need.
+
+Write up to {MAXP} proposals, best value first, to {out_file} as JSON: {{"proposals": [ ... ]}}, each:
+  "id": a short stable kebab-case slug (reuse the id of a still-open earlier proposal for the same rule),
+  "title": one line, "rule": exactly what it forbids or requires,
+  "replaces": [{{"file": "...", "line": N, "text": "the prose rule it makes enforceable"}}] (may be empty),
+  "prevents": the recurring finding it stops, with evidence (retro, follow-up, scan rule), or "",
+  "linter": where it belongs in THIS repo: the native rule if one exists (e.g. biome `noConsole`, eslint
+            `no-warning-comments`, clippy `unwrap_used`), else "script: <name>" for a small repo lint script in the repo's
+            own style (like manifold's scripts/lint-*.ts),
+  "config": the exact config snippet or a 10-line sketch of the script,
+  "violations": today's count, measured by searching the tree (say how in "measured"), "measured": the search you ran,
+  "autofix": true/false, "ratchet": the baseline count that may only go down (null when 0 violations),
+  "value": "high"|"medium"|"low", "why": one or two sentences.
+Rules: never propose what is already enforced, or anything James decided (listed in the context). Prefer the repo's own
+linter over a new script. Count violations honestly (0 is fine). Don't run the repo's tools, install anything, or
+contact the network. Write only {out_file}. End your answer with one line: STANDARDS-DONE {out_file}'''
+
+
+def agent_cmd(repo, tree, rd, text):
+    who = conf(repo).get('agent', AGENT)
+    if who == 'codex':
+        return ['codex', 'exec', '-C', str(rd), '-s', 'workspace-write', '--skip-git-repo-check', '--ephemeral',
+                '-o', str(rd / 'last-message.txt'), text]
+    tools = ['Read', 'Grep', 'Glob', f'Write({rd}/**)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git ls-files:*)']
+    return ['claude', '-p', '--model', MODEL, '--restricted', '--strict-mcp-config', '--tools', 'Read,Grep,Glob,Bash,Write',
+            '--allowedTools', *tools, '--disallowedTools', 'WebFetch', 'WebSearch', 'Edit', 'NotebookEdit',
+            '--permission-mode', 'dontAsk', '--no-session-persistence', '--output-format', 'text',
+            '--add-dir', str(tree), '--add-dir', str(rd), '--', text]
+
+
+def norm(s):
+    return re.sub(r'[^a-z0-9]+', '-', (s or '').lower()).strip('-')
+
+
+def visit(repo, dry=False):
+    lock = STD / repo / 'visit.lock'
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock, 'a')
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f'{repo}: a visit is already running')
+        return 0
+    st = state_of(repo)
+    tree, ref, sha = scan_tree(repo)
+    day = time.strftime('%Y-%m-%d')
+    rd = STD / repo / f'run-{day}-{int(time.time())}'
+    rd.mkdir(parents=True, exist_ok=True)
+    ctx = rd / 'context.md'
+    ctx.write_text(context(repo, tree, st))
+    out_file = rd / 'proposals.json'
+    if dry:
+        print(f'{repo}: context for {ref} {sha[:12]} written to {ctx} ({ctx.stat().st_size} bytes); no agent run (--dry-run)')
+        return 0
+    os.environ.pop('CLAUDECODE', None)                  # a nested claude refuses to start inside a Claude session
+    rc, o, e = run(agent_cmd(repo, tree, rd, brief(repo, tree, ctx, out_file)), cwd=str(tree),
+                   timeout=int(os.environ.get('MSTANDARDS_TIMEOUT', '5400')))
+    (rd / 'agent.log').write_text((o or '')[-8000:] + '\n' + (e or '')[-4000:])
+    git(tree, 'clean', '-qfdx')
+    try:
+        props = json.loads(out_file.read_text()).get('proposals', [])
+    except (OSError, ValueError):
+        props = None
+    if props is None:
+        st['last_skip'] = time.time()
+        why = 'quota' if QUOTA.search((o or '') + (e or '')) else f'no proposals.json (exit {rc})'
+        st.setdefault('skipped', []).append({'at': time.time(), 'why': why})
+        save_state(repo, st)
+        print(f'{repo}: visit skipped: {why} (log {rd}/agent.log)')
+        return 0 if why == 'quota' else 1
+    gone = {norm(k) for k in decided(st)} | {norm(v.get('title')) for v in decided(st).values()}
+    keep, rank = [], {'high': 0, 'medium': 1, 'low': 2}
+    for p in props:
+        pid = norm(p.get('id') or p.get('title'))
+        if not pid or pid in gone or norm(p.get('title')) in gone:
+            continue
+        p['id'] = pid
+        keep.append(p)
+    keep.sort(key=lambda p: (rank.get(str(p.get('value', 'low')).lower(), 3), -int(p.get('violations') or 0)))
+    keep = keep[:MAXP]
+    for p in keep:
+        st.setdefault('proposals', {})[p['id']] = {'title': p.get('title', ''), 'status': 'proposed', 'at': time.time(),
+                                                   'violations': p.get('violations'), 'linter': p.get('linter')}
+    st.update(last_visit=time.time(), last_sha=sha)
+    save_state(repo, st)
+    base = STD / repo / day
+    base.with_suffix('.json').write_text(json.dumps({'repo': repo, 'ref': ref, 'sha': sha, 'proposals': keep}, indent=1))
+    md = [f'# Coding-standards proposals for {repo} ({day}, {ref} {sha[:12]})', '',
+          f'{len(keep)} proposal(s), best first. Record James\'s call: `mstandards decide {repo} <id> accept|reject [why]`.', '']
+    for i, p in enumerate(keep, 1):
+        md += [f'## {i}. {p.get("title", p["id"])}  `{p["id"]}`', '',
+               f'- **Rule:** {p.get("rule", "")}',
+               f'- **Linter:** {p.get("linter", "")}  ·  **violations today:** {p.get("violations", "?")} '
+               f'({p.get("measured", "")})  ·  **autofix:** {p.get("autofix")}  ·  **ratchet:** {p.get("ratchet")}',
+               f'- **Value:** {p.get("value", "")}: {p.get("why", "")}']
+        for r in p.get('replaces') or []:
+            md.append(f'- **Replaces prose:** {r.get("file")}:{r.get("line")}: "{str(r.get("text", ""))[:200]}"')
+        if p.get('prevents'):
+            md.append(f'- **Prevents:** {p["prevents"]}')
+        if p.get('config'):
+            md += ['', '```', str(p['config'])[:1500], '```']
+        md.append('')
+    base.with_suffix('.md').write_text('\n'.join(md))
+    if keep:
+        top = '; '.join(f'{p["id"]} ({p.get("violations", "?")} today)' for p in keep[:3])
+        msg = (f'mstandards: {len(keep)} coding-standards proposal(s) for {repo}: {top}. Report: {base}.md. Put them to '
+               f'James as a poll (snippet or diagram previews), record each answer with `mstandards decide {repo} <id> '
+               f'accept|reject [why]`, and launch accepted ones as lanes (the rule at its ratchet, cheap fixes included).')
+        run([HERE / 'mevent', 'send', repo, 'mstandards', 'orch', 'NOTE', msg], timeout=60)
+    print(f'{repo}: {len(keep)} proposal(s) → {base}.md')
+    return 0
+
+
+# ── scheduling ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def due():
+    now, out = time.time(), []
+    for r in repos():
+        st, c = state_of(r), conf(r)
+        if c.get('weekday') and c['weekday'][:3].lower() in DAYS and time.localtime(now).tm_wday != DAYS.index(c['weekday'][:3].lower()):
+            continue
+        if now - st.get('last_visit', 0) < EVERY:
+            continue
+        if st.get('last_skip', 0) > st.get('last_visit', 0) and now - st['last_skip'] < QUOTA_WAIT:
+            continue
+        cur = git(CODE / r, 'rev-parse', default_ref(CODE / r))
+        if st.get('last_sha') and cur == st['last_sha']:
+            continue                                     # nothing changed since the last visit
+        out.append((st.get('last_visit', 0), r))
+    return [r for _, r in sorted(out)]
+
+
+def busy():
+    for f in STD.glob('*/visit.lock') if STD.is_dir() else []:
+        fh = open(f, 'a')
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except BlockingIOError:
+            return f.parent.name
+        finally:
+            fh.close()
+    return None
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0 if a else 2
+    if a[0] == 'decide':
+        if len(a) < 4 or a[3] not in ('accept', 'reject', 'in-place'):
+            print('usage: mstandards decide <repo> <id> accept|reject|in-place [why]', file=sys.stderr)
+            return 2
+        repo, pid, call, why = a[1], norm(a[2]), a[3], ' '.join(a[4:])
+        st = state_of(repo)
+        p = st.setdefault('proposals', {}).setdefault(pid, {'title': pid})
+        p.update(status={'accept': 'accepted', 'reject': 'rejected', 'in-place': 'in-place'}[call], why=why, decided=time.time())
+        save_state(repo, st)
+        print(f'{repo}: {pid} {p["status"]}')
+        return 0
+    if a[0] == 'due':
+        d = due()
+        if '--launch' not in a:
+            print('\n'.join(d) if d else 'nothing due')
+            return 0
+        b = busy()
+        if b:
+            print(f'a visit is running ({b}); next pass')
+            return 0
+        if d:
+            r = d[0]
+            (STD / r).mkdir(parents=True, exist_ok=True)
+            log = open(STD / r / 'visit.log', 'a')
+            subprocess.Popen([sys.argv[0], r], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+            print(f'launched the standards visit of {r}')
+        return 0
+    if a[0] == 'status':
+        d = set(due())
+        for r in repos():
+            st = state_of(r)
+            props = st.get('proposals', {})
+            n_open = sum(1 for v in props.values() if v.get('status') == 'proposed')
+            n_acc = sum(1 for v in props.values() if v.get('status') == 'accepted')
+            last = time.strftime('%Y-%m-%d', time.localtime(st['last_visit'])) if st.get('last_visit') else 'never'
+            print(f'{r:28} last {last:10}  open {n_open:2}  accepted {n_acc:2}  {"due" if r in d else ""}')
+        return 0
+    repo = a[0]
+    if repo not in repos():
+        print(f'mstandards: {repo} is not an active repo (or standards=off)', file=sys.stderr)
+        return 2
+    return visit(repo, dry='--dry-run' in a)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
