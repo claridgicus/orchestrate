@@ -30,9 +30,11 @@ checks=${NF_CHECKS:-$here/checks.sh}
 gh=${GH_BIN:-gh}
 helper="$orch_bin/mhygiene"
 [ $# -ge 1 ] || { echo "usage: land.sh <worktree>[@<sha>]…" >&2; exit 2; }
-lock=${LAND_LOCK:-$HOME/.cache/orchestrate/land-new-funneled.lock}
+# mtrain's machine-wide lock: since nf-prflow a typed lane lands through mtrain and a bare one here, and two landings
+# that each passed their gate against the same main must never interleave (their combination was never gated).
+lock=${LAND_LOCK:-$HOME/.cache/orchestrate/mtrain.lock}
 mkdir -p "$(dirname "$lock")" && exec 8>"$lock" || { echo "land: cannot open the landing lock $lock" >&2; exit 1; }
-flock -n 8 || { echo "land: another new-funneled landing is running; waiting for it"; flock 8 || { echo "land: cannot take the landing lock $lock" >&2; exit 1; }; }
+flock -n 8 || { echo "land: another landing (mtrain or land.sh) is running; waiting for it"; flock 8 || { echo "land: cannot take the landing lock $lock" >&2; exit 1; }; }
 # The landing block (24-31). mheavy lets a lane check borrow it while no mtrain runs, so a gate here can wait for
 # one borrowed step (its flock sits outside LAND_GATE_TIMEOUT).
 export MHEAVY_LANDING=1 MHOST=0 MREMOTE=0
@@ -40,7 +42,7 @@ export MHEAVY_LANDING=1 MHOST=0 MREMOTE=0
 # or an origin/HEAD pointing elsewhere, would review a shorter diff than the one that lands).
 export MREVIEW_BASE=origin/main
 
-normalized=(); declare -A want=()
+normalized=(); declare -A want=() lbranch=()
 for arg in "$@"; do
   wt=${arg%@*}; pin=""; [ "$wt" != "$arg" ] && pin=${arg##*@}
   top=$(git -C "$wt" rev-parse --show-toplevel) || exit 1
@@ -51,6 +53,7 @@ for arg in "$@"; do
   if [[ "$lbr0" == */* ]]; then
     echo "land: $arg is on $lbr0: a <type>/<slug> lane lands through mtrain (its PR), not land.sh" >&2; exit 1
   fi
+  lbranch[$top]=$lbr0   # verified again right before the push: a lane renamed meanwhile does not land here
   if [ -n "$pin" ]; then
     want[$top]=$(git -C "$top" rev-parse -q --verify "$pin^{commit}") || { echo "land: $arg: no commit $pin in that lane" >&2; exit 1; }
   else
@@ -212,8 +215,9 @@ tip=$gate_tip
 if [ "${LAND_NO_REVIEW:-0}" != 1 ]; then
   for i in "${!paths[@]}"; do
     v=$("$orch_bin/mreview-cache" verdict "${paths[$i]}"); h=$(git -C "${paths[$i]}" rev-parse HEAD)
-    [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] && [ "$h" = "${sources[$i]}" ] \
-      || { echo "land: ${landed[$i]}'s review reads ${v:-nothing} at landing (HEAD ${h:0:7}, gated ${sources[$i]:0:7}); nothing pushed" >&2; exit 1; }
+    b=$(git -C "${paths[$i]}" symbolic-ref --short -q HEAD || true)
+    [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] && [ "$h" = "${sources[$i]}" ] && [ "$b" = "${lbranch[${paths[$i]}]:-}" ] \
+      || { echo "land: ${landed[$i]}'s review reads ${v:-nothing} at landing (HEAD ${h:0:7} on ${b:-detached}, gated ${sources[$i]:0:7} on ${lbranch[${paths[$i]}]:-?}); nothing pushed" >&2; exit 1; }
   done
 fi
 if [ "${LAND_DRY_PUSH:-0}" = 1 ]; then echo "land: would push $(git rev-parse --short HEAD) to origin/main: ${landed[*]} (dry run: no push, receipts or sync)"; dry=1; exit 0; fi

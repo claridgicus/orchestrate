@@ -51,7 +51,7 @@ if [[ "$lane_branch" =~ $typed ]]; then
     m=$(command -v mready 2>/dev/null) && app="$(dirname "$(readlink -f "$m")")/mready-app"
     [ -x "${app:-}" ] || app="$HOME/.claude/skills/manifold-ready/bin/mready-app"
   fi
-  [ -x "$app" ] || { echo "ready: no mready-app ($app) for this <type>/<slug> lane" >&2; exit 2; }
+  [ -x "$app" ] || { rm -f "$HOME/.cache/orchestrate/ready/$("$orch_bin/mslug" "$lane_branch")"; echo "ready: no mready-app ($app) for this <type>/<slug> lane" >&2; exit 2; }
   exec "$app" "${args[@]}"
 fi
 # The legacy path's marker: ready/<branch> (a bare branch is its own slug). Any marker from an earlier run is
