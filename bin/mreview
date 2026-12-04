@@ -20,6 +20,10 @@ final="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$final"
 # One review of a lane at a time (a per-lane lock held to the publish): runs publish in the order they started, so an
 # older run never replaces a newer run's verdict.
 exec 9>"$final.lock" && flock 9 || { echo "mreview: could not take the review lock $final.lock" >&2; exit 1; }
+# The worktree must still be on this lane's branch (it may have switched while this run waited for the lock), now and
+# right before publishing: a review of another branch never lands in this lane's file.
+same_lane() { [ "$("$(dirname "$(readlink -f "$0")")/mslug" 2>/dev/null)" = "$branch" ] || { echo "mreview: the worktree left $branch; this review is dropped" >&2; exit 1; }; }
+same_lane
 # Asked by mreview-cache ensure (a lane with no usable verdict): if a review that held the lock before this one covered
 # this diff, its verdict stands (verdicts stick to an unchanged diff) and this run stops.
 if [ "${MREVIEW_IF_UNCOVERED:-0}" = 1 ]; then
@@ -33,8 +37,11 @@ git fetch -q origin   # after the withdrawal: a fetch that fails leaves no earli
 # The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review: resolved
 # after the fetch, which can create or move origin/HEAD, so the prompt and the cache key (id, below) use the same base.
 base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)}
+# Pinned to the commit it names now: a base ref that moves while Codex runs can't make the prompt's diff differ from
+# the one the identity describes.
+base=$(git rev-parse --verify "$base^{commit}")
 export MREVIEW_BASE=$base
-publish() { mv -f "$out" "$final"; echo "$final"; }
+publish() { same_lane; mv -f "$out" "$final"; echo "$final"; }
 focus=${*:-}
 rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."
 instructions="Review the changes on this branch: run git diff $base...HEAD and git log $base..HEAD in this repository, and read the changed files as needed. Review them as a senior engineer. Report only real problems, most severe first: correctness bugs, data loss or security issues, broken idempotency or migrations, missing tests for new behaviour, and violations of the repo's rules. $rules

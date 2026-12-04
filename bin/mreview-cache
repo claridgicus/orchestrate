@@ -96,7 +96,7 @@ verdict() { # <wt>
   if [ $r = 0 ]; then printf '%s\n' "$foot" | grep -aqx "REVIEWED-DIFF $id" || { echo NONE; return; }
   elif [ $r != 1 ]; then echo NONE; return   # a failed read is not "no identity recorded"
   elif ! printf '%s\n' "$foot" | grep -aqx "REVIEWED-SHA $sha"; then echo NONE; return; fi
-  v=$(printf '%s\n' "$snap" | classify)
+  v=$(printf '%s\n' "$snap" | classify) || v=ERROR   # the whole pipe: a short write to the classifier is ERROR
   if [ "$v" = P2ONLY ]; then
     br=$("$here/mslug" -C "$wt")
     local out="$HOME/.cache/orchestrate/followups/$br-${id:0:8}.md"

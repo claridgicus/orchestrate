@@ -113,6 +113,7 @@ cat > "$cb/codex" <<'FAKE'
 #!/bin/sh
 printf 'user\nreview\ncodex\nreading\nexec\ncat old-review.md\ncodex\nall good\nVERDICT: CLEAN\n'
 [ "${FAKE_CODEX_RC:-0}" = 0 ] || exit "$FAKE_CODEX_RC"
+[ -z "${FAKE_SWITCH_TO:-}" ] || git checkout -q "$FAKE_SWITCH_TO"   # the worktree switches branch mid-review
 # FAKE_SEES: a path that must be gone while the review runs (else the answer is a P1 saying so).
 if [ -n "${FAKE_SEES:-}" ] && [ -e "$FAKE_SEES" ]; then FAKE_ANSWER="- [P1] the earlier review was still published"; FAKE_VERDICT=FINDINGS; fi
 a="${FAKE_ANSWER:-No findings.}"; v="${FAKE_VERDICT:-CLEAN}"
@@ -132,6 +133,9 @@ check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC
 # ensure's review stops when, by the time it holds the lane's lock, the diff is covered (verdicts stick).
 review p1
 check "mreview (from ensure): a covered diff keeps its verdict" P1 "$(PATH="$cb:$PATH" MREVIEW_IF_UNCOVERED=1 "$ROOT/bin/mreview" "$lane" >/dev/null 2>&1; "$MRC" verdict "$lane")"
+git -C "$lane" branch -q other-lane "$sha"; review clean
+(PATH="$cb:$PATH" FAKE_SWITCH_TO=other-lane "$ROOT/bin/mreview" "$lane" >/dev/null 2>&1); git -C "$lane" checkout -q lane
+check "mreview: a worktree that switched branch mid-review publishes nothing for the lane" "NONE no" "$("$MRC" verdict "$lane") $([ -e "$HOME/.cache/orchestrate/review-other-lane.md" ] && echo yes || echo no)"
 
 # ready.sh: the marker is written only for CLEAN or P2ONLY, read again right before it is written.
 ob=$T/orchbin; mkdir -p "$ob" "$T/bin"
