@@ -65,6 +65,14 @@ review p1clean; check "a leading [P1] beats VERDICT: CLEAN → P1" P1 "$("$MRC" 
 check "•<en space>[P1] → P1" P1 "$("$MRC" verdict "$lane")"
 { echo codex; printf '\r[P1] data loss\n'; echo "VERDICT: FINDINGS"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
 check "<CR>[P1] → P1" P1 "$("$MRC" verdict "$lane")"
+# Each Unicode White_Space character before a tag (UTF-8 bytes): U+0085 U+00A0 U+1680 U+2000..U+200A U+2028 U+2029
+# U+202F U+205F U+3000.
+for u in c285 c2a0 e19a80 e28080 e28081 e28082 e28083 e28084 e28085 e28086 e28087 e28088 e28089 e2808a e280a8 e280a9 e280af e2819f e38080; do
+  sp=$(printf '%s' "$u" | sed 's/../\\x&/g')
+  { echo codex; printf -- "-${sp}[P1] x\n"; echo "VERDICT: FINDINGS"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
+  [ "$("$MRC" verdict "$lane")" = P1 ] || { echo "FAIL U+$u before [P1] is not P1"; fail=1; }
+done
+echo "ok   every Unicode space before [P1] → P1 (unless a FAIL line above)"
 # An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
 { echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
 check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"
