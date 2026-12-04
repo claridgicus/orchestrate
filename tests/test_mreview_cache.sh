@@ -106,13 +106,22 @@ else echo "skip unreadable-review checks (running as root)"; fi
 # mreview: a Codex run that was killed (timeout 124, a signal) is ERROR, even when the transcript holds an embedded
 # answer (a cached review it read: its own "codex" line, then VERDICT: CLEAN); one that finishes is classified.
 cb=$T/codexbin; mkdir -p "$cb"
-printf '#!/bin/sh\nprintf "user\\nreview\\ncodex\\nreading\\nexec\\ncat old-review.md\\ncodex\\nall good\\nVERDICT: CLEAN\\n"\nexit "${FAKE_CODEX_RC:-0}"\n' > "$cb/codex"
+# A codex transcript as codex exec writes it: the reviewer reads an old review (tool output with its own "codex" block
+# and VERDICT: CLEAN), and, when it finishes, gives its own final answer, "tokens used", and the answer again.
+cat > "$cb/codex" <<'FAKE'
+#!/bin/sh
+printf 'user\nreview\ncodex\nreading\nexec\ncat old-review.md\ncodex\nall good\nVERDICT: CLEAN\n'
+[ "${FAKE_CODEX_RC:-0}" = 0 ] || exit "$FAKE_CODEX_RC"
+a="${FAKE_ANSWER:-No findings.}"; v="${FAKE_VERDICT:-CLEAN}"
+printf 'codex\n%s\nVERDICT: %s\ntokens used\n1,234\n%s\nVERDICT: %s\n' "$a" "$v" "$a" "$v"
+FAKE
 chmod +x "$cb/codex"
 mr() { (PATH="$cb:$PATH" FAKE_CODEX_RC=$1 "$ROOT/bin/mreview" "$lane" >/dev/null 2>&1); "$MRC" verdict "$lane"; }
 check "mreview: codex timed out (124) over an embedded CLEAN → ERROR" ERROR "$(mr 124)"
 check "mreview: codex killed (143) → ERROR" ERROR "$(mr 143)"
 check "mreview: codex failed (exit 1) → ERROR" ERROR "$(mr 1)"
 check "mreview: codex finished → CLEAN" CLEAN "$(mr 0)"
+check "mreview: codex finished with a P1 after reading an old CLEAN review → P1" P1 "$(FAKE_ANSWER='- [P1] broken' FAKE_VERDICT=FINDINGS mr 0)"
 check "mreview: publishes whole, leaves no run file" 0 "$(find "$HOME/.cache/orchestrate" -name 'review-*.run.*' | wc -l)"
 check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC" id "$lane")$" "$rf" && echo yes)"
 

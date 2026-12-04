@@ -71,8 +71,12 @@ fi
 # here; otherwise it is the explicit lease for the push below, so a push that lands meanwhile is never overwritten.
 lease=""
 if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
-  git fetch -q origin "refs/heads/$branch0:refs/remotes/origin/$branch0" 2>/dev/null || true   # absent until first push
-  lease=$(git rev-parse -q --verify "refs/remotes/origin/$branch0^{commit}" || true)
+  # The remote's own answer, not a tracking ref (which outlives a deleted branch): empty = not pushed yet.
+  lr=$(git ls-remote origin "refs/heads/$branch0") || { echo "mready: could not read origin's $branch0 (git ls-remote failed); re-run" >&2; exit 1; }
+  lease=$(awk '{print $1; exit}' <<<"$lr")
+  if [ -n "$lease" ] && ! git cat-file -e "$lease^{commit}" 2>/dev/null; then
+    git fetch -q origin "refs/heads/$branch0:refs/remotes/origin/$branch0" || { echo "mready: could not fetch origin's $branch0; re-run" >&2; exit 1; }
+  fi
   # Equivalent-looking patches are not proof the remote's commits are ours (patch ids ignore where a hunk lands), so
   # anything not in this history stops here and the worker decides.
   if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" "refs/heads/$branch0"; then
@@ -165,6 +169,9 @@ if [ -x "$gf_bin" ]; then
   if [[ "$gb" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
     # Only the commit the checks ran on, on the branch they ran on: a checkout that moved meanwhile is not pushed.
     if [ "$gb" != "$branch0" ] || [ "$(git rev-parse HEAD)" != "$checked" ]; then bad "git: not pushed: the checkout moved during the checks (checked ${checked:0:9}); re-run mready"
+    # Without a rebase there is nothing to rewrite: the pushed tip must contain the remote one (a branch reset to an
+    # older commit during the run must not rewind the remote).
+    elif [ $rebase = 0 ] && [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" "$checked"; then bad "git: not pushed: the checked commit ${checked:0:9} doesn't contain origin/$branch0 (${lease:0:9}); re-run mready"
     elif git push -q --force-with-lease="refs/heads/$branch0:$lease" origin "$checked:refs/heads/$branch0" >"$log/push" 2>&1; then
       git branch -q --set-upstream-to="origin/$branch0" "$branch0" 2>/dev/null || true
     else bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"; fi
