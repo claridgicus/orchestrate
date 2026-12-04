@@ -79,12 +79,15 @@ verdict() { # <wt>
   f=$(review_file "$wt"); [ -f "$f" ] || { echo NONE; return; }
   # mreview writes REVIEW-DONE last, after REVIEWED-SHA/-DIFF: a file without it at the end is a review still
   # running, or one cut short (a full disk) between those lines, and covers nothing.
-  tail -n 1 "$f" 2>/dev/null | grep -qE '^REVIEW-DONE( |$)' || { echo NONE; return; }
+  # The footer mreview appends after the reviewer has ended (REVIEWED-SHA, REVIEWED-DIFF, maybe a VERDICT: ERROR,
+  # REVIEW-DONE) is the only place the identity is read: the transcript above it can quote other reviews' lines.
+  local foot; foot=$(tail -n 4 "$f" 2>/dev/null) || { echo NONE; return; }
+  printf '%s\n' "$foot" | tail -n 1 | grep -qE '^REVIEW-DONE( |$)' || { echo NONE; return; }
   id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
   # Cover by identity. A review that records one covers that diff only (the same HEAD against another base is
   # another diff); a review from before identities were recorded still covers its exact commit.
-  if grep -aq '^REVIEWED-DIFF ' "$f"; then grep -aqx "REVIEWED-DIFF $id" "$f" || { echo NONE; return; }
-  elif ! grep -aqx "REVIEWED-SHA $sha" "$f"; then echo NONE; return; fi
+  if printf '%s\n' "$foot" | grep -aq '^REVIEWED-DIFF '; then printf '%s\n' "$foot" | grep -aqx "REVIEWED-DIFF $id" || { echo NONE; return; }
+  elif ! printf '%s\n' "$foot" | grep -aqx "REVIEWED-SHA $sha"; then echo NONE; return; fi
   v=$(classify "$f")
   if [ "$v" = P2ONLY ]; then
     br=$("$here/mslug" -C "$wt")

@@ -76,9 +76,10 @@ if [ "${MREVIEW_ENGINE:-codex}" = claude ]; then
   claude_review
 else
   crc=0; timeout 1800 codex exec "${model[@]}" "${nomcp[@]}" -s read-only -C "$wt" "$instructions" < /dev/null > "$out" 2>&1 || crc=$?
-  # Killed (the 30-minute timeout, a signal): whatever "VERDICT" the transcript holds is not this run's answer (it can be
-  # tool output: a cached review it read). The last VERDICT line wins in mreview-cache, so this one decides.
-  if [ "$crc" = 124 ] || [ "$crc" -gt 128 ]; then echo "VERDICT: ERROR (codex did not finish: exit $crc)" >> "$out"; fi
+  # Any non-zero exit (the 30-minute timeout, a signal, a stream error): whatever "VERDICT" the transcript holds is not
+  # this run's answer (it can be tool output: a cached review it read). On its own line (the output can end mid-line);
+  # the last VERDICT line wins in mreview-cache, so this one decides. A finished codex exec exits 0.
+  if [ "$crc" != 0 ]; then printf '\nVERDICT: ERROR (codex did not finish: exit %s)\n' "$crc" >> "$out"; fi
   # Codex out of quota ("ERROR: You've hit your usage limit. … try again at …"): Claude reviews until it resets.
   if grep -aqiE '^ERROR: .*usage limit' "$out"; then
     note="FALLBACK-FROM-CODEX $(grep -aim1 -oE '^ERROR: .*usage limit.*' "$out" | sed 's/^ERROR: //')"; claude_review

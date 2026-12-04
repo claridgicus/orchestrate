@@ -30,7 +30,7 @@ rf=$HOME/.cache/orchestrate/review-lane.md; mkdir -p "$(dirname "$rf")"
 # review <kind>: a finished review of this commit. The answer is ~900 KB (as nf-gateway's was), so any parse that
 # copies it through a here-document or a temp file needs room in TMPDIR.
 review() {
-  { echo "REVIEWED-SHA $sha"; echo "user"; echo "prompt mentions [P1] and P0 here"; echo "codex"
+  { echo "user"; echo "prompt mentions [P1] and P0 here"; echo "codex"
     case $1 in
       p1|p1clean) echo "- [P1] the gate fails open"; echo "1. **[P1]** the marker is written anyway" ;;
       p2) echo "- [P2] a nit"; echo "No [P0] or [P1] problems." ;;
@@ -38,7 +38,7 @@ review() {
     head -c 900000 /dev/zero | tr '\0' 'x' | fold -w 100
     echo
     case $1 in clean|p1clean) echo "VERDICT: CLEAN" ;; noverdict) ;; *) echo "VERDICT: FINDINGS" ;; esac
-    echo "REVIEW-DONE"; } > "$rf"
+    echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE"; } > "$rf"   # the footer, as mreview appends it
 }
 
 # A broken toolbox: tac and mktemp that fail, and an unwritable TMPDIR (what a full /tmp looks like to bash).
@@ -61,19 +61,23 @@ review clean; check "CLEAN review → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
 review noverdict; check "no VERDICT line → ERROR" ERROR "$("$MRC" verdict "$lane")"
 review p1clean; check "a leading [P1] beats VERDICT: CLEAN → P1" P1 "$("$MRC" verdict "$lane")"
 # An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
-{ echo "REVIEWED-SHA $sha"; echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; echo "REVIEW-DONE x"; } > "$rf"
+{ echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
 check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"
 # A run that ended in a tool call: the "VERDICT" it printed last is tool output, not the reviewer's answer.
-{ echo "REVIEWED-SHA $sha"; echo "codex"; echo "Looking."; echo "exec"; echo "cat tests/x"; echo "VERDICT: CLEAN"; echo "REVIEW-DONE x"; } > "$rf"
+{ echo "codex"; echo "Looking."; echo "exec"; echo "cat tests/x"; echo "VERDICT: CLEAN"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
 check "transcript ending in a tool call → ERROR" ERROR "$("$MRC" verdict "$lane")"
 # A review cut short after its REVIEWED-SHA line (no REVIEW-DONE at the end) covers nothing.
 review clean; sed -i '$d' "$rf"
 check "review without REVIEW-DONE at the end → NONE" NONE "$("$MRC" verdict "$lane")"
 # A review that records its diff identity covers that diff only, even at the same HEAD.
-review clean; sed -i "1i REVIEWED-DIFF 0000000000000000000000000000000000000000" "$rf"
+review clean; sed -i '$i REVIEWED-DIFF 0000000000000000000000000000000000000000' "$rf"
 check "REVIEWED-DIFF of another diff, same HEAD → NONE" NONE "$("$MRC" verdict "$lane")"
-sed -i "1s/.*/REVIEWED-DIFF $("$MRC" id "$lane")/" "$rf"
+sed -i "s/^REVIEWED-DIFF 0\{40\}\$/REVIEWED-DIFF $("$MRC" id "$lane")/" "$rf"
 check "REVIEWED-DIFF of this diff → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
+# Only the footer counts: an identity quoted in the transcript (another review the reviewer read) covers nothing.
+review clean; sed -i "1i REVIEWED-DIFF $("$MRC" id "$lane")" "$rf"; sed -i '$d' "$rf"
+printf 'REVIEWED-DIFF 0000000000000000000000000000000000000000\nREVIEW-DONE x\n' >> "$rf"
+check "REVIEWED-DIFF quoted in the transcript, another in the footer → NONE" NONE "$("$MRC" verdict "$lane")"
 realawk=$(command -v awk)   # an awk that dies on the classifier's program only (the patch-id one still runs)
 printf '#!/bin/sh\ncase "$*" in *VERDICT*) exit 2 ;; esac\nexec %s "$@"\n' "$realawk" > "$bad/awk"; chmod +x "$bad/awk"
 review p2;    check "awk dies → ERROR, not P2ONLY" ERROR "$(PATH="$bad:$PATH" "$MRC" verdict "$lane" 2>/dev/null)"
@@ -94,6 +98,7 @@ chmod +x "$cb/codex"
 mr() { (PATH="$cb:$PATH" FAKE_CODEX_RC=$1 "$ROOT/bin/mreview" "$lane" >/dev/null 2>&1); "$MRC" verdict "$lane"; }
 check "mreview: codex timed out (124) over an embedded CLEAN → ERROR" ERROR "$(mr 124)"
 check "mreview: codex killed (143) → ERROR" ERROR "$(mr 143)"
+check "mreview: codex failed (exit 1) → ERROR" ERROR "$(mr 1)"
 check "mreview: codex finished → CLEAN" CLEAN "$(mr 0)"
 check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC" id "$lane")$" "$rf" && echo yes)"
 
@@ -156,6 +161,11 @@ exec 9>&-
 rm -rf "$HOME/.cache/orchestrate/ready"; review p2; mv "$T/origin.git" "$T/origin.moved"
 check "ready: fetch fails → exit 1, no marker" "1 no" "$(run_ready env) $([ -e "$marker" ] && echo yes || echo no)"
 mv "$T/origin.moved" "$T/origin.git"
+
+# land.sh: a <type>/<slug> lane lands through mtrain (its PR), never by land.sh's direct push.
+git -C "$T/code/new-funneled" worktree add -q -b feat/typed "$T/code/new-funneled-typed" origin/main 2>/dev/null
+out=$(cd "$T/code/new-funneled" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/new-funneled/land.sh" "$T/code/new-funneled-typed" 2>&1); rc=$?
+check "land.sh: a typed lane → refused" "1 yes" "$rc $(grep -q 'lands through mtrain' <<<"$out" && echo yes)"
 
 [ $fail = 0 ] && echo "all passed" || { echo "--- last ready.sh output"; cat "$T/ready.out"; }
 exit $fail

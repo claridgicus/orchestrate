@@ -120,8 +120,8 @@ else
     grep -q '^check ' "$s" || continue
     t0=$(date +%s)
     # MREMOTE_REV: the remote run ships exactly the commit being certified, whatever the caller's environment says.
-    if [ $part = remote ]; then timeout 5400 env MREMOTE_REV="$checked" MHEAVY_READY_CHECK=1 MMAC_READY=0 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1; rc=$?
-    else timeout 5400 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1; rc=$?; fi
+    if [ $part = remote ]; then timeout 5400 env MREMOTE_REV="$checked" MHEAVY_READY_CHECK=1 MMAC_READY=0 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1 7>&-; rc=$?
+    else timeout 5400 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1 7>&-; rc=$?; fi
     sed 's/^/  /' "$log/$part.out" | grep -vE '^  (── |    )' | head -40
     while IFS= read -r l || [ -n "$l" ]; do case $l in "✓ "*) ok "${l#✓ }" ;; "✗ "*) bad "${l#✗ }" ;; esac; done < "$log/$part.out"
     where=$(grep -q '^mremote: running on' "$log/$part.out" && echo "on AWS" || echo "here")

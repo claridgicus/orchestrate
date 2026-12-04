@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # land.sh <worktree>[@<sha>]…: new-funneled's landing (mtrain is manifold-only). The merge orchestrator's only way
 # to land on main. Lanes go in the order given. Each lane lands only at the sha it was approved at: <worktree>@<sha>
-# (the merge queue entry's sha), else the sha in its ready marker (~/.cache/orchestrate/ready/<slug>, mslug's fix/x → x,
-# written by ready.sh and read by mlanes; ready/<branch>, ready.sh's old path, still counts). A lane whose HEAD is
-# anything else when the train is built is dropped ("HEAD moved").
+# (the merge queue entry's sha), else the sha in its ready marker (~/.cache/orchestrate/ready/<branch>, written by
+# ready.sh). A lane whose HEAD is anything else when the train is built is dropped ("HEAD moved"). Bare-branch lanes
+# only: a <type>/<slug> lane is refused (it lands through mtrain).
 #   1. one landing at a time for this repo (flock); stop on red: if origin/main's latest finished deploy.yml run
 #      failed, only lanes whose Brainz task is tagged main-red run (mmain-red; LAND_ALLOW_ON_RED=1 overrides)
 #   2. reviews exactly as mtrain: mreview-cache ensure per lane (a lane's ready.sh verdict is reused for an
@@ -44,15 +44,17 @@ normalized=(); declare -A want=()
 for arg in "$@"; do
   wt=${arg%@*}; pin=""; [ "$wt" != "$arg" ] && pin=${arg##*@}
   top=$(git -C "$wt" rev-parse --show-toplevel) || exit 1
+  # GitHub flow (nf-prflow): a <type>/<slug> lane lands through its PR (mtrain: orchestrate/gate sign-off, squash
+  # merge), never by this script's direct push.
+  if [[ "$(git -C "$top" symbolic-ref --short -q HEAD || true)" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
+    echo "land: $arg is a <type>/<slug> lane: it lands through mtrain (its PR), not land.sh" >&2; exit 1
+  fi
   if [ -n "$pin" ]; then
     want[$top]=$(git -C "$top" rev-parse -q --verify "$pin^{commit}") || { echo "land: $arg: no commit $pin in that lane" >&2; exit 1; }
   else
     lbr=$(git -C "$top" symbolic-ref --short -q HEAD || true)
-    rd=${LAND_READY_DIR:-$HOME/.cache/orchestrate/ready}; m=""
-    if [ -n "$lbr" ]; then
-      for m in "$rd/$("$orch_bin/mslug" "$lbr")" "$rd/$lbr"; do [ -f "$m" ] && break; done
-    fi
-    want[$top]=""; [ -n "$m" ] && [ -f "$m" ] && want[$top]=$(awk '{print $1; exit}' "$m")
+    m="${LAND_READY_DIR:-$HOME/.cache/orchestrate/ready}/$lbr"
+    want[$top]=""; [ -n "$lbr" ] && [ -f "$m" ] && want[$top]=$(awk '{print $1; exit}' "$m")
   fi
   normalized+=("$top")
 done
