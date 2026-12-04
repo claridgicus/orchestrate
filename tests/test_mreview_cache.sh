@@ -7,7 +7,8 @@ set -u
 ROOT=$(readlink -f "$(dirname "$0")/..")
 MRC=${MRC:-$ROOT/bin/mreview-cache}   # MRC=<path>: test another copy (it needs mslug beside it)
 READY=$ROOT/config/new-funneled/ready.sh
-T=$(mktemp -d); trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+T=$(mktemp -d) && [ -d "$T" ] || { echo "test_mreview_cache: cannot make a temporary directory" >&2; exit 2; }
+trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 export HOME=$T GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 fail=0
 check() { # name expected actual
@@ -30,12 +31,12 @@ rf=$HOME/.cache/orchestrate/review-lane.md; mkdir -p "$(dirname "$rf")"
 review() {
   { echo "REVIEWED-SHA $sha"; echo "user"; echo "prompt mentions [P1] and P0 here"; echo "codex"
     case $1 in
-      p1) echo "- [P1] the gate fails open"; echo "1. **[P1]** the marker is written anyway" ;;
+      p1|p1clean) echo "- [P1] the gate fails open"; echo "1. **[P1]** the marker is written anyway" ;;
       p2) echo "- [P2] a nit"; echo "No [P0] or [P1] problems." ;;
     esac
     head -c 900000 /dev/zero | tr '\0' 'x' | fold -w 100
     echo
-    case $1 in clean) echo "VERDICT: CLEAN" ;; noverdict) ;; *) echo "VERDICT: FINDINGS" ;; esac
+    case $1 in clean|p1clean) echo "VERDICT: CLEAN" ;; noverdict) ;; *) echo "VERDICT: FINDINGS" ;; esac
     echo "REVIEW-DONE"; } > "$rf"
 }
 
@@ -57,15 +58,21 @@ review p2;    check "P2-only, full disk → still P2ONLY" P2ONLY "$(full "$MRC" 
 check "a follow-ups write that fails leaves no partial file" 0 "$(find "$HOME/.cache/orchestrate/followups" -type f 2>/dev/null | wc -l)"
 review clean; check "CLEAN review → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
 review noverdict; check "no VERDICT line → ERROR" ERROR "$("$MRC" verdict "$lane")"
+review p1clean; check "a leading [P1] beats VERDICT: CLEAN → P1" P1 "$("$MRC" verdict "$lane")"
+# An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
+{ echo "REVIEWED-SHA $sha"; echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; } > "$rf"
+check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"
 realawk=$(command -v awk)   # an awk that dies on the classifier's program only (the patch-id one still runs)
 printf '#!/bin/sh\ncase "$*" in *VERDICT*) exit 2 ;; esac\nexec %s "$@"\n' "$realawk" > "$bad/awk"; chmod +x "$bad/awk"
 review p2;    check "awk dies → ERROR, not P2ONLY" ERROR "$(PATH="$bad:$PATH" "$MRC" verdict "$lane" 2>/dev/null)"
 rm "$bad/awk"
-review p1; chmod 000 "$rf"
-check "unreadable review → not covered (NONE)" NONE "$("$MRC" verdict "$lane" 2>/dev/null)"
 printf '#!/bin/sh\nexit 0\n' > "$T/noop-mreview"; chmod +x "$T/noop-mreview"
-check "unreadable review → ensure says ERROR" ERROR "$(MREVIEW_BIN=$T/noop-mreview "$MRC" ensure "$lane" 2>/dev/null)"
-chmod 644 "$rf"
+if [ "$(id -u)" != 0 ]; then   # root reads a mode-000 file anyway
+  review p1; chmod 000 "$rf"
+  check "unreadable review → not covered (NONE)" NONE "$("$MRC" verdict "$lane" 2>/dev/null)"
+  check "unreadable review → ensure says ERROR" ERROR "$(MREVIEW_BIN=$T/noop-mreview "$MRC" ensure "$lane" 2>/dev/null)"
+  chmod 644 "$rf"
+else echo "skip unreadable-review checks (running as root)"; fi
 
 # ready.sh: the marker is written only for CLEAN or P2ONLY, read again right before it is written.
 ob=$T/orchbin; mkdir -p "$ob" "$T/bin"
@@ -82,7 +89,7 @@ if [ "\${MRC_FULL:-0}" = 1 ]; then PATH="$bad:\$PATH" TMPDIR=$T/fulltmp exec "$M
 exec "$MRC" "\$@"
 EOF
 chmod +x "$ob/mreview-cache" "$ob/mhygiene" "$T/bin/mheavy" "$T/checks.sh"
-marker=$HOME/.cache/orchestrate/ready/fix/lane
+marker=$HOME/.cache/orchestrate/ready/lane   # the lane slug, where mlanes reads it
 run_ready() { (cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_CHECKS=$T/checks.sh MREVIEW_BIN=$T/noop-mreview "$@" "$READY" --no-rebase >"$T/ready.out" 2>&1); echo $?; }
 
 rm -rf "$HOME/.cache/orchestrate/ready"; review p1
@@ -104,6 +111,18 @@ check "ready: ensure says CLEAN, re-check says ERROR → no marker" 1 "$(run_rea
 rm -rf "$HOME/.cache/orchestrate/ready"; review p2
 check "ready: P2-only review → exit 0" 0 "$(run_ready env)"
 check "ready: P2-only review → marker names HEAD" "$sha" "$(cut -d' ' -f1 "$marker" 2>/dev/null)"
+
+# A marker from an earlier passing run is withdrawn when a re-run fails (at the same sha), the old path's too.
+mkdir -p "$HOME/.cache/orchestrate/ready/fix"; echo "$sha origin/main x" > "$HOME/.cache/orchestrate/ready/fix/lane"
+review p1
+check "ready: re-run at the same sha, now P1 → exit 1" 1 "$(run_ready env)"
+check "ready: … → the earlier marker is withdrawn" no "$([ -e "$marker" ] && echo yes || echo no)"
+check "ready: … → the old-path marker too" no "$([ -e "$HOME/.cache/orchestrate/ready/fix/lane" ] && echo yes || echo no)"
+
+# A failed fetch stops ready.sh: the base it would check against may be stale.
+rm -rf "$HOME/.cache/orchestrate/ready"; review p2; mv "$T/origin.git" "$T/origin.moved"
+check "ready: fetch fails → exit 1, no marker" "1 no" "$(run_ready env) $([ -e "$marker" ] && echo yes || echo no)"
+mv "$T/origin.moved" "$T/origin.git"
 
 [ $fail = 0 ] && echo "all passed" || { echo "--- last ready.sh output"; cat "$T/ready.out"; }
 exit $fail

@@ -8,7 +8,7 @@
 #      land.sh never asks again for an unchanged diff
 #   5. the READY summary block for the JOB READY report, and (only with no ✗, and only when mreview-cache verdict,
 #      read again just before, is CLEAN or P2ONLY) the ready marker, written exactly
-#      as mready writes it: ~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>". The sha is the
+#      as mready writes it: ~/.cache/orchestrate/ready/<slug> (mslug: fix/x → x; withdrawn at the start of every run) = "<HEAD sha> <ref> <date -Is>". The sha is the
 #      one the gate passed on; if HEAD moved or the tree changed meanwhile, no marker is written.
 # Seams: NF_READY_NO_REVIEW=1 (skip step 4), ORCH_BIN (where mreview-cache lives), NF_CHECKS (checks.sh).
 set -uo pipefail
@@ -22,7 +22,14 @@ cd "$root" || exit 2
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 [ "$(basename "$(dirname "$common")")" = new-funneled ] || { echo "ready: not a new-funneled checkout" >&2; exit 2; }
 [ "$root" != "$(dirname "$common")" ] || { echo "ready: run it in a lane worktree, not the parent checkout" >&2; exit 2; }
-log=$(mktemp -d); results=()
+log=$(mktemp -d) && [ -d "$log" ] || { echo "ready: cannot make a temporary directory (is /tmp full?)" >&2; exit 2; }
+results=()
+# The marker is keyed on the lane slug (mslug: fix/x → ready/x), where mlanes and mwatchdog look for it. Any marker
+# from an earlier run is withdrawn now: only a run that passes everything writes one again.
+slug=$("$orch_bin/mslug" -C "$root") && [ -n "$slug" ] || { echo "ready: no lane slug for this checkout" >&2; exit 2; }
+marker="$HOME/.cache/orchestrate/ready/$slug"
+legacy="$HOME/.cache/orchestrate/ready/$(git symbolic-ref --short -q HEAD || echo "$slug")"   # ready.sh's old path
+rm -f "$marker" "$legacy" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
 step() { echo; echo "── ready: $*"; }
 ok() { results+=("✓ $*"); }
 bad() { results+=("✗ $*"); }
@@ -34,7 +41,7 @@ if ! "$orch_bin/mhygiene" clean "$root"; then
 fi
 
 step "2/5 rebase onto $onto"
-git fetch -q origin 2>/dev/null || true
+git fetch -q origin 2>"$log/fetch" || { echo "ready: git fetch origin failed, so $onto may be stale:" >&2; cat "$log/fetch" >&2; exit 1; }
 if [ $rebase = 1 ] && ! git rebase "$onto" >"$log/rebase" 2>&1; then
   echo "ready: rebase onto $onto stopped on conflicts in:" >&2
   git diff --name-only --diff-filter=U >&2
@@ -58,10 +65,12 @@ fi
 step "4/5 Codex review of this branch's diff"
 if [ "${NF_READY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (NF_READY_NO_REVIEW=1; the landing reviews)"
 elif printf '%s\n' "${results[@]}" | grep -q '^✗'; then bad "review: not run until the checks above pass"
-elif [ -z "$(git diff --name-only "$(git merge-base HEAD origin/main)" HEAD)" ]; then ok "review: no diff against origin/main"
+elif ! rmb=$(git merge-base HEAD "$onto") || ! rdiff=$(git diff --name-only "$rmb" HEAD); then bad "review: no diff against $onto could be taken"
+elif [ -z "$rdiff" ]; then ok "review: no diff against $onto"
 else
   echo "  (Codex, up to 30 min; a cached verdict for this diff is reused)"
-  rv=$("$orch_bin/mreview-cache" ensure "$root"); rf=$("$orch_bin/mreview-cache" file "$root")
+  # The review and its cache key are against the base the lane was rebased onto (MREVIEW_BASE), as mready's are.
+  rv=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" ensure "$root"); rf=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" file "$root")
   case "$rv" in
     CLEAN) ok "review: CLEAN ($rf)" ;;
     P2ONLY) ok "review: P2 or lower only — lands; follow-ups in ~/.cache/orchestrate/followups/ ($rf)" ;;
@@ -83,11 +92,9 @@ if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$orch_bin/mhygiene" clean "$root"
 fi
 # The review gate fails closed (2026-12-04: a parse that died on a full /tmp printed "P2 or lower only — lands"
 # over three real P1s). Re-read the cached verdict for exactly this commit; only CLEAN or P2ONLY writes a marker.
-if [ "${NF_READY_NO_REVIEW:-0}" != 1 ] && [ -n "$(git diff --name-only "$(git merge-base HEAD origin/main)" HEAD)" ]; then
-  rv2=$("$orch_bin/mreview-cache" verdict "$root")
+if [ "${NF_READY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
+  rv2=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" verdict "$root")
   [[ "$rv2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "ready: NOT ready — the review verdict for ${sha:0:7} reads ${rv2:-nothing} on re-check (only CLEAN or P2ONLY lands); re-run ready.sh --no-rebase." >&2; exit 1; }
 fi
-branch=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
-marker="$HOME/.cache/orchestrate/ready/$branch"
 mkdir -p "$(dirname "$marker")" && echo "$sha $onto $(date -Is)" > "$marker" || { echo "ready: could not write the ready marker $marker" >&2; exit 1; }
 echo "ready: ready. Report JOB READY with this block. Do not push."

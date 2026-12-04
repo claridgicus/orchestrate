@@ -64,6 +64,16 @@ fi
 if [ "$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)" != "$branch0" ]; then
   echo "mready: the checkout moved off $branch0 during the fetch; re-run mready" >&2; exit 1
 fi
+# GitHub flow: the lane's pushed tip, read before the rebase. A tip we don't have (another push to this branch) stops
+# here; otherwise it is the explicit lease for the push below, so a push that lands meanwhile is never overwritten.
+lease=""
+if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
+  git fetch -q origin "refs/heads/$branch0:refs/remotes/origin/$branch0" 2>/dev/null || true   # absent until first push
+  lease=$(git rev-parse -q --verify "refs/remotes/origin/$branch0^{commit}" || true)
+  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" HEAD; then
+    echo "mready: origin/$branch0 (${lease:0:9}) has commits this checkout doesn't; bring them in (git pull --rebase) and re-run" >&2; exit 1
+  fi
+fi
 if [ $rebase = 1 ]; then
   for op in rebase-merge rebase-apply; do
     [ -e "$(git rev-parse --git-path "$op")" ] && { echo "mready: a $op started meanwhile; finish or abort it yourself first" >&2; exit 1; }
@@ -140,7 +150,7 @@ gf_bin="$orch_bin/mgitflow"
 if [ -x "$gf_bin" ]; then
   gb=$(git symbolic-ref --short -q HEAD)
   if [[ "$gb" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
-    git push -q --force-with-lease -u origin "HEAD:refs/heads/$gb" >"$log/push" 2>&1 || bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"
+    git push -q --force-with-lease="refs/heads/$gb:$lease" -u origin "HEAD:refs/heads/$gb" >"$log/push" 2>&1 || bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"
   fi
   while IFS= read -r l; do
     case "$l" in "✓ "*|"· "*) ok "git: ${l#* }" ;; "✗ "*) bad "git: ${l#* }" ;; "⚠ "*) results+=("⚠ git: ${l#* }") ;; esac

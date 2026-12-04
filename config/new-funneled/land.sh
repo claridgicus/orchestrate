@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # land.sh <worktree>[@<sha>]…: new-funneled's landing (mtrain is manifold-only). The merge orchestrator's only way
 # to land on main. Lanes go in the order given. Each lane lands only at the sha it was approved at: <worktree>@<sha>
-# (the merge queue entry's sha), else the sha in its ready marker (~/.cache/orchestrate/ready/<branch>, written by
-# ready.sh). A lane whose HEAD is anything else when the train is built is dropped ("HEAD moved").
+# (the merge queue entry's sha), else the sha in its ready marker (~/.cache/orchestrate/ready/<slug>, mslug's fix/x → x,
+# written by ready.sh and read by mlanes; ready/<branch>, ready.sh's old path, still counts). A lane whose HEAD is
+# anything else when the train is built is dropped ("HEAD moved").
 #   1. one landing at a time for this repo (flock); stop on red: if origin/main's latest finished deploy.yml run
 #      failed, only lanes whose Brainz task is tagged main-red run (mmain-red; LAND_ALLOW_ON_RED=1 overrides)
 #   2. reviews exactly as mtrain: mreview-cache ensure per lane (a lane's ready.sh verdict is reused for an
@@ -44,8 +45,11 @@ for arg in "$@"; do
     want[$top]=$(git -C "$top" rev-parse -q --verify "$pin^{commit}") || { echo "land: $arg: no commit $pin in that lane" >&2; exit 1; }
   else
     lbr=$(git -C "$top" symbolic-ref --short -q HEAD || true)
-    m="${LAND_READY_DIR:-$HOME/.cache/orchestrate/ready}/$lbr"
-    want[$top]=""; [ -n "$lbr" ] && [ -f "$m" ] && want[$top]=$(awk '{print $1; exit}' "$m")
+    rd=${LAND_READY_DIR:-$HOME/.cache/orchestrate/ready}; m=""
+    if [ -n "$lbr" ]; then
+      for m in "$rd/$("$orch_bin/mslug" "$lbr")" "$rd/$lbr"; do [ -f "$m" ] && break; done
+    fi
+    want[$top]=""; [ -n "$m" ] && [ -f "$m" ] && want[$top]=$(awk '{print $1; exit}' "$m")
   fi
   normalized+=("$top")
 done
