@@ -20,10 +20,13 @@ base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/d
 # Each run writes its own private file and publishes it whole (rename) only once its footer is complete: nobody ever
 # reads a review in progress (its tail can be another review it printed) or two runs' lines mixed in one file.
 final="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$final")"
-out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
-# The earlier published review is withdrawn now: if this run dies before it publishes (a full disk while the footer
-# is written), no verdict is left to reuse (NONE blocks) rather than an older CLEAN this run may have overturned.
+# One review of a lane at a time (a per-lane lock held to the publish): runs publish in the order they started, so an
+# older run never replaces a newer run's verdict.
+exec 9>"$final.lock" && flock 9 || { echo "mreview: could not take the review lock $final.lock" >&2; exit 1; }
+# The earlier published review is withdrawn first, before anything that can fail (mktemp on a full disk): if this run
+# dies before it publishes, no verdict is left to reuse (NONE blocks) rather than an older CLEAN it may overturn.
 rm -f "$final" || { echo "mreview: could not withdraw the earlier review $final" >&2; exit 1; }
+out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
 publish() { mv -f "$out" "$final"; echo "$final"; }
 focus=${*:-}
 rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."

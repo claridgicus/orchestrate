@@ -107,9 +107,13 @@ if [ $rebase = 1 ]; then
     echo "Rebase by hand keeping both sides' behaviour, commit, then: mready --onto $onto --no-rebase" >&2
     exit 1
   fi
+  rebased=$(git rev-parse "refs/heads/$branch0")   # what the rebase made of the checked tip: the only commit to push
 fi
 base=$(git merge-base HEAD "$onto") || { echo "mready: no merge-base with $onto" >&2; exit 2; }
 checked=$(git rev-parse HEAD)
+if [ $rebase = 1 ] && [ "$checked" != "${rebased:-}" ]; then
+  echo "mready: $branch0 moved right after the rebase (rebased ${rebased:0:9}, now ${checked:0:9}); re-run mready" >&2; exit 1
+fi
 moves() { git reflog show --format=%H HEAD 2>/dev/null | wc -l; }
 moves0=$(moves)
 if [ $rebase = 1 ]; then ok "on $onto ($(git rev-list --count "$base"..HEAD) commit(s) ahead)"
