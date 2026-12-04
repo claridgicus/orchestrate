@@ -80,7 +80,7 @@ phone() {
     if [ "$r" = relay ]; then t=$role; else t=$(pane_of "$r" "$role"); fi
     [ -n "$t" ] || { why+="$r/$role none; "; continue; }
     st=$(status_of "$t"); st=${st:-gone}
-    if nudge "$t" "$st" "watchdog: phone alert for James. Call PushNotification with exactly this message, then end your turn without doing anything else: $msg"; then
+    if tell "${r#relay}" "$role" "$t" "$st" "watchdog: phone alert for James. Call PushNotification with exactly this message, then end your turn without doing anything else: $msg"; then
       [ "$dry" = 1 ] && return 0
       { grep -v "^$key " "$f"; echo "$key $now"; } > "$f.tmp" && mv "$f.tmp" "$f"
       printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "relayed via $r/$role $t" >> "$state/$repo.log"
@@ -93,6 +93,14 @@ phone() {
   return 0
 }
 event() { [ "$dry" = 1 ] && { echo "EVENT $*"; return; }; "$mevent" send "$@"; }
+tell() { # tell <repo> <name> <pane> <status> <text>: by Claude Code's message bus when <name>'s inbox is running (minbox:
+  # delivered at the session's next tool round, never typed), else typed into the pane (nudge). James 2026-12-04.
+  if [ -n "$1" ] && [ -n "$2" ] && "$(tool minbox)" live "$1" "$2" 2>/dev/null; then
+    [ "$dry" = 1 ] && { echo "TELL $1/$2: $5"; return 0; }
+    "$mevent" send "$1" watchdog "$2" NOTE "$5" >/dev/null 2>&1 && return 0
+  fi
+  nudge "$3" "$4" "$5"
+}
 nudge() { # nudge <pane> <status> <text>: only into a pane that can take text right now
   local t=$1 st=$2 text=$3
   nudge_why=""
@@ -170,6 +178,7 @@ check_role() { # check_role <repo> <role>: unread events and a blocked pane
     return 0
   fi
   # unread: events no watch delivered
+  "$(tool minbox)" live "$repo" "$role" 2>/dev/null && return 0   # its inbox is running: the events are on their way
   unread=$("$mevent" unread "$repo" "$role" 2>/dev/null || true)
   [ -n "$unread" ] || return 0
   oldest=$(epoch "$(head -1 <<<"$unread" | cut -d' ' -f1)")
@@ -177,7 +186,7 @@ check_role() { # check_role <repo> <role>: unread events and a blocked pane
   n=$(grep -c . <<<"$unread"); kinds=$(awk '{print $4}' <<<"$unread" | sort | uniq -c | awk '{printf "%s%s×%s", s, $2, $1; s=", "}')
   local msg="$role's event watch has lapsed: $n event(s) unread, oldest $(ago $((now - oldest))) ago ($kinds)."
   alert "$repo" "unread-$role" "$msg" || return 0
-  nudge "$t" "$st" "watchdog: $msg Re-arm \`mevent watch $repo $role\` under Monitor now (it replays what you missed) and act on them." || true
+  nudge "$t" "$st" "watchdog: $msg Your inbox isn't running: start \`minbox $repo $role\` with the Bash tool in the background now (it replays what you missed), then act on them." || true
 }
 
 check_approvals() { # check_approvals <repo>: approval requests waiting on James (James 2026-12-02: they sat for
@@ -193,7 +202,7 @@ check_approvals() { # check_approvals <repo>: approval requests waiting on James
   msg="$repo: $n approval request(s) waiting on James: $list. mapprovals $repo lists them."
   alert "$repo" "approval" "$msg" || return 0
   t=$(pane_of "$repo" orch); st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
-  if [ -n "$t" ] && nudge "$t" "$st" "watchdog: $msg Put each to James now as a poll (Asking the user), and call PushNotification with one line naming them."; then
+  if [ -n "$t" ] && tell "$repo" orch "$t" "$st" "watchdog: $msg Put each to James now as a poll (Asking the user), and call PushNotification with one line naming them."; then
     return 0
   fi
   phone "$repo" "approval" merge "$msg"
@@ -247,7 +256,7 @@ resolve_by_orch() { # resolve_by_orch <repo> <what is wrong> <its terminal> <res
   local repo=$1 what=$2 t=$3 fix=$4 o ost
   o=$(pane_of "$repo" orch); [ -n "$o" ] || return 1
   ost=$(status_of "$o"); ost=${ost:-gone}
-  nudge "$o" "$ost" "watchdog: $repo: $what. This is yours to resolve, not to relay: read its screen (\`mpane read $t 80\`), work out why it's stuck, and deal with it. A question you can answer from the briefs, the task or a Brainz decision: answer it in its pane (\`mpane send $t \"…\"\`). An API error or a broken session: \`$fix\`. A permission prompt or a menu: answer it if it's within the rules, else treat it as a question for James. Only what genuinely needs James goes to him: a poll, plus PushNotification. Then send one line to the bus saying what was wrong and what you did (\`mevent send $repo orch all NOTE \"…\"\`)."
+  tell "$repo" orch "$o" "$ost" "watchdog: $repo: $what. This is yours to resolve, not to relay: read its screen (\`mpane read $t 80\`), work out why it's stuck, and deal with it. A question you can answer from the briefs, the task or a Brainz decision: answer it in its pane (\`mpane send $t \"…\"\`). An API error or a broken session: \`$fix\`. A permission prompt or a menu: answer it if it's within the rules, else treat it as a question for James. Only what genuinely needs James goes to him: a poll, plus PushNotification. Then send one line to the bus saying what was wrong and what you did (\`mevent send $repo orch all NOTE \"…\"\`)."
 }
 
 check_leads() { # check_leads <repo>: a lane manager stuck (blocked on a prompt, or dead) for MWATCHDOG_BLOCKED_MIN goes to orch
@@ -297,7 +306,7 @@ check_queue() { # check_queue <repo>
   alert "$repo" "queue" "$msg" || return 0
   local t st; t=$(pane_of "$repo" merge); st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
   event "$repo" watchdog orch STALE "$msg merge pane ${t:-unknown} is $st."
-  nudge "$t" "$st" "watchdog: $msg Run \`mqueue ls $repo\` and start the next batch (merge-prompt.md › Building a batch); re-arm your watches." || true
+  tell "$repo" merge "$t" "$st" "watchdog: $msg Run \`mqueue ls $repo\` and start the next batch (merge-prompt.md › Building a batch); re-arm your watches." || true
 }
 
 repos=("$@")
