@@ -77,6 +77,9 @@ write_followups() { # <review file> <out> <branch> <id> <sha>
 verdict() { # <wt>
   local wt=$1 f id sha br v
   f=$(review_file "$wt"); [ -f "$f" ] || { echo NONE; return; }
+  # mreview writes REVIEW-DONE last, after REVIEWED-SHA/-DIFF: a file without it at the end is a review still
+  # running, or one cut short (a full disk) between those lines, and covers nothing.
+  tail -n 1 "$f" 2>/dev/null | grep -qE '^REVIEW-DONE( |$)' || { echo NONE; return; }
   id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
   # Cover by identity. A review that records one covers that diff only (the same HEAD against another base is
   # another diff); a review from before identities were recorded still covers its exact commit.

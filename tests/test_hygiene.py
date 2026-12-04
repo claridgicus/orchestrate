@@ -42,7 +42,7 @@ class HygieneTest(unittest.TestCase):
 mkdir -p "$HOME/.cache/orchestrate"
 branch=$(git -C "$1" branch --show-current)
 sha=$(git -C "$1" rev-parse HEAD)
-printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\n' "$sha" > "$HOME/.cache/orchestrate/review-$branch.md"
+printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\nREVIEW-DONE now\n' "$sha" > "$HOME/.cache/orchestrate/review-$branch.md"
 ''')
         self.call('git', 'init', '--bare', str(self.remote))
         self.call('git', 'init', '-b', 'main', str(self.repo))
@@ -305,7 +305,7 @@ printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\n' "$sha" > "$HOME/.cache/orchestrate/re
         self.script('mreview', '''#!/bin/sh
 mkdir -p "$HOME/.cache/orchestrate"
 sha=$(git -C "$1" rev-parse HEAD)
-printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\n' "$sha" > "$HOME/.cache/orchestrate/review-feature.md"
+printf 'VERDICT: CLEAN\nREVIEWED-SHA %s\nREVIEW-DONE now\n' "$sha" > "$HOME/.cache/orchestrate/review-feature.md"
 git -C "$1" commit --allow-empty -m 'changed during review' >/dev/null
 ''')
         self.call(BIN / 'mtrain', wt, ok=False)
