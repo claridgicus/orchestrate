@@ -22,17 +22,18 @@ cd "$root" || exit 2
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 [ "$(basename "$(dirname "$common")")" = new-funneled ] || { echo "ready: not a new-funneled checkout" >&2; exit 2; }
 [ "$root" != "$(dirname "$common")" ] || { echo "ready: run it in a lane worktree, not the parent checkout" >&2; exit 2; }
-log=$(mktemp -d) && [ -d "$log" ] || { echo "ready: cannot make a temporary directory (is /tmp full?)" >&2; exit 2; }
-results=()
 # The marker is keyed on the lane slug (mslug: fix/x → ready/x), where mlanes and mwatchdog look for it. Any marker
 # from an earlier run is withdrawn now: only a run that passes everything writes one again.
 slug=$("$orch_bin/mslug" -C "$root") && [ -n "$slug" ] || { echo "ready: no lane slug for this checkout" >&2; exit 2; }
 marker="$HOME/.cache/orchestrate/ready/$slug"
 legacy="$HOME/.cache/orchestrate/ready/$(git symbolic-ref --short -q HEAD || echo "$slug")"   # ready.sh's old path
 rm -f "$marker" "$legacy" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
+log=$(mktemp -d) && [ -d "$log" ] || { echo "ready: cannot make a temporary directory (is /tmp full?)" >&2; exit 2; }
+# A ✗ is counted as it is recorded (failed), not grepped back out of the list (a grep -q in a pipe can lose).
+results=(); failed=0
 step() { echo; echo "── ready: $*"; }
 ok() { results+=("✓ $*"); }
-bad() { results+=("✗ $*"); }
+bad() { results+=("✗ $*"); failed=1; }
 
 step "1/5 clean tree"
 if ! "$orch_bin/mhygiene" clean "$root"; then
@@ -64,7 +65,7 @@ fi
 
 step "4/5 Codex review of this branch's diff"
 if [ "${NF_READY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (NF_READY_NO_REVIEW=1; the landing reviews)"
-elif printf '%s\n' "${results[@]}" | grep -q '^✗'; then bad "review: not run until the checks above pass"
+elif [ $failed = 1 ]; then bad "review: not run until the checks above pass"
 elif ! rmb=$(git merge-base HEAD "$onto") || ! rdiff=$(git diff --name-only "$rmb" HEAD); then bad "review: no diff against $onto could be taken"
 elif [ -z "$rdiff" ]; then ok "review: no diff against $onto"
 else
@@ -84,7 +85,7 @@ step "5/5 summary"
 echo "READY CHECK ${sha:0:7} onto $onto"
 printf '  %s\n' "${results[@]}"
 echo "  logs: $log"
-if printf '%s\n' "${results[@]}" | grep -q '^✗'; then echo "ready: NOT ready — fix the ✗ items and re-run (ready.sh --onto $onto --no-rebase)."; exit 1; fi
+if [ $failed = 1 ]; then echo "ready: NOT ready — fix the ✗ items and re-run (ready.sh --onto $onto --no-rebase)."; exit 1; fi
 # The orchestrator's watcher reads this marker, never the pane text: a lane is ready exactly when the marker's
 # SHA is the branch's current HEAD. Same path and format as mready's, written only for the sha that was checked.
 if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$orch_bin/mhygiene" clean "$root" 2>/dev/null; then

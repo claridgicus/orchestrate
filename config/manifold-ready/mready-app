@@ -39,10 +39,11 @@ orch_bin_for() {
 orch_bin=$(orch_bin_for "$root")
 [ -x "$orch_bin/mchecks" ] || { echo "mready: $orch_bin/mchecks missing (the orchestrate tools)" >&2; exit 2; }
 log=$(mktemp -d) && [ -d "$log" ] || { echo "mready: cannot make a temporary directory" >&2; exit 2; }
-results=()
+# A ✗ is counted as it is recorded (failed), not grepped back out of the list (a grep -q in a pipe can lose).
+results=(); failed=0
 step() { echo; echo "── mready ($repo): $*"; }
 ok() { results+=("✓ $*"); }
-bad() { results+=("✗ $*"); }
+bad() { results+=("✗ $*"); failed=1; }
 clean() { local s; s=$(git status --porcelain --untracked-files=all) || return 2; [ -z "$s" ]; }
 
 step "1/5 clean tree"
@@ -70,7 +71,9 @@ lease=""
 if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
   git fetch -q origin "refs/heads/$branch0:refs/remotes/origin/$branch0" 2>/dev/null || true   # absent until first push
   lease=$(git rev-parse -q --verify "refs/remotes/origin/$branch0^{commit}" || true)
-  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" HEAD; then
+  # A rebased copy (mready's own, or one done by hand before --no-rebase) is fine: each pushed commit has an
+  # equivalent here. A pushed commit with none is someone else's work.
+  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" HEAD && git cherry HEAD "$lease" | grep -q '^+'; then
     echo "mready: origin/$branch0 (${lease:0:9}) has commits this checkout doesn't; bring them in (git pull --rebase) and re-run" >&2; exit 1
   fi
 fi
@@ -127,7 +130,7 @@ fi
 
 step "4/5 review of this branch's diff"
 if [ "${MREADY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (MREADY_NO_REVIEW=1; the train reviews)"
-elif printf '%s\n' "${results[@]}" | grep -q '^✗'; then bad "review: not run until the checks above pass"
+elif [ $failed = 1 ]; then bad "review: not run until the checks above pass"
 elif ! rmb=$(git merge-base HEAD "$onto" 2>/dev/null) || ! rdiff=$(git diff --name-only "$rmb" HEAD); then bad "review: no diff against $onto could be taken"
 elif [ -z "$rdiff" ]; then ok "review: no diff against $onto"
 else
@@ -150,7 +153,11 @@ gf_bin="$orch_bin/mgitflow"
 if [ -x "$gf_bin" ]; then
   gb=$(git symbolic-ref --short -q HEAD)
   if [[ "$gb" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
-    git push -q --force-with-lease="refs/heads/$gb:$lease" -u origin "HEAD:refs/heads/$gb" >"$log/push" 2>&1 || bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"
+    # Only the commit the checks ran on, on the branch they ran on: a checkout that moved meanwhile is not pushed.
+    if [ "$gb" != "$branch0" ] || [ "$(git rev-parse HEAD)" != "$checked" ]; then bad "git: not pushed: the checkout moved during the checks (checked ${checked:0:9}); re-run mready"
+    elif git push -q --force-with-lease="refs/heads/$branch0:$lease" origin "$checked:refs/heads/$branch0" >"$log/push" 2>&1; then
+      git branch -q --set-upstream-to="origin/$branch0" "$branch0" 2>/dev/null || true
+    else bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"; fi
   fi
   while IFS= read -r l; do
     case "$l" in "✓ "*|"· "*) ok "git: ${l#* }" ;; "✗ "*) bad "git: ${l#* }" ;; "⚠ "*) results+=("⚠ git: ${l#* }") ;; esac
@@ -161,7 +168,7 @@ step "5/5 summary"
 echo "READY CHECK $(git rev-parse --short HEAD) onto $onto ($repo)"
 printf '  %s\n' "${results[@]}"
 echo "  logs: $log"
-if printf '%s\n' "${results[@]}" | grep -q '^✗'; then echo "mready: NOT ready — fix the ✗ items and re-run (mready --onto $onto --no-rebase)."; exit 1; fi
+if [ $failed = 1 ]; then echo "mready: NOT ready — fix the ✗ items and re-run (mready --onto $onto --no-rebase)."; exit 1; fi
 if [ "$(git rev-parse HEAD)" != "$checked" ] || [ "$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)" != "$branch0" ] || ! clean \
    || [ "$(moves)" != "$moves0" ]; then
   echo "mready: HEAD, the branch or the working tree changed during the checks (checked ${checked:0:9}); re-run mready." >&2
