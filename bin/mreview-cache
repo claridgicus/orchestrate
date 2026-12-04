@@ -92,7 +92,9 @@ verdict() { # <wt>
   id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
   # Cover by identity. A review that records one covers that diff only (the same HEAD against another base is
   # another diff); a review from before identities were recorded still covers its exact commit.
-  if printf '%s\n' "$foot" | grep -aq '^REVIEWED-DIFF '; then printf '%s\n' "$foot" | grep -aqx "REVIEWED-DIFF $id" || { echo NONE; return; }
+  local r; printf '%s\n' "$foot" | grep -aq '^REVIEWED-DIFF '; r=$?
+  if [ $r = 0 ]; then printf '%s\n' "$foot" | grep -aqx "REVIEWED-DIFF $id" || { echo NONE; return; }
+  elif [ $r != 1 ]; then echo NONE; return   # a failed read is not "no identity recorded"
   elif ! printf '%s\n' "$foot" | grep -aqx "REVIEWED-SHA $sha"; then echo NONE; return; fi
   v=$(printf '%s\n' "$snap" | classify)
   if [ "$v" = P2ONLY ]; then
