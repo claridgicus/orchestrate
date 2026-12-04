@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# ready.sh [--onto <ref>] [--no-rebase]: take a new-funneled lane to JOB READY (mready is manifold-only).
+#   1. refuse a dirty tree, untracked files included, or an unfinished Git operation (mhygiene clean: the same
+#      test land.sh applies, so a ready lane is never dropped as dirty); commit first, never stash
+#   2. fetch, rebase onto <ref> (default origin/main); stops on conflict and lists the files
+#   3. the gate (checks.sh: bun install, bun run check, cfn-lint, actionlint) through mheavy, in the foreground
+#   4. the Codex review of the diff (mreview-cache ensure): a P1 blocks; CLEAN or P2-only sticks to the diff, so
+#      land.sh never asks again for an unchanged diff
+#   5. the READY summary block for the JOB READY report, and (only with no ✗) the ready marker, written exactly
+#      as mready writes it: ~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>". The sha is the
+#      one the gate passed on; if HEAD moved or the tree changed meanwhile, no marker is written.
+# Seams: NF_READY_NO_REVIEW=1 (skip step 4), ORCH_BIN (where mreview-cache lives), NF_CHECKS (checks.sh).
+set -uo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+orch_bin=${ORCH_BIN:-$HOME/.claude/skills/orchestrate/bin}
+checks=${NF_CHECKS:-$here/checks.sh}
+onto=origin/main; rebase=1
+while [ $# -gt 0 ]; do case $1 in --onto) onto=$2; shift 2;; --no-rebase) rebase=0; shift;; *) echo "ready: unknown $1" >&2; exit 2;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 2
+cd "$root" || exit 2
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+[ "$(basename "$(dirname "$common")")" = new-funneled ] || { echo "ready: not a new-funneled checkout" >&2; exit 2; }
+[ "$root" != "$(dirname "$common")" ] || { echo "ready: run it in a lane worktree, not the parent checkout" >&2; exit 2; }
+log=$(mktemp -d); results=()
+step() { echo; echo "── ready: $*"; }
+ok() { results+=("✓ $*"); }
+bad() { results+=("✗ $*"); }
+
+step "1/5 clean tree"
+if ! "$orch_bin/mhygiene" clean "$root"; then
+  git status --short
+  echo "ready: commit your work first (untracked files too: commit, delete or .gitignore them). Never git stash." >&2; exit 1
+fi
+
+step "2/5 rebase onto $onto"
+git fetch -q origin 2>/dev/null || true
+if [ $rebase = 1 ] && ! git rebase "$onto" >"$log/rebase" 2>&1; then
+  echo "ready: rebase onto $onto stopped on conflicts in:" >&2
+  git diff --name-only --diff-filter=U >&2
+  echo "Resolve them keeping both sides' behaviour, git add, git rebase --continue, then: ready.sh --onto $onto --no-rebase" >&2
+  exit 1
+fi
+sha=$(git rev-parse HEAD)   # what every check below vouches for
+base=$(git merge-base HEAD "$onto")
+ok "on $onto ($(git rev-list --count "$base"..HEAD) commit(s) ahead)"
+
+step "3/5 gate: bun run check, cfn-lint, actionlint"
+MHOST=0 MREMOTE=0 mheavy timeout 1800 "$checks" "$root" >"$log/checks" 2>&1; rc=$?
+sed -n '/^checks summary/,$p' "$log/checks" | sed 's/^/  /'
+if [ $rc = 0 ] && grep -qx "nf-gate: all checks passed ($sha)" "$log/checks"; then ok "gate: bun run check, cfn-lint, actionlint"
+else
+  bad "gate (exit $rc; log $log/checks)"
+  grep -E '\(fail\)|error TS|error:|^E[0-9]{4}|\.ya?ml:[0-9]+:[0-9]+:|^[^ ]+\.[a-z]+(:[0-9]+:[0-9]+)? [a-zA-Z/]+ ━|✗' "$log/checks" | grep -v '^  ✗' | head -30 | sed 's/^/    /'
+  [ $rc = 124 ] && echo "  (timed out after 1800s)"
+fi
+
+step "4/5 Codex review of this branch's diff"
+if [ "${NF_READY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (NF_READY_NO_REVIEW=1; the landing reviews)"
+elif printf '%s\n' "${results[@]}" | grep -q '^✗'; then bad "review: not run until the checks above pass"
+elif [ -z "$(git diff --name-only "$(git merge-base HEAD origin/main)" HEAD)" ]; then ok "review: no diff against origin/main"
+else
+  echo "  (Codex, up to 30 min; a cached verdict for this diff is reused)"
+  rv=$("$orch_bin/mreview-cache" ensure "$root"); rf=$("$orch_bin/mreview-cache" file "$root")
+  case "$rv" in
+    CLEAN) ok "review: CLEAN ($rf)" ;;
+    P2ONLY) ok "review: P2 or lower only — lands; follow-ups in ~/.cache/orchestrate/followups/ ($rf)" ;;
+    P1) bad "review: P1 finding(s) — fix them, commit, re-run ready.sh ($rf)"
+        tac "$rf" | awk '/^codex$/{exit} {print}' | tac | grep -vE '^(VERDICT|REVIEWED-|REVIEW-DONE)' | head -60 ;;
+    *) bad "review: did not finish ($rv; $rf) — re-run ready.sh --no-rebase" ;;
+  esac
+fi
+
+step "5/5 summary"
+echo "READY CHECK ${sha:0:7} onto $onto"
+printf '  %s\n' "${results[@]}"
+echo "  logs: $log"
+if printf '%s\n' "${results[@]}" | grep -q '^✗'; then echo "ready: NOT ready — fix the ✗ items and re-run (ready.sh --onto $onto --no-rebase)."; exit 1; fi
+# The orchestrator's watcher reads this marker, never the pane text: a lane is ready exactly when the marker's
+# SHA is the branch's current HEAD. Same path and format as mready's, written only for the sha that was checked.
+if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$orch_bin/mhygiene" clean "$root" 2>/dev/null; then
+  echo "ready: NOT ready — HEAD or the tree changed while the checks ran (checked ${sha:0:7}, now $(git rev-parse --short HEAD)); re-run ready.sh --no-rebase." >&2; exit 1
+fi
+branch=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
+marker="$HOME/.cache/orchestrate/ready/$branch"
+mkdir -p "$(dirname "$marker")" && echo "$sha $onto $(date -Is)" > "$marker" || { echo "ready: could not write the ready marker $marker" >&2; exit 1; }
+echo "ready: ready. Report JOB READY with this block. Do not push."
