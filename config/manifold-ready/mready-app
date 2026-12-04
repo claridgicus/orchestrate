@@ -79,6 +79,11 @@ if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|reve
     echo "mready: origin/$branch0 (${lease:0:9}) has commits this checkout doesn't. If someone else pushed them, bring them in (git pull --rebase). If it is only your own earlier push that you rebased by hand, check git range-diff $lease...HEAD, then git push --force-with-lease=$branch0:$lease origin $branch0, and re-run." >&2; exit 1
   fi
 fi
+# A lane's history is linear (mgitflow check rejects merge commits): refuse one here, before a rebase could flatten
+# it (dropping a conflict resolution recorded only in the merge) and the push below publish that.
+if mrg=$(git rev-list --merges "$onto..HEAD" 2>/dev/null) && [ -n "$mrg" ]; then
+  echo "mready: $branch0 has merge commit(s) ($(head -c 9 <<<"$mrg")…) over $onto; rebase them out yourself (keeping their resolutions), then re-run" >&2; exit 1
+fi
 if [ $rebase = 1 ]; then
   for op in rebase-merge rebase-apply; do
     [ -e "$(git rev-parse --git-path "$op")" ] && { echo "mready: a $op started meanwhile; finish or abort it yourself first" >&2; exit 1; }

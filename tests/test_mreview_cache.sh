@@ -173,10 +173,14 @@ check "land.sh: a detached lane, even pinned → refused" "1 yes" "$rc $(grep -q
 git -C "$lane" checkout -q lane
 
 # ready.sh: a typed lane that fails its preflight withdraws the marker mready-app wrote for it.
-tl=$T/code/new-funneled-typed; mkdir -p "$HOME/.cache/orchestrate/ready"; echo "x origin/main y" > "$HOME/.cache/orchestrate/ready/typed"
+tl=$T/code/new-funneled-typed; mkdir -p "$HOME/.cache/orchestrate/ready"; tm=$HOME/.cache/orchestrate/ready/typed
 touch "$tl/stray"
+echo "$(git -C "$tl" rev-parse HEAD) origin/main y" > "$tm"
 (cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
-check "ready: typed lane, dirty → its earlier marker is withdrawn" no "$([ -e "$HOME/.cache/orchestrate/ready/typed" ] && echo yes || echo no)"
+check "ready: typed lane, dirty → its earlier marker is withdrawn" no "$([ -e "$tm" ] && echo yes || echo no)"
+echo "1111111111111111111111111111111111111111 origin/main y" > "$tm"   # another repo's lane with the same slug
+(cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
+check "ready: … → another repo's marker with that slug is left alone" yes "$([ -e "$tm" ] && echo yes || echo no)"
 rm -f "$tl/stray"
 
 [ $fail = 0 ] && echo "all passed" || { echo "--- last ready.sh output"; cat "$T/ready.out"; }

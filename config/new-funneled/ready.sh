@@ -34,6 +34,10 @@ typed='^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/[^/]+$'  
 if [[ "$lane_branch" == */* ]] && ! [[ "$lane_branch" =~ $typed ]]; then
   echo "ready: $lane_branch is not <type>/<slug> with a slash-free slug (types: feat fix docs chore refactor test ci perf build style revert): rename the branch" >&2; exit 2
 fi
+# A typed lane's marker (ready/<slug>, mready-app's) is withdrawn only when it names a commit of this repo: slugs
+# are not per repo, and another repo's lane may own that marker.
+withdraw_typed() { local m o; m="$HOME/.cache/orchestrate/ready/$("$orch_bin/mslug" "$lane_branch")"
+  o=$(awk '{print $1; exit}' "$m" 2>/dev/null) && [ -n "$o" ] && git cat-file -e "$o^{commit}" 2>/dev/null && rm -f "$m"; return 0; }
 # After the checkout guards above: only a new-funneled lane worktree is handed over.
 if [[ "$lane_branch" =~ $typed ]]; then
   # The same preflight as the legacy path and land.sh/mtrain (untracked files, unfinished Git operations), before
@@ -41,7 +45,7 @@ if [[ "$lane_branch" =~ $typed ]]; then
   if ! "$orch_bin/mhygiene" clean "$root"; then
     # A failed run never leaves an earlier run's marker standing (mready-app would have withdrawn it): mlanes ignores
     # untracked files, so ready/<slug> at this HEAD would still read READY.
-    rm -f "$HOME/.cache/orchestrate/ready/$("$orch_bin/mslug" "$lane_branch")"
+    withdraw_typed
     git status --short
     echo "ready: commit your work first (untracked files too: commit, delete or .gitignore them). Never git stash." >&2; exit 1
   fi
@@ -51,7 +55,7 @@ if [[ "$lane_branch" =~ $typed ]]; then
     m=$(command -v mready 2>/dev/null) && app="$(dirname "$(readlink -f "$m")")/mready-app"
     [ -x "${app:-}" ] || app="$HOME/.claude/skills/manifold-ready/bin/mready-app"
   fi
-  [ -x "$app" ] || { rm -f "$HOME/.cache/orchestrate/ready/$("$orch_bin/mslug" "$lane_branch")"; echo "ready: no mready-app ($app) for this <type>/<slug> lane" >&2; exit 2; }
+  [ -x "$app" ] || { withdraw_typed; echo "ready: no mready-app ($app) for this <type>/<slug> lane" >&2; exit 2; }
   exec "$app" "${args[@]}"
 fi
 # The legacy path's marker: ready/<branch> (a bare branch is its own slug). Any marker from an earlier run is
