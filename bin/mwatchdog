@@ -40,6 +40,7 @@
 # process running in ~/code/<repo> or below it, else the one agent pane whose cwd is ~/code/<repo>. Test seams: MPANE_BIN, MMAIN_RED_BIN, MWATCHDOG_TRAIN_RUNNING (0/1 instead of
 # pgrep), MWATCHDOG_TRAIN_LOGS (train log dir, default /tmp), MWATCHDOG_NOW (epoch seconds).
 set -uo pipefail
+export MPANE_UNGUARDED=1   # the watchdog is a system process: its relays cross repos on purpose (mpane's team guard is for sessions)
 here=$(dirname "$(readlink -f "$0")")
 tool() { if [ -x "$here/$1" ]; then echo "$here/$1"; else command -v "$1" || echo "$1"; fi; }
 mpane=${MPANE_BIN:-$(tool mpane)}; mmainred=${MMAIN_RED_BIN:-$(tool mmain-red)}; mevent=$(tool mevent)
