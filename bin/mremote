@@ -364,9 +364,21 @@ else
   # Every folder of the revision with a lockfile (a monorepo's packages install on their own; one package's tests can
   # start another's app), the root first, at most 12; node_modules and vendored trees never count.
   install_block=""
-  while read -r dir; do install_block+=$(install_for "$dir")$'\n'; done < <(
+  # Folders a root workspace already installs (package.json "workspaces", pnpm-workspace.yaml) are skipped, as are
+  # hidden tool folders (.opencode, .github): getfunneled 2026-12-04, a stray package-lock.json in a bun workspace
+  # member made mremote run npm ci there.
+  ws_globs=$(git -C "$root" show "$rev:package.json" 2>/dev/null | jq -r '(.workspaces | if type=="object" then .packages else . end) // [] | .[]' 2>/dev/null)
+  ws_globs+=$'\n'$(git -C "$root" show "$rev:pnpm-workspace.yaml" 2>/dev/null | sed -nE "s/^[[:space:]]*-[[:space:]]*['\"]?([^'\"]+)['\"]?[[:space:]]*$/\\1/p")
+  in_ws() { local d=$1 g; [ -n "$d" ] || return 1; while read -r g; do [ -n "$g" ] && [[ "$d" == $g ]] && return 0; done <<<"$ws_globs"; return 1; }
+  n_inst=0
+  while read -r dir; do
+    case "/$dir/" in */.*/*) continue ;; esac
+    in_ws "$dir" && continue
+    [ "$n_inst" -lt 12 ] || break                     # the cap counts real installs, after the skips
+    install_block+=$(install_for "$dir")$'\n'; n_inst=$((n_inst + 1))
+  done < <(
     git -C "$root" ls-tree -r --name-only "$rev" | grep -E '(^|/)(bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.toml)$' \
-      | grep -vE '(^|/)(node_modules|vendor|third_party)/' | xargs -r -n1 dirname | sed 's#^\.$##' | sort -u | head -12)
+      | grep -vE '(^|/)(node_modules|vendor|third_party)/' | xargs -r -n1 dirname | sed 's#^\.$##' | sort -u)
   install_block+=$'\n''[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent >/dev/null 2>&1)'
 fi
 bunv=$(git -C "$root" show "$rev:.bun-version" 2>/dev/null || echo "$BUN_V")
