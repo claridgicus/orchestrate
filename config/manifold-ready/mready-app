@@ -75,7 +75,7 @@ if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|reve
   lease=$(git rev-parse -q --verify "refs/remotes/origin/$branch0^{commit}" || true)
   # Equivalent-looking patches are not proof the remote's commits are ours (patch ids ignore where a hunk lands), so
   # anything not in this history stops here and the worker decides.
-  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" HEAD; then
+  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" "refs/heads/$branch0"; then
     echo "mready: origin/$branch0 (${lease:0:9}) has commits this checkout doesn't. If someone else pushed them, bring them in (git pull --rebase). If it is only your own earlier push that you rebased by hand, check git range-diff $lease...HEAD, then git push --force-with-lease=$branch0:$lease origin $branch0, and re-run." >&2; exit 1
   fi
 fi
@@ -122,7 +122,9 @@ else
     s="$log/$([ $part = remote ] && echo mready-checks.sh || echo local-checks.sh)"
     "$orch_bin/mchecks" script "$root" "$onto" "$log" "$part" > "$s" || { bad "checks: could not build the $part script"; continue; }
     chmod +x "$s"
-    grep -q '^check ' "$s" || continue
+    grep -q '^check ' "$s"; gr=$?   # 1: no checks in this part; 2: unreadable (a full disk), which is a ✗
+    [ $gr = 1 ] && continue
+    [ $gr = 0 ] || { bad "checks: could not read the $part script $s (grep exit $gr)"; continue; }
     t0=$(date +%s)
     # MREMOTE_REV: the remote run ships exactly the commit being certified, whatever the caller's environment says.
     if [ $part = remote ]; then timeout 5400 env MREMOTE_REV="$checked" MHEAVY_READY_CHECK=1 MMAC_READY=0 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1 7>&-; rc=$?

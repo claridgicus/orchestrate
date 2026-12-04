@@ -146,7 +146,7 @@ build_train() {
   # Untracked files a failed gate left (fixtures, outputs) must not carry into the next train's gate; ignored ones
   # (node_modules) stay.
   git clean -fdq || return 1
-  landed=(); sources=(); paths=()
+  landed=(); sources=(); paths=(); branches=()
   local wt name head base commits before v
   for wt in "$@"; do
     name=$(basename "$wt"); head=$(git -C "$wt" rev-parse HEAD)
@@ -164,7 +164,7 @@ build_train() {
       if [ "${MTRAIN_NO_SQUASH:-0}" != 1 ] && ! squash_lane "$wt" "$before" "$base" "$head"; then
         git reset -q --hard "$before"; dropped+=("$name (could not squash)"); continue
       fi
-      landed+=("$name"); sources+=("$head"); paths+=("$wt")
+      landed+=("$name"); sources+=("$head"); paths+=("$wt"); branches+=("$(git -C "$wt" symbolic-ref --short -q HEAD || true)")
     else git cherry-pick --abort >/dev/null 2>&1; git reset -q --hard "$before"; dropped+=("$name (conflict)"); fi
   done
   lanes_tip=$(git rev-parse HEAD)   # the lanes alone, before any regenerated-artifacts commit
@@ -228,7 +228,12 @@ run_app_gate() {
   "$here/mchecks" script "$PWD" origin/main "$ld" remote > "$ld/mready-checks.sh" && "$here/mchecks" script "$PWD" origin/main "$ld" local > "$ld/local-checks.sh" \
     || { echo "mtrain: the repo's checks could not be read" | tee "$log"; gate_ok=0; return; }
   chmod +x "$ld/mready-checks.sh" "$ld/local-checks.sh"
-  : > "$log"; local installed=0 ran=0
+  : > "$log"; local installed=0 ran=0 f r
+  # "No checks" must mean grep found none (exit 1), never that it couldn't read the script (exit 2: a full disk).
+  for f in "$ld/mready-checks.sh" "$ld/local-checks.sh"; do
+    grep -q '^check ' "$f"; r=$?
+    [ $r -le 1 ] || { echo "mtrain: could not read the generated checks $f (grep exit $r)" | tee -a "$log"; gate_ok=0; return; }
+  done
   if grep -q '^check ' "$ld/mready-checks.sh"; then
     ran=1; echo "mtrain: app gate (the repo's ready checks) on the train tip (log $log)"
     "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
@@ -379,13 +384,20 @@ if [ $gate_ok = 0 ]; then
     echo "mtrain: gate:merge FAILED, nothing pushed (log $log)" >&2; exit 1
   fi
 fi
+# lane_verdict <i>: lane i's cached verdict, valid only while its worktree is still on the branch and commit the gate
+# ran (another branch checked out there would be another lane's review); otherwise "MOVED".
+lane_verdict() {
+  local i=$1 b h
+  b=$(git -C "${paths[$i]}" symbolic-ref --short -q HEAD || true); h=$(git -C "${paths[$i]}" rev-parse HEAD 2>/dev/null)
+  if [ "$b" != "${branches[$i]:-}" ] || [ "$h" != "${sources[$i]}" ]; then echo "MOVED(${b:-detached}@${h:0:7})"; return; fi
+  "$here/mreview-cache" verdict "${paths[$i]}"
+}
 # The review gate, read once more right before anything merges or is pushed (2026-12-04: a verdict parse failed open on
 # a full /tmp): each lane's cached verdict must still be CLEAN or P2ONLY, at the commit the gate ran on.
 if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
   for i in "${!paths[@]}"; do
-    v=$("$here/mreview-cache" verdict "${paths[$i]}"); h=$(git -C "${paths[$i]}" rev-parse HEAD)
-    [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] && [ "$h" = "${sources[$i]}" ] \
-      || { echo "mtrain: ${landed[$i]}'s review reads ${v:-nothing} at landing (HEAD ${h:0:7}, gated ${sources[$i]:0:7}); nothing pushed" >&2; exit 1; }
+    v=$(lane_verdict "$i"); [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] \
+      || { echo "mtrain: ${landed[$i]}'s review reads $v at landing (gated ${sources[$i]:0:7} on ${branches[$i]:-?}); nothing pushed" >&2; exit 1; }
   done
 fi
 [ "${MTRAIN_DRY_PUSH:-0}" = 1 ] && { echo "mtrain: would push $(git rev-parse --short HEAD): ${landed[*]}"; pushed=0; exit 0; }   # tests only
@@ -422,8 +434,7 @@ if [ "$pr_mode" = 1 ]; then
     for c in orchestrate/ready orchestrate/gate; do "$here/mgitflow" signed "${paths[$i]}" "$c" >/dev/null 2>&1 || unsigned+=" $c"; done
     # And its review, read again right before its own merge: a verdict corrected while earlier PRs merged still blocks.
     if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
-      v=$("$here/mreview-cache" verdict "${paths[$i]}")
-      [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] || unsigned+=" review($v)"
+      v=$(lane_verdict "$i"); [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] || unsigned+=" review($v)"
     fi
     if [ -n "$unsigned" ]; then
       echo "mtrain: PR #$n (${landed[$i]}) is missing its sign-off or review ($unsigned ) at ${sources[$i]:0:12}; ${i} lane(s) before it are on main. Nothing more merged." >&2
