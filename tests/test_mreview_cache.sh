@@ -128,6 +128,9 @@ review clean
 check "mreview: the earlier review is withdrawn while a new one runs" CLEAN "$(FAKE_SEES=$rf mr 0)"
 check "mreview: publishes whole, leaves no run file" 0 "$(find "$HOME/.cache/orchestrate" -name 'review-*.run.*' | wc -l)"
 check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC" id "$lane")$" "$rf" && echo yes)"
+# ensure's review stops when, by the time it holds the lane's lock, the diff is covered (verdicts stick).
+review p1
+check "mreview (from ensure): a covered diff keeps its verdict" P1 "$(PATH="$cb:$PATH" MREVIEW_IF_UNCOVERED=1 "$ROOT/bin/mreview" "$lane" >/dev/null 2>&1; "$MRC" verdict "$lane")"
 
 # ready.sh: the marker is written only for CLEAN or P2ONLY, read again right before it is written.
 ob=$T/orchbin; mkdir -p "$ob" "$T/bin"

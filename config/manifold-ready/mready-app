@@ -96,18 +96,26 @@ if [ $rebase = 1 ]; then
   for op in rebase-merge rebase-apply; do
     [ -e "$(git rev-parse --git-path "$op")" ] && { echo "mready: a $op started meanwhile; finish or abort it yourself first" >&2; exit 1; }
   done
-  if ! git rebase "$onto" "$branch0" >"$log/rebase" 2>&1; then
+  # The exact tip the lease check passed (tip0, for a typed lane) is what gets rebased, detached; the branch then moves
+  # to the result only if it still names tip0 (update-ref compare-and-swap), so a reset during these steps is never
+  # rewritten or pushed. A lane with no lease check rebases its branch tip as read now.
+  rin=${tip0:-$(git rev-parse "refs/heads/$branch0")}
+  if ! git rebase "$onto" "$rin" >"$log/rebase" 2>&1; then
     files=$(git diff --name-only --diff-filter=U)
     if grep -qE '^fatal: .*there is already a rebase-(merge|apply) directory' "$log/rebase"; then
       echo "mready: another rebase is in progress here; left as it is:" >&2; tail -5 "$log/rebase" >&2; exit 1
     fi
-    git rebase --abort >/dev/null 2>&1
+    git rebase --abort >/dev/null 2>&1; git checkout -q "$branch0" 2>/dev/null   # the abort leaves rin detached
     echo "mready: rebase onto $onto conflicts in (rebase aborted, branch unchanged):" >&2
     printf '  %s\n' $files >&2
     echo "Rebase by hand keeping both sides' behaviour, commit, then: mready --onto $onto --no-rebase" >&2
     exit 1
   fi
-  rebased=$(git rev-parse "refs/heads/$branch0")   # what the rebase made of the checked tip: the only commit to push
+  rebased=$(git rev-parse HEAD)   # what the rebase made of rin (detached): the only commit to push
+  if ! git update-ref -m "mready: rebase onto $onto" "refs/heads/$branch0" "$rebased" "$rin" || ! git checkout -q "$branch0"; then
+    git checkout -q "$branch0" 2>/dev/null
+    echo "mready: $branch0 moved during the rebase (was ${rin:0:9}); left as it is, nothing pushed. Re-run mready." >&2; exit 1
+  fi
 fi
 base=$(git merge-base HEAD "$onto") || { echo "mready: no merge-base with $onto" >&2; exit 2; }
 checked=$(git rev-parse HEAD)

@@ -114,7 +114,8 @@ case "$cmd" in
     if [ "$v" = NONE ] || [ "$v" = ERROR ]; then
       # mreview from PATH (~/.local/bin, or a test's fake), else the one beside this script (a Mac lane's PATH has none).
       rb=${MREVIEW_BIN:-$(command -v mreview || echo "$here/mreview")}
-      "$rb" "$wt" >/dev/null 2>&1; v=$(verdict "$wt"); [ "$v" = NONE ] && v=ERROR
+      # MREVIEW_IF_UNCOVERED: a review that waited on the lane's lock behind another one stops if that one covered the diff.
+      MREVIEW_IF_UNCOVERED=1 "$rb" "$wt" >/dev/null 2>&1; v=$(verdict "$wt"); [ "$v" = NONE ] && v=ERROR
     fi
     echo "$v" | known ;;
   file) review_file "$wt" ;;

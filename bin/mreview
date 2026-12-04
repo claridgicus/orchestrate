@@ -25,6 +25,11 @@ final="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$final"
 exec 9>"$final.lock" && flock 9 || { echo "mreview: could not take the review lock $final.lock" >&2; exit 1; }
 # The earlier published review is withdrawn first, before anything that can fail (mktemp on a full disk): if this run
 # dies before it publishes, no verdict is left to reuse (NONE blocks) rather than an older CLEAN it may overturn.
+# Asked by mreview-cache ensure (a lane with no usable verdict): if a review that held the lock before this one covered
+# this diff, its verdict stands (verdicts stick to an unchanged diff) and this run stops.
+if [ "${MREVIEW_IF_UNCOVERED:-0}" = 1 ]; then
+  case "$("$(dirname "$(readlink -f "$0")")/mreview-cache" verdict "$PWD")" in CLEAN|P1|P2ONLY) echo "$final"; exit 0 ;; esac
+fi
 rm -f "$final" || { echo "mreview: could not withdraw the earlier review $final" >&2; exit 1; }
 out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
 publish() { mv -f "$out" "$final"; echo "$final"; }
