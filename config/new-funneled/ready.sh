@@ -84,10 +84,12 @@ fi
 step "2/5 rebase onto $onto"
 git fetch -q origin 2>"$log/fetch" || { echo "ready: git fetch origin failed, so $onto may be stale:" >&2; cat "$log/fetch" >&2; exit 1; }
 # A rebase would flatten merge commits, dropping a conflict resolution recorded only in the merge: refuse them first.
-if [ $rebase = 1 ] && mrg=$(git rev-list --merges "$onto..HEAD") && [ -n "$mrg" ]; then
+if [ $rebase = 1 ] && mrg=$(git rev-list --merges "$onto..$lane_branch") && [ -n "$mrg" ]; then
   echo "ready: this lane has merge commit(s) ($(head -c 9 <<<"$mrg")…) over $onto; rebase them out yourself (keeping their resolutions), then: ready.sh --onto $onto --no-rebase" >&2; exit 1
 fi
-if [ $rebase = 1 ] && ! git rebase "$onto" >"$log/rebase" 2>&1; then
+# The rebase rewrites exactly the branch this run was started on, and only while it is still checked out.
+[ "$(git symbolic-ref --short -q HEAD)" = "$lane_branch" ] || { echo "ready: the checkout moved off $lane_branch; re-run ready.sh" >&2; exit 1; }
+if [ $rebase = 1 ] && ! git rebase "$onto" "$lane_branch" >"$log/rebase" 2>&1; then
   echo "ready: rebase onto $onto stopped on conflicts in:" >&2
   git diff --name-only --diff-filter=U >&2
   echo "Resolve them keeping both sides' behaviour, git add, git rebase --continue, then: ready.sh --onto $onto --no-rebase" >&2

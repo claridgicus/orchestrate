@@ -420,8 +420,13 @@ if [ "$pr_mode" = 1 ]; then
     # Nothing merges without both sign-offs on its head (James 2026-12-03).
     unsigned=""
     for c in orchestrate/ready orchestrate/gate; do "$here/mgitflow" signed "${paths[$i]}" "$c" >/dev/null 2>&1 || unsigned+=" $c"; done
+    # And its review, read again right before its own merge: a verdict corrected while earlier PRs merged still blocks.
+    if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+      v=$("$here/mreview-cache" verdict "${paths[$i]}")
+      [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] || unsigned+=" review($v)"
+    fi
     if [ -n "$unsigned" ]; then
-      echo "mtrain: PR #$n (${landed[$i]}) is missing its sign-off ($unsigned ) at ${sources[$i]:0:12}; ${i} lane(s) before it are on main. Nothing more merged." >&2
+      echo "mtrain: PR #$n (${landed[$i]}) is missing its sign-off or review ($unsigned ) at ${sources[$i]:0:12}; ${i} lane(s) before it are on main. Nothing more merged." >&2
       [ "$i" = 0 ] && exit 1
       paths=("${paths[@]:0:$i}"); sources=("${sources[@]:0:$i}"); landed=("${landed[@]:0:$i}"); partial=1; break
     fi
