@@ -71,9 +71,12 @@ lease=""
 if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
   git fetch -q origin "refs/heads/$branch0:refs/remotes/origin/$branch0" 2>/dev/null || true   # absent until first push
   lease=$(git rev-parse -q --verify "refs/remotes/origin/$branch0^{commit}" || true)
-  # A rebased copy (mready's own, or one done by hand before --no-rebase) is fine: each pushed commit has an
-  # equivalent here. A pushed commit with none is someone else's work.
-  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" HEAD && git cherry HEAD "$lease" | grep -q '^+'; then
+  # A rebased copy (mready's own, or one done by hand before --no-rebase) is fine: each pushed commit has a
+  # byte-identical patch here (patch-id --verbatim; git cherry ignores whitespace). Any other is someone else's work.
+  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" HEAD \
+     && ! { theirs=$(git log -p --no-merges "HEAD..$lease" | git patch-id --verbatim | awk '{print $1}' | sort -u) \
+            && ours=$(git log -p --no-merges "$lease..HEAD" | git patch-id --verbatim | awk '{print $1}' | sort -u) \
+            && [ -z "$(comm -23 <(printf '%s\n' "$theirs" | sed '/^$/d') <(printf '%s\n' "$ours"))" ]; }; then
     echo "mready: origin/$branch0 (${lease:0:9}) has commits this checkout doesn't; bring them in (git pull --rebase) and re-run" >&2; exit 1
   fi
 fi

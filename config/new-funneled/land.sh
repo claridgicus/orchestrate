@@ -31,11 +31,14 @@ gh=${GH_BIN:-gh}
 helper="$orch_bin/mhygiene"
 [ $# -ge 1 ] || { echo "usage: land.sh <worktree>[@<sha>]…" >&2; exit 2; }
 lock=${LAND_LOCK:-$HOME/.cache/orchestrate/land-new-funneled.lock}
-mkdir -p "$(dirname "$lock")"; exec 8>"$lock"
-flock -n 8 || { echo "land: another new-funneled landing is running; waiting for it"; flock 8; }
+mkdir -p "$(dirname "$lock")" && exec 8>"$lock" || { echo "land: cannot open the landing lock $lock" >&2; exit 1; }
+flock -n 8 || { echo "land: another new-funneled landing is running; waiting for it"; flock 8 || { echo "land: cannot take the landing lock $lock" >&2; exit 1; }; }
 # The landing block (24-31). mheavy lets a lane check borrow it while no mtrain runs, so a gate here can wait for
 # one borrowed step (its flock sits outside LAND_GATE_TIMEOUT).
 export MHEAVY_LANDING=1 MHOST=0 MREMOTE=0
+# Reviews are of each lane's diff against origin/main, the base the train cherry-picks from (a caller's MREVIEW_BASE
+# would review a shorter diff than the one that lands).
+unset MREVIEW_BASE
 
 normalized=(); declare -A want=()
 for arg in "$@"; do
@@ -143,7 +146,7 @@ build_train() { # <worktree>…: the train from train_base with these lanes; set
 
 # 4. The gate: run_gate → gate_ok=1|0, its log in $log.
 run_gate() {
-  local gtip; gtip=$(git rev-parse HEAD); gate_ok=0
+  local gtip; gtip=$(git rev-parse HEAD); gate_ok=0; gate_tip=""
   log=$(mktemp "${TMPDIR:-/tmp}/land-gate-XXXXXX.log") || { log=/dev/null; echo "land: cannot make the gate log (is /tmp full?)" >&2; return 0; }
   echo "land: gate on ${gtip:0:7} [${landed[*]}] (log $log)"
   # The proof names the train tip, and the gate must leave it as it found it: a check that rewrote a tracked file
@@ -153,6 +156,7 @@ run_gate() {
   if [ $gate_ok = 1 ] && { [ "$(git rev-parse HEAD)" != "$gtip" ] || ! gst=$(git status --porcelain --untracked-files=no) || [ -n "$gst" ]; }; then
     gate_ok=0; echo "  ✗ the gate changed the train (HEAD or tracked files moved from ${gtip:0:7}); not pushed" | tee -a "$log"
   fi
+  [ $gate_ok = 1 ] && gate_tip=$gtip   # the one commit a push may carry
   sed -n '/^checks summary/,/^nf-gate/p' "$log" | grep -E '^  [✓✗]' | sed 's/^/  /'
   [ $gate_ok = 1 ] || [ -n "$(sed -n '/^checks summary/p' "$log")" ] || tail -5 "$log" | sed 's/^/  /'
   return 0
@@ -194,7 +198,8 @@ if [ $gate_ok = 0 ]; then
   [ $gate_ok = 1 ] || { echo "implicated: ${landed[*]} (gate: $(first_failure | cut -c1-200))"; echo "land: gate FAILED again after dropping the failing lanes; nothing pushed (log $log)" >&2; exit 1; }
 fi
 
-tip=$(git rev-parse HEAD)
+tip=$gate_tip
+[ -n "$tip" ] && [ "$(git rev-parse HEAD)" = "$tip" ] || { echo "land: the train moved after its gate passed (gated ${tip:0:7}); nothing pushed" >&2; exit 1; }
 if [ "${LAND_DRY_PUSH:-0}" = 1 ]; then echo "land: would push $(git rev-parse --short HEAD) to origin/main: ${landed[*]} (dry run: no push, receipts or sync)"; dry=1; exit 0; fi
 
 # 5. Fast-forward push.

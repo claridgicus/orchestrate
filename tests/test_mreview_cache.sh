@@ -132,6 +132,13 @@ echo "$sha origin/main x" > "$marker"; review p2
 check "ready: full /tmp → exit 2" 2 "$(run_ready env PATH="$bad:$T/bin:$PATH")"
 check "ready: full /tmp → the earlier marker is withdrawn" no "$([ -e "$marker" ] && echo yes || echo no)"
 
+# Two runs on one lane don't overlap: while one holds the lane lock, another stops without touching the marker.
+echo "$sha origin/main x" > "$marker"; mkdir -p "$HOME/.cache/orchestrate/ready-locks"
+exec 9>"$HOME/.cache/orchestrate/ready-locks/new-funneled.lane"; flock -n 9
+check "ready: another run holds the lane → exit 1" 1 "$(run_ready env)"
+check "ready: … → its marker is left to it" yes "$([ -e "$marker" ] && echo yes || echo no)"
+exec 9>&-
+
 # A failed fetch stops ready.sh: the base it would check against may be stale.
 rm -rf "$HOME/.cache/orchestrate/ready"; review p2; mv "$T/origin.git" "$T/origin.moved"
 check "ready: fetch fails → exit 1, no marker" "1 no" "$(run_ready env) $([ -e "$marker" ] && echo yes || echo no)"

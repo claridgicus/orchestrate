@@ -27,6 +27,9 @@ common=$(git rev-parse --path-format=absolute --git-common-dir)
 slug=$("$orch_bin/mslug" -C "$root") && [ -n "$slug" ] || { echo "ready: no lane slug for this checkout" >&2; exit 2; }
 marker="$HOME/.cache/orchestrate/ready/$slug"
 legacy="$HOME/.cache/orchestrate/ready/$(git symbolic-ref --short -q HEAD || echo "$slug")"   # ready.sh's old path
+# One run per lane at a time, from withdrawing the marker to writing it: a run that fails never leaves another's.
+lock="$HOME/.cache/orchestrate/ready-locks/new-funneled.$slug"
+mkdir -p "$(dirname "$lock")" && exec 7>"$lock" && flock -n 7 || { echo "ready: another ready.sh is running on this lane (or its lock $lock can't be taken); wait for it" >&2; exit 1; }
 rm -f "$marker" "$legacy" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
 log=$(mktemp -d) && [ -d "$log" ] || { echo "ready: cannot make a temporary directory (is /tmp full?)" >&2; exit 2; }
 # A ✗ is counted as it is recorded (failed), not grepped back out of the list (a grep -q in a pipe can lose).
@@ -54,7 +57,7 @@ base=$(git merge-base HEAD "$onto")
 ok "on $onto ($(git rev-list --count "$base"..HEAD) commit(s) ahead)"
 
 step "3/5 gate: bun run check, cfn-lint, actionlint"
-MHOST=0 MREMOTE=0 mheavy timeout 1800 "$checks" "$root" >"$log/checks" 2>&1; rc=$?
+MHOST=0 MREMOTE=0 mheavy timeout 1800 "$checks" "$root" >"$log/checks" 2>&1 7>&-; rc=$?   # 7>&-: nothing left behind holds the lane lock
 sed -n '/^checks summary/,$p' "$log/checks" | sed 's/^/  /'
 if [ $rc = 0 ] && grep -qx "nf-gate: all checks passed ($sha)" "$log/checks"; then ok "gate: bun run check, cfn-lint, actionlint"
 else
@@ -71,7 +74,7 @@ elif [ -z "$rdiff" ]; then ok "review: no diff against $onto"
 else
   echo "  (Codex, up to 30 min; a cached verdict for this diff is reused)"
   # The review and its cache key are against the base the lane was rebased onto (MREVIEW_BASE), as mready's are.
-  rv=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" ensure "$root"); rf=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" file "$root")
+  rv=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" ensure "$root" 7>&-); rf=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" file "$root")
   case "$rv" in
     CLEAN) ok "review: CLEAN ($rf)" ;;
     P2ONLY) ok "review: P2 or lower only — lands; follow-ups in ~/.cache/orchestrate/followups/ ($rf)" ;;
