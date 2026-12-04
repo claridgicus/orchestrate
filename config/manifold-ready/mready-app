@@ -29,7 +29,9 @@ lock="$HOME/.cache/orchestrate/ready-locks/$(basename "$(dirname "$(git rev-pars
 mkdir -p "$(dirname "$marker")" "$(dirname "$lock")"
 exec 7>"$lock"; flock -n 7 || { echo "mready: another mready is running on $branch0; wait for it" >&2; exit 1; }
 old=$(awk '{print $1; exit}' "$marker" 2>/dev/null)
-[ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null && rm -f "$marker"
+if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null; then
+  rm -f "$marker" || { echo "mready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
+fi
 orch_bin_for() {
   local p
   if [ -n "${MREADY_ORCH_BIN:-}" ]; then echo "$MREADY_ORCH_BIN"; return; fi
@@ -160,9 +162,13 @@ if [ -x "$gf_bin" ]; then
       git branch -q --set-upstream-to="origin/$branch0" "$branch0" 2>/dev/null || true
     else bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"; fi
   fi
+  gfx=""
   while IFS= read -r l; do
-    case "$l" in "✓ "*|"· "*) ok "git: ${l#* }" ;; "✗ "*) bad "git: ${l#* }" ;; "⚠ "*) results+=("⚠ git: ${l#* }") ;; esac
-  done < <("$gf_bin" check "$root" --base "$onto")
+    case "$l" in "✓ "*|"· "*) ok "git: ${l#* }" ;; "✗ "*) bad "git: ${l#* }" ;; "⚠ "*) results+=("⚠ git: ${l#* }") ;;
+      "mgitflow-exit "*) gfx=${l#mgitflow-exit } ;; esac
+  done < <("$gf_bin" check "$root" --base "$onto" 2>"$log/mgitflow"; echo "mgitflow-exit $?")
+  # The helper's own failure (exit 2 on a detached HEAD, its reason on stderr) is a ✗ even with no ✗ line.
+  [ "$gfx" = 0 ] || [ "$gfx" = 1 ] || bad "git: mgitflow check failed (exit ${gfx:-?}: $(tail -1 "$log/mgitflow"))"
 else results+=("⚠ git flow not checked: no mgitflow in $orch_bin"); fi
 
 step "5/5 summary"

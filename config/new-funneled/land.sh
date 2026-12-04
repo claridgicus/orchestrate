@@ -119,6 +119,9 @@ cd "$train" || exit 1
 landed=(); sources=(); paths=()
 build_train() { # <worktree>…: the train from train_base with these lanes; sets landed/sources/paths
   git reset -q --hard "$train_base" || return 1
+  # Untracked files a failed gate left (fixtures, outputs) must not carry into the next train's gate; ignored ones
+  # (node_modules) stay.
+  git clean -fdq || return 1
   landed=(); sources=(); paths=()
   local wt name head base commits before v dropped=()
   for wt in "$@"; do
@@ -200,6 +203,15 @@ fi
 
 tip=$gate_tip
 [ -n "$tip" ] && [ "$(git rev-parse HEAD)" = "$tip" ] || { echo "land: the train moved after its gate passed (gated ${tip:0:7}); nothing pushed" >&2; exit 1; }
+# The review gate, read once more right before the push (2026-12-04: a verdict parse failed open on a full /tmp): each
+# lane's cached verdict must still be CLEAN or P2ONLY, at the commit the gate ran on.
+if [ "${LAND_NO_REVIEW:-0}" != 1 ]; then
+  for i in "${!paths[@]}"; do
+    v=$("$orch_bin/mreview-cache" verdict "${paths[$i]}"); h=$(git -C "${paths[$i]}" rev-parse HEAD)
+    [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] && [ "$h" = "${sources[$i]}" ] \
+      || { echo "land: ${landed[$i]}'s review reads ${v:-nothing} at landing (HEAD ${h:0:7}, gated ${sources[$i]:0:7}); nothing pushed" >&2; exit 1; }
+  done
+fi
 if [ "${LAND_DRY_PUSH:-0}" = 1 ]; then echo "land: would push $(git rev-parse --short HEAD) to origin/main: ${landed[*]} (dry run: no push, receipts or sync)"; dry=1; exit 0; fi
 
 # 5. Fast-forward push.

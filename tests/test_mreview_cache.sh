@@ -15,13 +15,14 @@ check() { # name expected actual
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2] got [$3]"; fail=1; fi
 }
 
-# A new-funneled checkout with one lane worktree (fix/lane → slug "lane") one commit ahead of origin/main.
+# A new-funneled checkout with one lane worktree on a bare branch "lane" (ready.sh's own path; a <type>/<slug> lane is
+# handed to mready-app) one commit ahead of origin/main.
 git init -q --bare -b main "$T/origin.git"
 git init -q -b main "$T/code/new-funneled"; cd "$T/code/new-funneled" || exit 1
 echo a > a; git add a; git commit -qm init; git remote add origin "$T/origin.git"; git push -q origin main
 git fetch -q origin; git remote set-head origin main >/dev/null
 lane=$T/code/new-funneled-lane
-git worktree add -q -b fix/lane "$lane" origin/main 2>/dev/null
+git worktree add -q -b lane "$lane" origin/main 2>/dev/null
 cd "$lane" || exit 1; echo b > b; git add b; git commit -qm "feat: b"
 sha=$(git rev-parse HEAD)
 rf=$HOME/.cache/orchestrate/review-lane.md; mkdir -p "$(dirname "$rf")"
@@ -60,11 +61,14 @@ review clean; check "CLEAN review → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
 review noverdict; check "no VERDICT line → ERROR" ERROR "$("$MRC" verdict "$lane")"
 review p1clean; check "a leading [P1] beats VERDICT: CLEAN → P1" P1 "$("$MRC" verdict "$lane")"
 # An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
-{ echo "REVIEWED-SHA $sha"; echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; } > "$rf"
+{ echo "REVIEWED-SHA $sha"; echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; echo "REVIEW-DONE x"; } > "$rf"
 check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"
 # A run that ended in a tool call: the "VERDICT" it printed last is tool output, not the reviewer's answer.
-{ echo "REVIEWED-SHA $sha"; echo "codex"; echo "Looking."; echo "exec"; echo "cat tests/x"; echo "VERDICT: CLEAN"; } > "$rf"
+{ echo "REVIEWED-SHA $sha"; echo "codex"; echo "Looking."; echo "exec"; echo "cat tests/x"; echo "VERDICT: CLEAN"; echo "REVIEW-DONE x"; } > "$rf"
 check "transcript ending in a tool call → ERROR" ERROR "$("$MRC" verdict "$lane")"
+# A review cut short after its REVIEWED-SHA line (no REVIEW-DONE at the end) covers nothing.
+review clean; sed -i '$d' "$rf"
+check "review without REVIEW-DONE at the end → NONE" NONE "$("$MRC" verdict "$lane")"
 # A review that records its diff identity covers that diff only, even at the same HEAD.
 review clean; sed -i "1i REVIEWED-DIFF 0000000000000000000000000000000000000000" "$rf"
 check "REVIEWED-DIFF of another diff, same HEAD → NONE" NONE "$("$MRC" verdict "$lane")"
@@ -97,7 +101,7 @@ if [ "\${MRC_FULL:-0}" = 1 ]; then PATH="$bad:\$PATH" TMPDIR=$T/fulltmp exec "$M
 exec "$MRC" "\$@"
 EOF
 chmod +x "$ob/mreview-cache" "$ob/mhygiene" "$T/bin/mheavy" "$T/checks.sh"
-marker=$HOME/.cache/orchestrate/ready/lane   # the lane slug, where mlanes reads it
+marker=$HOME/.cache/orchestrate/ready/lane
 run_ready() { (cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_CHECKS=$T/checks.sh MREVIEW_BIN=$T/noop-mreview "$@" "$READY" --no-rebase >"$T/ready.out" 2>&1); echo $?; }
 
 rm -rf "$HOME/.cache/orchestrate/ready"; review p1
@@ -120,12 +124,10 @@ rm -rf "$HOME/.cache/orchestrate/ready"; review p2
 check "ready: P2-only review → exit 0" 0 "$(run_ready env)"
 check "ready: P2-only review → marker names HEAD" "$sha" "$(cut -d' ' -f1 "$marker" 2>/dev/null)"
 
-# A marker from an earlier passing run is withdrawn when a re-run fails (at the same sha), the old path's too.
-mkdir -p "$HOME/.cache/orchestrate/ready/fix"; echo "$sha origin/main x" > "$HOME/.cache/orchestrate/ready/fix/lane"
+# A marker from an earlier passing run is withdrawn when a re-run fails (at the same sha).
 review p1
 check "ready: re-run at the same sha, now P1 → exit 1" 1 "$(run_ready env)"
 check "ready: … → the earlier marker is withdrawn" no "$([ -e "$marker" ] && echo yes || echo no)"
-check "ready: … → the old-path marker too" no "$([ -e "$HOME/.cache/orchestrate/ready/fix/lane" ] && echo yes || echo no)"
 
 # A full /tmp stops ready.sh before it makes its log dir, after the earlier marker is withdrawn.
 echo "$sha origin/main x" > "$marker"; review p2

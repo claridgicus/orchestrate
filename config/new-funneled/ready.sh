@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# ready.sh [--onto <ref>] [--no-rebase]: take a new-funneled lane to JOB READY (mready is manifold-only).
+# ready.sh [--onto <ref>] [--no-rebase]: take a new-funneled lane to JOB READY. mready runs it for this repo.
+# GitHub flow (James 2026-12-03): a lane on a <type>/<slug> branch is handed to mready-app, the generic mready every
+# non-manifold repo uses: this repo's checks file (~/.config/orchestrate/new-funneled/checks, through mchecks), the
+# review, the push, mgitflow's branch/commit/PR checks, the slug-keyed ready marker, the READY block in the PR, the
+# PR marked ready and the orchestrate/ready sign-off. Such a lane lands through mtrain (PR squash-merges).
+# A lane on a bare branch (in flight from before GitHub flow) keeps the path below and lands through land.sh:
 #   1. refuse a dirty tree, untracked files included, or an unfinished Git operation (mhygiene clean: the same
 #      test land.sh applies, so a ready lane is never dropped as dirty); commit first, never stash
 #   2. fetch, rebase onto <ref> (default origin/main); stops on conflict and lists the files
@@ -7,14 +12,15 @@
 #   4. the Codex review of the diff (mreview-cache ensure): a P1 blocks; CLEAN or P2-only sticks to the diff, so
 #      land.sh never asks again for an unchanged diff
 #   5. the READY summary block for the JOB READY report, and (only with no ✗, and only when mreview-cache verdict,
-#      read again just before, is CLEAN or P2ONLY) the ready marker, written exactly
-#      as mready writes it: ~/.cache/orchestrate/ready/<slug> (mslug: fix/x → x; withdrawn at the start of every run) = "<HEAD sha> <ref> <date -Is>". The sha is the
+#      read again just before, is CLEAN or P2ONLY; any earlier marker is withdrawn at the start) the ready marker, written exactly
+#      as mready writes it: ~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>". The sha is the
 #      one the gate passed on; if HEAD moved or the tree changed meanwhile, no marker is written.
 # Seams: NF_READY_NO_REVIEW=1 (skip step 4), ORCH_BIN (where mreview-cache lives), NF_CHECKS (checks.sh).
 set -uo pipefail
 here="$(dirname "$(readlink -f "$0")")"
 orch_bin=${ORCH_BIN:-$HOME/.claude/skills/orchestrate/bin}
 checks=${NF_CHECKS:-$here/checks.sh}
+args=("$@")   # as given, for mready-app
 onto=origin/main; rebase=1
 while [ $# -gt 0 ]; do case $1 in --onto) onto=$2; shift 2;; --no-rebase) rebase=0; shift;; *) echo "ready: unknown $1" >&2; exit 2;; esac; done
 root=$(git rev-parse --show-toplevel) || exit 2
@@ -22,15 +28,36 @@ cd "$root" || exit 2
 common=$(git rev-parse --path-format=absolute --git-common-dir)
 [ "$(basename "$(dirname "$common")")" = new-funneled ] || { echo "ready: not a new-funneled checkout" >&2; exit 2; }
 [ "$root" != "$(dirname "$common")" ] || { echo "ready: run it in a lane worktree, not the parent checkout" >&2; exit 2; }
-# The marker is keyed on the lane slug (mslug: fix/x → ready/x), where mlanes and mwatchdog look for it. Any marker
-# from an earlier run is withdrawn now: only a run that passes everything writes one again.
-slug=$("$orch_bin/mslug" -C "$root") && [ -n "$slug" ] || { echo "ready: no lane slug for this checkout" >&2; exit 2; }
-marker="$HOME/.cache/orchestrate/ready/$slug"
-legacy="$HOME/.cache/orchestrate/ready/$(git symbolic-ref --short -q HEAD || echo "$slug")"   # ready.sh's old path
-# One run per lane at a time, from withdrawing the marker to writing it: a run that fails never leaves another's.
-lock="$HOME/.cache/orchestrate/ready-locks/new-funneled.$slug"
+lane_branch=$(git symbolic-ref --short -q HEAD) || { echo "ready: detached HEAD: check out the lane's branch first" >&2; exit 2; }
+# A slash branch that isn't <type>/<slug> is neither path: the legacy path is only for bare (slash-free) branches.
+typed='^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/[^/]+$'   # exactly one slug segment
+if [[ "$lane_branch" == */* ]] && ! [[ "$lane_branch" =~ $typed ]]; then
+  echo "ready: $lane_branch is not <type>/<slug> with a slash-free slug (types: feat fix docs chore refactor test ci perf build style revert): rename the branch" >&2; exit 2
+fi
+# After the checkout guards above: only a new-funneled lane worktree is handed over.
+if [[ "$lane_branch" =~ $typed ]]; then
+  # The same preflight as the legacy path and land.sh/mtrain (untracked files, unfinished Git operations), before
+  # mready-app takes its lock or withdraws the old marker.
+  if ! "$orch_bin/mhygiene" clean "$root"; then
+    git status --short
+    echo "ready: commit your work first (untracked files too: commit, delete or .gitignore them). Never git stash." >&2; exit 1
+  fi
+  # mready-app sits beside mready (manifold-ready/bin), as mready itself finds it. NF_MREADY_APP: tests.
+  app=${NF_MREADY_APP:-}
+  if [ -z "$app" ]; then
+    m=$(command -v mready 2>/dev/null) && app="$(dirname "$(readlink -f "$m")")/mready-app"
+    [ -x "${app:-}" ] || app="$HOME/.claude/skills/manifold-ready/bin/mready-app"
+  fi
+  [ -x "$app" ] || { echo "ready: no mready-app ($app) for this <type>/<slug> lane" >&2; exit 2; }
+  exec "$app" "${args[@]}"
+fi
+# The legacy path's marker: ready/<branch> (a bare branch is its own slug). Any marker from an earlier run is
+# withdrawn now, under a per-lane lock held until this run writes its own (or exits): a failing run never leaves
+# a marker standing, its own or an overlapping run's.
+marker="$HOME/.cache/orchestrate/ready/$lane_branch"
+lock="$HOME/.cache/orchestrate/ready-locks/new-funneled.$lane_branch"
 mkdir -p "$(dirname "$lock")" && exec 7>"$lock" && flock -n 7 || { echo "ready: another ready.sh is running on this lane (or its lock $lock can't be taken); wait for it" >&2; exit 1; }
-rm -f "$marker" "$legacy" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
+rm -f "$marker" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
 log=$(mktemp -d) && [ -d "$log" ] || { echo "ready: cannot make a temporary directory (is /tmp full?)" >&2; exit 2; }
 # A ✗ is counted as it is recorded (failed), not grepped back out of the list (a grep -q in a pipe can lose).
 results=(); failed=0
@@ -69,7 +96,8 @@ fi
 step "4/5 Codex review of this branch's diff"
 if [ "${NF_READY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (NF_READY_NO_REVIEW=1; the landing reviews)"
 elif [ $failed = 1 ]; then bad "review: not run until the checks above pass"
-elif ! rmb=$(git merge-base HEAD "$onto") || ! rdiff=$(git diff --name-only "$rmb" HEAD); then bad "review: no diff against $onto could be taken"
+# The diff of the commit the gate checked ($sha), against the base it was rebased onto; a failed git is a ✗, not "no diff".
+elif ! rmb=$(git merge-base "$sha" "$onto") || ! rdiff=$(git diff --name-only "$rmb" "$sha"); then bad "review: no diff against $onto could be taken"
 elif [ -z "$rdiff" ]; then ok "review: no diff against $onto"
 else
   echo "  (Codex, up to 30 min; a cached verdict for this diff is reused)"
@@ -94,6 +122,8 @@ if [ $failed = 1 ]; then echo "ready: NOT ready — fix the ✗ items and re-run
 if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$orch_bin/mhygiene" clean "$root" 2>/dev/null; then
   echo "ready: NOT ready — HEAD or the tree changed while the checks ran (checked ${sha:0:7}, now $(git rev-parse --short HEAD)); re-run ready.sh --no-rebase." >&2; exit 1
 fi
+# The branch captured at the start: a checkout that moved to another branch (even at the same sha) gets no marker.
+[ "$(git symbolic-ref --short -q HEAD)" = "$lane_branch" ] || { echo "ready: NOT ready — the checkout moved off $lane_branch during the checks; re-run ready.sh --no-rebase." >&2; exit 1; }
 # The review gate fails closed (2026-12-04: a parse that died on a full /tmp printed "P2 or lower only — lands"
 # over three real P1s). Re-read the cached verdict for exactly this commit; only CLEAN or P2ONLY writes a marker.
 if [ "${NF_READY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
