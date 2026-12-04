@@ -40,13 +40,13 @@ answer() {
 # The severity of the review's answer: findings are tagged [P0]..[P3] by the prompt; an older review without
 # tags falls back to any bare P0/P1 mention. Only the final answer counts: its own VERDICT line (one in earlier tool
 # output does not carry over), and a leading [P0]/[P1] there beats VERDICT: CLEAN. Fails closed: any read or parse
-# failure, an answer that is not one of the four, or a transcript ending in a tool call is ERROR, never P2ONLY or CLEAN.
+# failure, or an answer that is not one of the four, is ERROR, never P2ONLY or CLEAN. (A run that died mid-tool-call is
+# ERROR too, by mreview: it appends VERDICT: ERROR for any non-zero codex exit and publishes only finished reviews.)
 classify() { # review on stdin → CLEAN|P1|P2ONLY|ERROR
   local v rc
   v=$(LC_ALL=C awk '
     /^VERDICT: [A-Z]+/ { split($0, w, " "); verdict = w[2] }
-    /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; unfinished = 0; next }   # only the final answer counts
-    /^exec$/ { unfinished = 1 }   # a tool call after the last answer: the run ended mid-work, its "VERDICT" is tool output
+    /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; next }   # only the final answer counts
     {
       # Every space [[:space:]] matched in a UTF-8 locale counts as one here (this awk runs in C): CR, VT, FF and the
       # whole Unicode White_Space set: U+0085, U+00A0, U+1680, U+2000-200A, U+2028/9, U+202F, U+205F, U+3000 (a
@@ -58,7 +58,7 @@ classify() { # review on stdin → CLEAN|P1|P2ONLY|ERROR
       if ($0 ~ /(^|[^A-Za-z0-9_])P[01]([^A-Za-z0-9_]|$)/) bare = 1
     }
     END {
-      if (unfinished || (verdict != "CLEAN" && verdict != "FINDINGS")) print "ERROR"
+      if (verdict != "CLEAN" && verdict != "FINDINGS") print "ERROR"
       else if (verdict == "CLEAN" && !p1tag) print "CLEAN"   # a leading [P1] beats a CLEAN line
       else if (tagged ? p1tag : bare) print "P1"
       else print "P2ONLY"

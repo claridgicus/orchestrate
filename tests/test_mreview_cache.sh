@@ -9,6 +9,7 @@ MRC=${MRC:-$ROOT/bin/mreview-cache}   # MRC=<path>: test another copy (it needs 
 READY=$ROOT/config/new-funneled/ready.sh
 T=$(mktemp -d) && [ -d "$T" ] || { echo "test_mreview_cache: cannot make a temporary directory" >&2; exit 2; }
 trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+unset MREVIEW_ENGINE MREVIEW_IF_UNCOVERED MREVIEW_BASE MREVIEW_BIN   # the caller's reviewer settings never leak in
 export HOME=$T GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 fail=0
 check() { # name expected actual
@@ -76,9 +77,9 @@ echo "ok   every Unicode space before [P1] → P1 (unless a FAIL line above)"
 # An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
 { echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
 check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"
-# A run that ended in a tool call: the "VERDICT" it printed last is tool output, not the reviewer's answer.
-{ echo "codex"; echo "Looking."; echo "exec"; echo "cat tests/x"; echo "VERDICT: CLEAN"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
-check "transcript ending in a tool call → ERROR" ERROR "$("$MRC" verdict "$lane")"
+# An "exec" line quoted in a finished answer is the answer's text, not a tool call: its [P1] stands.
+{ echo "codex"; echo "- [P1] it runs:"; echo '```'; echo "exec"; echo '```'; echo "VERDICT: FINDINGS"; echo "REVIEWED-SHA $sha"; echo "REVIEW-DONE x"; } > "$rf"
+check "a quoted exec line in a P1 answer → P1" P1 "$("$MRC" verdict "$lane")"
 # A review cut short after its REVIEWED-SHA line (no REVIEW-DONE at the end) covers nothing.
 review clean; sed -i '$d' "$rf"
 check "review without REVIEW-DONE at the end → NONE" NONE "$("$MRC" verdict "$lane")"

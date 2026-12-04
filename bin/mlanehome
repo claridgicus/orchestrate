@@ -33,5 +33,7 @@ else rm -f "$HOME/.cache/orchestrate/ready/$branch.tmp"; fi
 # reuses its verdict (mreview-cache keys it on the diff, which the fetched commit carries unchanged).
 rv="$HOME/.cache/orchestrate/review-$branch.md"
 ssh -o BatchMode=yes "$target" "cat ~/.cache/orchestrate/review-$branch.md 2>/dev/null" > "$rv.tmp" || true
-if [ -s "$rv.tmp" ]; then mv "$rv.tmp" "$rv"; else rm -f "$rv.tmp"; fi
+# The lane's review is the remote's: none there (withdrawn by a re-review that never published, or never written), or
+# none readable, removes any copy here too, so a stale CLEAN is never reused (NONE: the lane is reviewed again).
+if [ -s "$rv.tmp" ]; then mv "$rv.tmp" "$rv"; else rm -f "$rv.tmp" "$rv"; fi
 echo "$wt"
