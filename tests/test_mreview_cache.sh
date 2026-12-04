@@ -112,6 +112,8 @@ cat > "$cb/codex" <<'FAKE'
 #!/bin/sh
 printf 'user\nreview\ncodex\nreading\nexec\ncat old-review.md\ncodex\nall good\nVERDICT: CLEAN\n'
 [ "${FAKE_CODEX_RC:-0}" = 0 ] || exit "$FAKE_CODEX_RC"
+# FAKE_SEES: a path that must be gone while the review runs (else the answer is a P1 saying so).
+if [ -n "${FAKE_SEES:-}" ] && [ -e "$FAKE_SEES" ]; then FAKE_ANSWER="- [P1] the earlier review was still published"; FAKE_VERDICT=FINDINGS; fi
 a="${FAKE_ANSWER:-No findings.}"; v="${FAKE_VERDICT:-CLEAN}"
 printf 'codex\n%s\nVERDICT: %s\ntokens used\n1,234\n%s\nVERDICT: %s\n' "$a" "$v" "$a" "$v"
 FAKE
@@ -122,6 +124,8 @@ check "mreview: codex killed (143) → ERROR" ERROR "$(mr 143)"
 check "mreview: codex failed (exit 1) → ERROR" ERROR "$(mr 1)"
 check "mreview: codex finished → CLEAN" CLEAN "$(mr 0)"
 check "mreview: codex finished with a P1 after reading an old CLEAN review → P1" P1 "$(FAKE_ANSWER='- [P1] broken' FAKE_VERDICT=FINDINGS mr 0)"
+review clean
+check "mreview: the earlier review is withdrawn while a new one runs" CLEAN "$(FAKE_SEES=$rf mr 0)"
 check "mreview: publishes whole, leaves no run file" 0 "$(find "$HOME/.cache/orchestrate" -name 'review-*.run.*' | wc -l)"
 check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC" id "$lane")$" "$rf" && echo yes)"
 

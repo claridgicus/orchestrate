@@ -21,6 +21,9 @@ base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/d
 # reads a review in progress (its tail can be another review it printed) or two runs' lines mixed in one file.
 final="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$final")"
 out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
+# The earlier published review is withdrawn now: if this run dies before it publishes (a full disk while the footer
+# is written), no verdict is left to reuse (NONE blocks) rather than an older CLEAN this run may have overturned.
+rm -f "$final" || { echo "mreview: could not withdraw the earlier review $final" >&2; exit 1; }
 publish() { mv -f "$out" "$final"; echo "$final"; }
 focus=${*:-}
 rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."

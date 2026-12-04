@@ -79,7 +79,8 @@ if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|reve
   fi
   # Equivalent-looking patches are not proof the remote's commits are ours (patch ids ignore where a hunk lands), so
   # anything not in this history stops here and the worker decides.
-  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" "refs/heads/$branch0"; then
+  tip0=$(git rev-parse "refs/heads/$branch0")   # the input the rebase below must start from
+  if [ -n "$lease" ] && ! git merge-base --is-ancestor "$lease" "$tip0"; then
     echo "mready: origin/$branch0 (${lease:0:9}) has commits this checkout doesn't. If someone else pushed them, bring them in (git pull --rebase). If it is only your own earlier push that you rebased by hand, check git range-diff $lease...HEAD, then git push --force-with-lease=$branch0:$lease origin $branch0, and re-run." >&2; exit 1
   fi
 fi
@@ -87,6 +88,9 @@ fi
 # it (dropping a conflict resolution recorded only in the merge) and the push below publish that.
 if [ $rebase = 1 ] && mrg=$(git rev-list --merges "$onto..refs/heads/$branch0" 2>/dev/null) && [ -n "$mrg" ]; then
   echo "mready: $branch0 has merge commit(s) ($(head -c 9 <<<"$mrg")…) over $onto; rebase them out yourself (keeping their resolutions), then re-run" >&2; exit 1
+fi
+if [ $rebase = 1 ] && [ -n "${tip0:-}" ] && [ "$(git rev-parse "refs/heads/$branch0")" != "$tip0" ]; then
+  echo "mready: $branch0 moved since its push was checked (${tip0:0:9}); re-run mready" >&2; exit 1
 fi
 if [ $rebase = 1 ]; then
   for op in rebase-merge rebase-apply; do
