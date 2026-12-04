@@ -57,11 +57,11 @@ skill_for_repo() {
     case $v in
       ""|main|orchestrate) WHY="$conf/$r/skill says main"; SKILL="$main"; return ;;
     esac
-    if [ -d "$skills/orchestrate-$v/bin" ]; then WHY="$conf/$r/skill says $v"; SKILL="$skills/orchestrate-$v"; return; fi
+    if [ -d "$skills/orchestrate-$v/bin" ] && is_variant "$skills/orchestrate-$v"; then WHY="$conf/$r/skill says $v"; SKILL="$skills/orchestrate-$v"; return; fi
     echo "mroute: $conf/$r/skill names '$v' but $skills/orchestrate-$v is not checked out; using main" >&2
     WHY="$conf/$r/skill names a missing variant"; SKILL="$main"; return
   fi
-  if [ -d "$skills/orchestrate-$r/bin" ]; then WHY="convention: orchestrate-$r exists"; SKILL="$skills/orchestrate-$r"; return; fi
+  if [ -d "$skills/orchestrate-$r/bin" ] && is_variant "$skills/orchestrate-$r"; then WHY="convention: orchestrate-$r exists"; SKILL="$skills/orchestrate-$r"; return; fi
   WHY="no variant for $r"; SKILL="$main"
 }
 
@@ -83,6 +83,9 @@ resolve() { # args: the command's own arguments
   skill_for_repo "$repo"
 }
 
+is_variant() { # <dir>: a project variant is a checkout of a project/* branch
+  case "$(git -C "$1" symbolic-ref --short -q HEAD 2>/dev/null)" in project/*) return 0 ;; *) return 1 ;; esac
+}
 variants() { # variant checkouts that share this repo's object store
   local common d
   common=$(git -C "$main" rev-parse --path-format=absolute --git-common-dir)
@@ -90,6 +93,7 @@ variants() { # variant checkouts that share this repo's object store
     d=${d%/}
     [ -d "$d/bin" ] || continue
     [ "$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$common" ] || continue
+    is_variant "$d" || continue                   # a lane of this repo checked out here is not a variant
     echo "$d"
   done
 }

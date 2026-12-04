@@ -86,6 +86,9 @@ MRETRO_PARENT="$repo" MRETRO_WORKTREE="$path" "$skill/bin/mretro" meta "$branch"
   exit 0
 fi
 path="$(dirname "$repo")/$name-$branch"
+# A repo kept under ~/.claude (the orchestrate skill itself) never gets lanes beside it: Claude Code would load each lane
+# as another skill (2026-12-05: orchestrate-merge-lock-per-repo showed up as a second /orchestrate). Lanes go in ~/code.
+case "$repo/" in "$HOME"/.claude/*) path="$HOME/code/$name-$branch" ;; esac
 if [ -d "$path" ]; then
   [ "$("$skill/bin/mslug" -C "$path")" = "$branch" ] || { echo 'mjob: existing directory is on a different branch' >&2; exit 1; }
   "$skill/bin/mhygiene" clean "$path"
