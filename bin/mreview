@@ -12,7 +12,6 @@
 set -euo pipefail
 wt=${1:?usage: mreview <worktree> [focus…]}; shift
 cd "$wt"
-git fetch -q origin
 branch=$("$(dirname "$(readlink -f "$0")")/mslug")
 repo=$(git rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
 # The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review.
@@ -32,6 +31,7 @@ if [ "${MREVIEW_IF_UNCOVERED:-0}" = 1 ]; then
 fi
 rm -f "$final" || { echo "mreview: could not withdraw the earlier review $final" >&2; exit 1; }
 out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
+git fetch -q origin   # after the withdrawal: a fetch that fails leaves no earlier verdict standing
 publish() { mv -f "$out" "$final"; echo "$final"; }
 focus=${*:-}
 rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."
