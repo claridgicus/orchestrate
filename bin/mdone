@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # mdone <branch|terminal>: remove a clean, idle lane with a verified landing receipt.
 set -euo pipefail
+# Every failure says where (warranbrooke-integration 2026-12-04: mdone exited 1 with no message).
+trap 'rc=$?; echo "mdone: stopped at line $LINENO (exit $rc): $BASH_COMMAND" >&2' ERR
 lane=${1:?usage: mdone <branch|terminal>}
 [[ "$lane" != --* ]] || { echo 'mdone: force removal is not supported; preserve and inspect the lane' >&2; exit 2; }
 bin=$(dirname "$(readlink -f "$0")")
@@ -24,7 +26,7 @@ gitbranch=""; drop_remote=0
 if [ -z "${machine:-}" ] && [ -d "$path" ]; then
   gitbranch=$(git -C "$path" symbolic-ref --short -q HEAD || true)
   if [ -n "$gitbranch" ] && [ -n "$(git -C "$path" ls-remote --heads origin "$gitbranch" 2>/dev/null)" ]; then
-    "$bin/mgitflow" merged "$path" >/dev/null 2>&1; mrc=$?
+    mrc=0; "$bin/mgitflow" merged "$path" >/dev/null 2>&1 || mrc=$?   # under set -e a bare failure exited silently
     if [ $mrc = 0 ]; then drop_remote=1
     elif [ $mrc = 3 ] && [[ "$gitbranch" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then drop_remote=1; fi
   fi

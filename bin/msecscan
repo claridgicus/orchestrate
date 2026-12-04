@@ -10,7 +10,7 @@ What is scanned: origin/<default branch> of the repo, in a scan worktree of its 
                   --metrics=off) and trivy (misconfigurations) on AWS through mremote, falling back to a pinned
                   local docker run only when AWS can't take it (exit 75).
   deep (weekly)   alternating: deepsec (`deepsec scan` + `process --agent claude` + `export`, in the repo's .deepsec
-                  workspace) and Cloudflare's security-audit skill (a headless, read-only `claude -p` audit of the
+                  workspace) and Cloudflare's security-audit skill (a headless, read-only audit, by codex by default (MSECSCAN_AGENT), of the
                   scan tree following ~/.claude/skills/security-audit, its ledger in ~/security-audit-skill/<repo>/
                   run-<N>). A repo with no deepsec workspace gets the skill every time. Due early when 200+ commits
                   landed since the last deep run. At most MSECSCAN_DEEP_SLOTS (1) deep runs at once.
@@ -57,6 +57,9 @@ DEEP_EVERY = float(os.environ.get('MSECSCAN_DEEP_D', '7')) * 86400
 DEEP_COMMITS = int(os.environ.get('MSECSCAN_DEEP_COMMITS', '200'))
 DEEP_SLOTS = int(os.environ.get('MSECSCAN_DEEP_SLOTS', '1'))
 MODEL = os.environ.get('MSECSCAN_MODEL', 'claude-opus-5-5')
+# The deep layer's agent (James 2026-12-04: "lets use codex for audits"; the Claude pool is for lanes): codex runs
+# deepsec's process step and the security-audit skill. MSECSCAN_AGENT or a repo's `agent=` (codex|claude) overrides.
+AGENT = os.environ.get('MSECSCAN_AGENT', 'codex')
 IMAGES = {
     'osv': 'ghcr.io/google/osv-scanner:v2.7.0',
     'semgrep': 'semgrep/semgrep:1.187.0',
@@ -404,7 +407,7 @@ def deep(repo, out, dry):
         pa = ['--project-id', proj] if proj else []
         log = []
         for cmd, to in ((['scan', '--root', tree, *pa], 3600),
-                        (['process', '--agent', 'claude', '--concurrency', '2', '--root', tree, *pa], 6 * 3600)):
+                        (['process', '--agent', repo_conf(repo).get('agent', AGENT), '--concurrency', '2', '--root', tree, *pa], 6 * 3600)):
             rc, o, e = run([ds, *cmd], cwd=ws, timeout=to)
             log.append(o[-4000:] + e[-4000:])
             if rc:
@@ -437,11 +440,17 @@ def deep(repo, out, dry):
         tools = ['Read', 'Grep', 'Glob', 'Agent', 'Task', f'Write({rd}/**)', f'Edit({rd}/**)', 'Bash(git log:*)',
                  'Bash(git show:*)', 'Bash(git ls-files:*)', f'Bash(node {SKILL}/validate-findings.cjs:*)',
                  f'Bash(node {SKILL}/validate-coverage-ledger.cjs:*)', f'Bash(mkdir -p {rd}:*)']
-        cmd = ['claude', '-p', '--model', MODEL, '--restricted', '--strict-mcp-config',
-               '--tools', 'Read,Grep,Glob,Bash,Write,Edit,Agent', '--allowedTools', *tools,
-               '--disallowedTools', 'WebFetch', 'WebSearch', 'NotebookEdit', '--permission-mode', 'dontAsk',
-               '--no-session-persistence', '--output-format', 'text', '--add-dir', str(SKILL), '--add-dir', str(base),
-               '--', brief]
+        if repo_conf(repo).get('agent', AGENT) == 'codex':
+            # Codex: the run folder is its workspace (the only place it can write); the target is read-only to it; the
+            # workspace-write sandbox has no network, which the skill's "never contact a host" rule wants anyway.
+            cmd = ['codex', 'exec', '-C', str(rd), '-s', 'workspace-write', '--skip-git-repo-check', '--ephemeral',
+                   '-o', str(rd / 'last-message.txt'), brief]
+        else:
+            cmd = ['claude', '-p', '--model', MODEL, '--restricted', '--strict-mcp-config',
+                   '--tools', 'Read,Grep,Glob,Bash,Write,Edit,Agent', '--allowedTools', *tools,
+                   '--disallowedTools', 'WebFetch', 'WebSearch', 'NotebookEdit', '--permission-mode', 'dontAsk',
+                   '--no-session-persistence', '--output-format', 'text', '--add-dir', str(SKILL), '--add-dir', str(base),
+                   '--', brief]
         env = {k: v for k, v in os.environ.items() if k != 'CLAUDECODE'}
         rd.mkdir(parents=True, exist_ok=True)
         try:
