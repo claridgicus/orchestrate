@@ -16,14 +16,29 @@ gh=${GH_BIN:-gh}
 
 case "$cmd" in
 status)
-  repo=${1:-$PWD}; cd "$repo" || exit 2
-  run=$(timeout 60 "$gh" run list --workflow deploy.yml --branch main --status completed --limit 1 --json databaseId,conclusion,headSha 2>/dev/null) \
+  repo=${1:-$PWD}
+  # Run from a role's folder (~/.cache/orchestrate/<merge|leads|orch>/<repo>[/…], not a git repo) it means that repo
+  # (warranbrooke-integration 2026-12-04: the merge orchestrator's call read "gh run list failed").
+  if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+    case "$repo/" in "$HOME"/.cache/orchestrate/*/*/*) r=${repo#"$HOME"/.cache/orchestrate/*/}; r=${r%%/*}; [ -d "$HOME/code/$r" ] && repo="$HOME/code/$r" ;; esac
+  fi
+  cd "$repo" || exit 2
+  dflt=$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##'); dflt=${dflt:-main}
+  run=$(timeout 60 "$gh" run list --workflow deploy.yml --branch "$dflt" --status completed --limit 1 --json databaseId,conclusion,headSha 2>/dev/null) \
     || { echo "unknown: gh run list failed"; exit 2; }
   id=$(jq -r '.[0].databaseId // empty' <<<"$run"); sha=$(jq -r '.[0].headSha // "" | .[0:9]' <<<"$run")
   [ -n "$id" ] || { echo "unknown: no finished deploy run on main"; exit 2; }
   jobs=$(timeout 60 "$gh" run view "$id" --json jobs --jq '.jobs[] | [.name, (.conclusion // "")] | @tsv' 2>/dev/null) \
     || { echo "unknown: gh run view $id failed"; exit 2; }
   red=$(awk -F'\t' -v re="${MMAIN_RED_JOBS:-^(stack|e2e)}" 'tolower($1) !~ /shopify-config/ && tolower($1) ~ re && ($2 == "failure" || $2 == "timed_out") {print $1}' <<<"$jobs" | paste -sd, -)
+  # A cancelled deploy of the branch's current tip never shipped it (a job past its timeout reads "cancelled";
+  # warranbrooke-integration 2026-12-04: a hung build read green). One a newer run superseded doesn't count.
+  if [ -z "$red" ]; then
+    tip=$(git rev-parse -q --verify "origin/$dflt^{commit}" 2>/dev/null); full=$(jq -r '.[0].headSha // ""' <<<"$run")
+    if [ -n "$tip" ] && [ "$full" = "$tip" ]; then
+      red=$(awk -F'\t' -v re="${MMAIN_RED_JOBS:-^(stack|e2e)}" 'tolower($1) !~ /shopify-config/ && tolower($1) ~ re && $2 == "cancelled" {print $1 " (cancelled)"}' <<<"$jobs" | paste -sd, -)
+    fi
+  fi
   if [ -n "$red" ]; then echo "red: $red failed in deploy run $id ($sha)"; exit 1; fi
   echo "green: deploy run $id ($sha)"; exit 0 ;;
 tagged)
