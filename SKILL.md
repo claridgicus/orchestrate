@@ -141,6 +141,12 @@ Every question for the user (relayed from a worker, a stuck job, a landing choic
 3. **Relay the answer** to the worker's pane (`send-keys` for a menu option, `agent prompt` for free text) and record it as a `decision` concept when it's a decision.
 Don't list the questions themselves in the text; the text is context, the poll is the ask.
 
+**Logic questions come with a diagram** (James 2026-12-05). When the decision turns on how something flows, branches, orders or connects (a state machine, a data flow, which branch lands where, what happens on retry, two designs side by side), show it, don't just describe it:
+- In the context text, one small plain-text diagram of the conundrum: boxes and arrows, a sequence, a branch tree or a before/after. ASCII or box-drawing characters, 60 columns or fewer, labelled with the real names (services, branches, states, tables). Mark where the options differ (`◀ A`, `◀ B`) or where the problem is (`✗`).
+- In the poll, give each option a `preview` with its own diagram (the dialog shows it monospace beside the options), so James compares the outcomes, not prose.
+- Keep it to what the decision needs: one diagram, not a design document. A plain yes/no or a naming choice needs none.
+- Use the lane's own diagram when its question file has one (lane managers and doers draw one with every logic question).
+
 ## Keeping the vault true (brainz hygiene)
 Lessons from recipe (2026-11-01): concepts kept saying "on branch X" with pre-rebase hashes after landing, there was no single place showing what is built vs in flight, two writers recorded the same decision differently, and lanes didn't know about each other.
 - **`platform-state` concept.** Keep one `platform-state` concept per vault: what's on main (last landed commit per area), what's in flight (lane → task → branch), what's blocked on the user. Update it at every landing and launch. Workers read it at the start.
