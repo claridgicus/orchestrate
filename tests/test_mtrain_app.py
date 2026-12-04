@@ -58,6 +58,25 @@ class TrainAppTest(test_hygiene.HygieneTest):
         self.assertIn('has no checks', p.stdout)
         self.assertIn('would push', p.stdout)
 
+    def test_the_verdict_is_read_again_at_landing(self):
+        # The gate passes, but by then the lane's cached review reads P1 (2026-12-04: a verdict that failed open must not
+        # survive to the push): nothing is pushed.
+        (self.repo / 'flip.sh').write_text(
+            'f="$HOME/.cache/orchestrate/review-feature.md"\n'
+            'sed -i "s/^VERDICT: CLEAN$/codex\\n- [P1] found late\\nVERDICT: FINDINGS/" "$f"\n')
+        self.git('add', '-A'); self.git('commit', '-qm', 'flip'); self.git('push', '-q', 'origin', 'HEAD:main')
+        (self.conf / 'checks').write_text('flip: sh flip.sh\n')
+        self.env['MTRAIN_NO_REVIEW'] = '0'
+        p = self.train(ok=False)
+        self.assertIn("feature's review reads P1 at landing", p.stderr)
+        self.assertNotIn('would push', p.stdout)
+
+    def test_a_clean_verdict_still_lands(self):
+        (self.conf / 'checks').write_text('good: sh ok.sh\n')
+        self.env['MTRAIN_NO_REVIEW'] = '0'
+        p = self.train()
+        self.assertIn('would push', p.stdout)
+
     def test_a_repo_on_another_branch_is_refused(self):
         self.git('push', '-q', 'origin', 'HEAD:master')
         self.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/master')

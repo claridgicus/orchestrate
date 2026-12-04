@@ -20,7 +20,14 @@ fi
 "$helper" clean "$PWD"
 # Rebase can change the commit; the review sticks to the diff (mreview-cache, James 2026-11-24): Codex is asked
 # only when no finished review covers this diff.
-"$(dirname "$(readlink -f "$0")")/mreview-cache" ensure "$PWD" >/dev/null
+# Both must pass, against the base this lands on: mreview-cache's verdict (fails closed: a parse or IO failure is
+# ERROR) and mhygiene's record check (which asks mreview-cache for the identity).
+export MREVIEW_BASE=origin/main
+v=$("$(dirname "$(readlink -f "$0")")/mreview-cache" ensure "$PWD")
+[[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "mland: review blocked ($v); retain lane" >&2; exit 1; }
+# Read again right before each push: a verdict that changed during the gate (a corrected review) still blocks.
+recheck_review() { local v2; v2=$("$(dirname "$(readlink -f "$0")")/mreview-cache" verdict "$PWD")
+  [[ "$v2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "mland: review reads ${v2:-nothing} at the push; not pushed, retain lane" >&2; exit 1; }; }
 "$helper" reviewed "$PWD" || { echo 'mland: review blocked; retain lane' >&2; exit 1; }
 source=$(git rev-parse HEAD)
 finish_landing() {
@@ -36,6 +43,7 @@ if git log --format=%B origin/main..HEAD | grep -q '^Manifold-Gate: light'; then
   git merge-base --is-ancestor origin/main HEAD || { echo "mland: origin/main moved during checks; re-run" >&2; exit 1; }
   "$helper" clean "$PWD"
   [ "$(git rev-parse HEAD)" = "$source" ] || { echo 'mland: HEAD moved during gate' >&2; exit 1; }
+  recheck_review
   ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin "$source:refs/heads/main"
   echo "mland: pushed $source"; finish_landing; exit 0
 fi
@@ -46,6 +54,7 @@ git fetch -q origin
 git merge-base --is-ancestor origin/main HEAD || { echo "mland: origin/main moved during checks; re-run" >&2; exit 1; }
 "$helper" clean "$PWD"
 [ "$(git rev-parse HEAD)" = "$source" ] || { echo 'mland: HEAD moved during gate' >&2; exit 1; }
+recheck_review
 ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin "$source:refs/heads/main"
 echo "mland: pushed $source"
 finish_landing

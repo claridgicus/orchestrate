@@ -31,6 +31,9 @@ helper="$here/mhygiene"
 mkdir -p "$HOME/.cache/orchestrate"; exec 8>"$HOME/.cache/orchestrate/mtrain.lock"; flock 8
 # Landings run on the reserved landing block (mheavy: 24-31), never queued behind lane tests.
 export MHEAVY_LANDING=1
+# The train cherry-picks each lane from origin/main, so every review lookup is of the diff against origin/main (an
+# inherited MREVIEW_BASE, e.g. a stacked lane's parent, would review a shorter diff than the one that lands).
+export MREVIEW_BASE=origin/main
 flaky_file=${MTRAIN_FLAKY_FILE:-$HOME/.cache/orchestrate/flaky-tests.txt}
 # Stopping rule (James 2026-11-05, Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P1 blocks; a review
 # whose findings are P2 or lower ships, its findings written as follow-ups to file in Brainz (mreview-cache).
@@ -140,7 +143,10 @@ squash_lane() {
 }
 build_train() {
   git reset -q --hard "$train_base" || return 1
-  landed=(); sources=(); paths=()
+  # Untracked files a failed gate left (fixtures, outputs) must not carry into the next train's gate; ignored ones
+  # (node_modules) stay.
+  git clean -fdq || return 1
+  landed=(); sources=(); paths=(); branches=()
   local wt name head base commits before v
   for wt in "$@"; do
     name=$(basename "$wt"); head=$(git -C "$wt" rev-parse HEAD)
@@ -158,7 +164,7 @@ build_train() {
       if [ "${MTRAIN_NO_SQUASH:-0}" != 1 ] && ! squash_lane "$wt" "$before" "$base" "$head"; then
         git reset -q --hard "$before"; dropped+=("$name (could not squash)"); continue
       fi
-      landed+=("$name"); sources+=("$head"); paths+=("$wt")
+      landed+=("$name"); sources+=("$head"); paths+=("$wt"); branches+=("$(git -C "$wt" symbolic-ref --short -q HEAD || true)")
     else git cherry-pick --abort >/dev/null 2>&1; git reset -q --hard "$before"; dropped+=("$name (conflict)"); fi
   done
   lanes_tip=$(git rev-parse HEAD)   # the lanes alone, before any regenerated-artifacts commit
@@ -222,10 +228,17 @@ run_app_gate() {
   "$here/mchecks" script "$PWD" origin/main "$ld" remote > "$ld/mready-checks.sh" && "$here/mchecks" script "$PWD" origin/main "$ld" local > "$ld/local-checks.sh" \
     || { echo "mtrain: the repo's checks could not be read" | tee "$log"; gate_ok=0; return; }
   chmod +x "$ld/mready-checks.sh" "$ld/local-checks.sh"
-  : > "$log"; local installed=0 ran=0
-  if grep -q '^check ' "$ld/mready-checks.sh"; then
+  : > "$log"; local installed=0 ran=0 r has_remote=0 has_local=0
+  # Which parts have checks, read once and kept: "no checks" must mean grep found none (exit 1), never that it couldn't
+  # read the script (exit 2: a full disk), and a later read can't shrink what the gate must prove.
+  grep -q '^check ' "$ld/mready-checks.sh"; r=$?; [ $r = 0 ] && has_remote=1
+  [ $r -le 1 ] || { echo "mtrain: could not read the generated checks $ld/mready-checks.sh (grep exit $r)" | tee -a "$log"; gate_ok=0; return; }
+  grep -q '^check ' "$ld/local-checks.sh"; r=$?; [ $r = 0 ] && has_local=1
+  [ $r -le 1 ] || { echo "mtrain: could not read the generated checks $ld/local-checks.sh (grep exit $r)" | tee -a "$log"; gate_ok=0; return; }
+  if [ $has_remote = 1 ]; then
     ran=1; echo "mtrain: app gate (the repo's ready checks) on the train tip (log $log)"
-    "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
+    # MREMOTE_REV: AWS runs exactly the train tip, whatever the caller's environment names.
+    MREMOTE_REV=$(git rev-parse HEAD) "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
     if [ $rc = 75 ]; then
       echo "mtrain: AWS can't take the gate (75); it runs here" | tee -a "$log"
       install_app >>"$log" 2>&1 || { gate_ok=0; return; }; installed=1
@@ -233,13 +246,13 @@ run_app_gate() {
     fi
     [ $rc = 0 ] || gate_ok=0
   fi
-  if grep -q '^check ' "$ld/local-checks.sh"; then
+  if [ $has_local = 1 ]; then
     ran=1; [ $installed = 1 ] || { install_app >>"$log" 2>&1 || { gate_ok=0; return; }; }
     MHEAVY_LANDING=1 timeout 3700 mheavy timeout 3600 "$ld/local-checks.sh" >>"$log" 2>&1 || gate_ok=0
   fi
   [ $ran = 1 ] || { echo "mtrain: $(basename "$repo") has no checks; the reviews are its gate" | tee -a "$log"; return; }
   # A pass needs its proof: every part that ran printed its summary line.
-  local parts=0; grep -q '^check ' "$ld/mready-checks.sh" && parts=$((parts + 1)); grep -q '^check ' "$ld/local-checks.sh" && parts=$((parts + 1))
+  local parts=$((has_remote + has_local))
   if [ "$gate_ok" = 1 ] && [ "$(grep -c '^mchecks: .* all passed' "$log")" -lt "$parts" ]; then
     echo "mtrain: the app gate exited 0 without its summary line; treating it as FAILED" | tee -a "$log"; gate_ok=0
   fi
@@ -373,6 +386,22 @@ if [ $gate_ok = 0 ]; then
     echo "mtrain: gate:merge FAILED, nothing pushed (log $log)" >&2; exit 1
   fi
 fi
+# lane_verdict <i>: lane i's cached verdict, valid only while its worktree is still on the branch and commit the gate
+# ran (another branch checked out there would be another lane's review); otherwise "MOVED".
+lane_verdict() {
+  local i=$1 b h
+  b=$(git -C "${paths[$i]}" symbolic-ref --short -q HEAD || true); h=$(git -C "${paths[$i]}" rev-parse HEAD 2>/dev/null)
+  if [ "$b" != "${branches[$i]:-}" ] || [ "$h" != "${sources[$i]}" ]; then echo "MOVED(${b:-detached}@${h:0:7})"; return; fi
+  "$here/mreview-cache" verdict "${paths[$i]}"
+}
+# The review gate, read once more right before anything merges or is pushed (2026-12-04: a verdict parse failed open on
+# a full /tmp): each lane's cached verdict must still be CLEAN or P2ONLY, at the commit the gate ran on.
+if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+  for i in "${!paths[@]}"; do
+    v=$(lane_verdict "$i"); [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] \
+      || { echo "mtrain: ${landed[$i]}'s review reads $v at landing (gated ${sources[$i]:0:7} on ${branches[$i]:-?}); nothing pushed" >&2; exit 1; }
+  done
+fi
 [ "${MTRAIN_DRY_PUSH:-0}" = 1 ] && { echo "mtrain: would push $(git rev-parse --short HEAD): ${landed[*]}"; pushed=0; exit 0; }   # tests only
 git fetch -q origin || exit 1
 git merge-base --is-ancestor origin/main HEAD || { echo "mtrain: origin/main moved during the gate; re-run" >&2; exit 1; }
@@ -405,8 +434,12 @@ if [ "$pr_mode" = 1 ]; then
     # Nothing merges without both sign-offs on its head (James 2026-12-03).
     unsigned=""
     for c in orchestrate/ready orchestrate/gate; do "$here/mgitflow" signed "${paths[$i]}" "$c" >/dev/null 2>&1 || unsigned+=" $c"; done
+    # And its review, read again right before its own merge: a verdict corrected while earlier PRs merged still blocks.
+    if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+      v=$(lane_verdict "$i"); [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] || unsigned+=" review($v)"
+    fi
     if [ -n "$unsigned" ]; then
-      echo "mtrain: PR #$n (${landed[$i]}) is missing its sign-off ($unsigned ) at ${sources[$i]:0:12}; ${i} lane(s) before it are on main. Nothing more merged." >&2
+      echo "mtrain: PR #$n (${landed[$i]}) is missing its sign-off or review ($unsigned ) at ${sources[$i]:0:12}; ${i} lane(s) before it are on main. Nothing more merged." >&2
       [ "$i" = 0 ] && exit 1
       paths=("${paths[@]:0:$i}"); sources=("${sources[@]:0:$i}"); landed=("${landed[@]:0:$i}"); partial=1; break
     fi
@@ -435,6 +468,11 @@ if [ "$pr_mode" = 1 ]; then
     git reset -q --hard origin/main
   fi
 else
+  # The verdicts once more, right before this push (the PR lookups above take time; a review corrected meanwhile).
+  if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
+    for i in "${!paths[@]}"; do v=$(lane_verdict "$i"); [[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] \
+      || { echo "mtrain: ${landed[$i]}'s review reads $v at the push; nothing pushed" >&2; exit 1; }; done
+  fi
   ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin HEAD:main || exit 1
   # A lane that does have a PR (in a train that landed by push): close it, pointing at the commit, and drop its branch.
   for i in "${!paths[@]}"; do
