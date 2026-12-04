@@ -6,7 +6,8 @@
 #   3. the gate (checks.sh: bun install, bun run check, cfn-lint, actionlint) through mheavy, in the foreground
 #   4. the Codex review of the diff (mreview-cache ensure): a P1 blocks; CLEAN or P2-only sticks to the diff, so
 #      land.sh never asks again for an unchanged diff
-#   5. the READY summary block for the JOB READY report, and (only with no ✗) the ready marker, written exactly
+#   5. the READY summary block for the JOB READY report, and (only with no ✗, and only when mreview-cache verdict,
+#      read again just before, is CLEAN or P2ONLY) the ready marker, written exactly
 #      as mready writes it: ~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>". The sha is the
 #      one the gate passed on; if HEAD moved or the tree changed meanwhile, no marker is written.
 # Seams: NF_READY_NO_REVIEW=1 (skip step 4), ORCH_BIN (where mreview-cache lives), NF_CHECKS (checks.sh).
@@ -79,6 +80,12 @@ if printf '%s\n' "${results[@]}" | grep -q '^✗'; then echo "ready: NOT ready �
 # SHA is the branch's current HEAD. Same path and format as mready's, written only for the sha that was checked.
 if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$orch_bin/mhygiene" clean "$root" 2>/dev/null; then
   echo "ready: NOT ready — HEAD or the tree changed while the checks ran (checked ${sha:0:7}, now $(git rev-parse --short HEAD)); re-run ready.sh --no-rebase." >&2; exit 1
+fi
+# The review gate fails closed (2026-12-04: a parse that died on a full /tmp printed "P2 or lower only — lands"
+# over three real P1s). Re-read the cached verdict for exactly this commit; only CLEAN or P2ONLY writes a marker.
+if [ "${NF_READY_NO_REVIEW:-0}" != 1 ] && [ -n "$(git diff --name-only "$(git merge-base HEAD origin/main)" HEAD)" ]; then
+  rv2=$("$orch_bin/mreview-cache" verdict "$root")
+  [[ "$rv2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "ready: NOT ready — the review verdict for ${sha:0:7} reads ${rv2:-nothing} on re-check (only CLEAN or P2ONLY lands); re-run ready.sh --no-rebase." >&2; exit 1; }
 fi
 branch=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
 marker="$HOME/.cache/orchestrate/ready/$branch"

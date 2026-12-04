@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# test_mreview_cache.sh: the review verdict fails closed (2026-12-04: /tmp hit ENOSPC, tac failed while the review
+# was parsed, a review holding three [P1]s classified P2ONLY and ready.sh wrote the ready marker).
+# Covers mreview-cache verdict/ensure and config/new-funneled/ready.sh's marker. Runs in a throwaway HOME; touches
+# nothing real. Usage: bash tests/test_mreview_cache.sh
+set -u
+ROOT=$(readlink -f "$(dirname "$0")/..")
+MRC=${MRC:-$ROOT/bin/mreview-cache}   # MRC=<path>: test another copy (it needs mslug beside it)
+READY=$ROOT/config/new-funneled/ready.sh
+T=$(mktemp -d); trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+export HOME=$T GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+fail=0
+check() { # name expected actual
+  if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2] got [$3]"; fail=1; fi
+}
+
+# A new-funneled checkout with one lane worktree (fix/lane → slug "lane") one commit ahead of origin/main.
+git init -q --bare -b main "$T/origin.git"
+git init -q -b main "$T/code/new-funneled"; cd "$T/code/new-funneled" || exit 1
+echo a > a; git add a; git commit -qm init; git remote add origin "$T/origin.git"; git push -q origin main
+git fetch -q origin; git remote set-head origin main >/dev/null
+lane=$T/code/new-funneled-lane
+git worktree add -q -b fix/lane "$lane" origin/main 2>/dev/null
+cd "$lane" || exit 1; echo b > b; git add b; git commit -qm "feat: b"
+sha=$(git rev-parse HEAD)
+rf=$HOME/.cache/orchestrate/review-lane.md; mkdir -p "$(dirname "$rf")"
+
+# review <kind>: a finished review of this commit. The answer is ~900 KB (as nf-gateway's was), so any parse that
+# copies it through a here-document or a temp file needs room in TMPDIR.
+review() {
+  { echo "REVIEWED-SHA $sha"; echo "user"; echo "prompt mentions [P1] and P0 here"; echo "codex"
+    case $1 in
+      p1) echo "- [P1] the gate fails open"; echo "1. **[P1]** the marker is written anyway" ;;
+      p2) echo "- [P2] a nit"; echo "No [P0] or [P1] problems." ;;
+    esac
+    head -c 900000 /dev/zero | tr '\0' 'x' | fold -w 100
+    echo
+    case $1 in clean) echo "VERDICT: CLEAN" ;; noverdict) ;; *) echo "VERDICT: FINDINGS" ;; esac
+    echo "REVIEW-DONE"; } > "$rf"
+}
+
+# A broken toolbox: tac and mktemp that fail, and an unwritable TMPDIR (what a full /tmp looks like to bash).
+bad=$T/badbin; mkdir -p "$bad" "$T/fulltmp"
+printf '#!/bin/sh\necho "tac: write error: No space left on device" >&2\nexit 1\n' > "$bad/tac"
+printf '#!/bin/sh\necho "mktemp: No space left on device" >&2\nexit 1\n' > "$bad/mktemp"
+chmod +x "$bad"/*; chmod 555 "$T/fulltmp"
+full() { PATH="$bad:$PATH" TMPDIR=$T/fulltmp "$@"; }
+
+# mreview-cache verdict
+review p1;    check "P1 review → P1" P1 "$("$MRC" verdict "$lane")"
+review p1;    check "P1 review, full TMPDIR and failing tac → P1" P1 "$(full "$MRC" verdict "$lane" 2>/dev/null)"
+review p2;    check "P2-only review → P2ONLY" P2ONLY "$("$MRC" verdict "$lane")"
+check "P2ONLY writes the follow-ups" yes "$(grep -q '\[P2\] a nit' "$HOME"/.cache/orchestrate/followups/lane-*.md && echo yes)"
+check "follow-ups hold the answer only" no "$(grep -q 'prompt mentions' "$HOME"/.cache/orchestrate/followups/lane-*.md && echo yes || echo no)"
+rm -rf "$HOME/.cache/orchestrate/followups"
+review p2;    check "P2-only, full disk → still P2ONLY" P2ONLY "$(full "$MRC" verdict "$lane" 2>/dev/null)"
+check "a follow-ups write that fails leaves no partial file" 0 "$(find "$HOME/.cache/orchestrate/followups" -type f 2>/dev/null | wc -l)"
+review clean; check "CLEAN review → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
+review noverdict; check "no VERDICT line → ERROR" ERROR "$("$MRC" verdict "$lane")"
+realawk=$(command -v awk)   # an awk that dies on the classifier's program only (the patch-id one still runs)
+printf '#!/bin/sh\ncase "$*" in *VERDICT*) exit 2 ;; esac\nexec %s "$@"\n' "$realawk" > "$bad/awk"; chmod +x "$bad/awk"
+review p2;    check "awk dies → ERROR, not P2ONLY" ERROR "$(PATH="$bad:$PATH" "$MRC" verdict "$lane" 2>/dev/null)"
+rm "$bad/awk"
+review p1; chmod 000 "$rf"
+check "unreadable review → not covered (NONE)" NONE "$("$MRC" verdict "$lane" 2>/dev/null)"
+printf '#!/bin/sh\nexit 0\n' > "$T/noop-mreview"; chmod +x "$T/noop-mreview"
+check "unreadable review → ensure says ERROR" ERROR "$(MREVIEW_BIN=$T/noop-mreview "$MRC" ensure "$lane" 2>/dev/null)"
+chmod 644 "$rf"
+
+# ready.sh: the marker is written only for CLEAN or P2ONLY, read again right before it is written.
+ob=$T/orchbin; mkdir -p "$ob" "$T/bin"
+ln -s "$ROOT/bin/mslug" "$ob/mslug"
+printf '#!/bin/sh\n[ -z "$(git -C "$2" status --porcelain --untracked-files=all)" ]\n' > "$ob/mhygiene"
+printf '#!/bin/sh\nexec "$@"\n' > "$T/bin/mheavy"
+printf '#!/bin/sh\necho "checks summary"\necho "nf-gate: all checks passed ($(git -C "$1" rev-parse HEAD))"\n' > "$T/checks.sh"
+# ORCH_BIN's mreview-cache: the real one, with MRC_ENV applied (e.g. the full-disk toolbox) and MRC_ENSURE
+# overriding only what ensure answers (to show the re-check, not ensure's word, decides).
+cat > "$ob/mreview-cache" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = ensure ] && [ -n "\${MRC_ENSURE:-}" ] && { echo "\$MRC_ENSURE"; exit 0; }
+if [ "\${MRC_FULL:-0}" = 1 ]; then PATH="$bad:\$PATH" TMPDIR=$T/fulltmp exec "$MRC" "\$@"; fi
+exec "$MRC" "\$@"
+EOF
+chmod +x "$ob/mreview-cache" "$ob/mhygiene" "$T/bin/mheavy" "$T/checks.sh"
+marker=$HOME/.cache/orchestrate/ready/fix/lane
+run_ready() { (cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_CHECKS=$T/checks.sh MREVIEW_BIN=$T/noop-mreview "$@" "$READY" --no-rebase >"$T/ready.out" 2>&1); echo $?; }
+
+rm -rf "$HOME/.cache/orchestrate/ready"; review p1
+check "ready: P1 review → exit 1" 1 "$(run_ready env)"
+check "ready: P1 review → no marker" no "$([ -e "$marker" ] && echo yes || echo no)"
+
+rm -rf "$HOME/.cache/orchestrate/ready"; review p1
+check "ready: P1 review on a full disk → exit 1" 1 "$(run_ready env MRC_FULL=1)"
+check "ready: P1 review on a full disk → no marker" no "$([ -e "$marker" ] && echo yes || echo no)"
+
+rm -rf "$HOME/.cache/orchestrate/ready"; review p1
+check "ready: ensure says P2ONLY, re-check says P1 → exit 1" 1 "$(run_ready env MRC_ENSURE=P2ONLY)"
+check "ready: … → no marker" no "$([ -e "$marker" ] && echo yes || echo no)"
+check "ready: … → says why" yes "$(grep -q 'reads P1 on re-check' "$T/ready.out" && echo yes)"
+
+rm -rf "$HOME/.cache/orchestrate/ready"; review noverdict
+check "ready: ensure says CLEAN, re-check says ERROR → no marker" 1 "$(run_ready env MRC_ENSURE=CLEAN)"
+
+rm -rf "$HOME/.cache/orchestrate/ready"; review p2
+check "ready: P2-only review → exit 0" 0 "$(run_ready env)"
+check "ready: P2-only review → marker names HEAD" "$sha" "$(cut -d' ' -f1 "$marker" 2>/dev/null)"
+
+[ $fail = 0 ] && echo "all passed" || { echo "--- last ready.sh output"; cat "$T/ready.out"; }
+exit $fail

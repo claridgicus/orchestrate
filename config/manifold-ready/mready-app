@@ -157,6 +157,12 @@ if [ "$(git rev-parse HEAD)" != "$checked" ] || [ "$(git symbolic-ref --short -q
   echo "mready: HEAD, the branch or the working tree changed during the checks (checked ${checked:0:9}); re-run mready." >&2
   git status --short --untracked-files=all | head -10 >&2; exit 1
 fi
+# The review gate fails closed (2026-12-04: a parse that died on a full /tmp printed "P2 or lower only — lands"
+# over three real P1s). Re-read the cached verdict for exactly this commit; only CLEAN or P2ONLY writes a marker.
+if [ "${MREADY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
+  rv2=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" verdict "$root")
+  [[ "$rv2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "mready: NOT ready — the review verdict for ${checked:0:9} reads ${rv2:-nothing} on re-check (only CLEAN or P2ONLY lands); re-run mready --no-rebase." >&2; exit 1; }
+fi
 [ -d "$marker" ] && { rmdir "$marker" 2>/dev/null || { echo "mready: $marker is a directory; cannot write this one" >&2; exit 1; }; }
 mkdir -p "$(dirname "$marker")" && echo "$checked $onto $(date -Is)" > "$marker.tmp.$$" && mv "$marker.tmp.$$" "$marker" \
   || { echo "mready: could not write the ready marker $marker" >&2; exit 1; }

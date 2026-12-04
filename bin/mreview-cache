@@ -24,28 +24,52 @@ review_id() { # <wt> [base-ref]
   local base mb
   base=${2:-$(default_base "$1")}
   mb=$(git -C "$1" merge-base HEAD "$base" 2>/dev/null) || { echo "mreview-cache: no merge-base with $base" >&2; return 1; }
-  local p; p=$(git -C "$1" diff --binary "$mb" HEAD | git patch-id --verbatim | awk '{print $1}')
+  local p; p=$(git -C "$1" diff --binary "$mb" HEAD | git patch-id --verbatim | awk '{print $1}') || { echo "mreview-cache: could not take the diff's patch-id" >&2; return 1; }
   echo "${p:-empty}"
 }
 
 review_file() { local br; br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$1"); echo "$HOME/.cache/orchestrate/review-$br.md"; }
 
-# The severity of the review's answer (the text after Codex's last "codex" line): findings are tagged
-# [P0]..[P3] by the prompt; an older review without tags falls back to any bare P0/P1 mention.
+# The review's answer: the text after Codex's last "codex" line, in one awk pass over the file (no tac, no
+# here-string, no temp file: on 2026-12-04 /tmp hit ENOSPC, tac failed, the answer came out empty and a review
+# with three [P1]s classified P2ONLY). Fails (non-zero) when the file can't be read.
+answer() { # <file>
+  LC_ALL=C awk '/^codex$/{n=0; next} {a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}' "$1"
+}
+
+# The severity of the review's answer: findings are tagged [P0]..[P3] by the prompt; an older review without
+# tags falls back to any bare P0/P1 mention. Fails closed: any read or parse failure, or an answer that is not
+# one of the four, is ERROR, never P2ONLY or CLEAN.
 classify() { # <file> → CLEAN|P1|P2ONLY|ERROR
-  local f=$1 v answer
-  v=$(grep -aoE '^VERDICT: [A-Z]+' "$f" 2>/dev/null | tail -n1 | cut -d' ' -f2)
-  case "$v" in
-    CLEAN) echo CLEAN; return ;;
-    FINDINGS) ;;
-    *) echo ERROR; return ;;
-  esac
-  answer=$(tac "$f" | awk '/^codex$/{exit} {print}' | tac)
-  if grep -aqE '\[P[0-3]\]' <<<"$answer"; then
-    # A finding's tag leads its line ("- [P1] …", "1. **[P1]** …"); prose like "no [P0] or [P1] problems" is not one (2026-11-25).
-    grep -aqE '^[[:space:]]*([-*•]|[0-9]+[.)])?[[:space:]]*(\*\*)?\[P[01]\]' <<<"$answer" && { echo P1; return; }
-  elif grep -aqE '\bP[01]\b' <<<"$answer"; then echo P1; return; fi
-  echo P2ONLY
+  local f=$1 v rc
+  [ -r "$f" ] || { echo ERROR; return; }
+  v=$(LC_ALL=C awk '
+    /^VERDICT: [A-Z]+/ { split($0, w, " "); verdict = w[2] }
+    /^codex$/ { tagged = 0; p1tag = 0; bare = 0; next }
+    {
+      if ($0 ~ /\[P[0-3]\]/) tagged = 1
+      # A finding tag leads its line ("- [P1] …", "1. **[P1]** …"); prose like "no [P0] or [P1] problems" is not one (2026-11-25).
+      if ($0 ~ /^[ \t]*(-|\*|•|[0-9]+[.)])?[ \t]*(\*\*)?\[P[01]\]/) p1tag = 1
+      if ($0 ~ /(^|[^A-Za-z0-9_])P[01]([^A-Za-z0-9_]|$)/) bare = 1
+    }
+    END {
+      if (verdict == "CLEAN") print "CLEAN"
+      else if (verdict != "FINDINGS") print "ERROR"
+      else if (tagged ? p1tag : bare) print "P1"
+      else print "P2ONLY"
+    }' "$f" 2>/dev/null); rc=$?
+  [ $rc = 0 ] && [[ "$v" =~ ^(CLEAN|P1|P2ONLY|ERROR)$ ]] || v=ERROR
+  echo "$v"
+}
+
+# The follow-ups file for a P2ONLY verdict, written whole or not at all (a partial one would stick: it is only
+# written when missing). A failure here is reported, never turned into a different verdict.
+write_followups() { # <review file> <out> <branch> <id> <sha>
+  local f=$1 out=$2 tmp
+  tmp=$(mktemp "$out.XXXXXX" 2>/dev/null) || { echo "mreview-cache: could not write follow-ups $out" >&2; return 1; }
+  if { echo "# Follow-ups from the Codex review of $3 (diff $4, $5): P2 or lower, landed per the stopping rule"; echo
+       answer "$f" | sed '/^VERDICT/,$d'; } > "$tmp" && mv -f "$tmp" "$out"; then return 0; fi
+  rm -f "$tmp"; echo "mreview-cache: could not write follow-ups $out" >&2; return 1
 }
 
 verdict() { # <wt>
@@ -56,26 +80,27 @@ verdict() { # <wt>
   if ! grep -aqx "REVIEWED-DIFF $id" "$f" && ! grep -aqx "REVIEWED-SHA $sha" "$f"; then echo NONE; return; fi
   v=$(classify "$f")
   if [ "$v" = P2ONLY ]; then
-    br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$wt")
-    mkdir -p "$HOME/.cache/orchestrate/followups"
+    br=$("$here/mslug" -C "$wt")
     local out="$HOME/.cache/orchestrate/followups/$br-${id:0:8}.md"
-    [ -f "$out" ] || { echo "# Follow-ups from the Codex review of $br (diff $id, $sha): P2 or lower, landed per the stopping rule"; echo
-      tac "$f" | awk '/^codex$/{exit} {print}' | tac | sed '/^VERDICT/,$d'; } > "$out"
+    mkdir -p "$HOME/.cache/orchestrate/followups" && { [ -f "$out" ] || write_followups "$f" "$out" "$br" "$id" "$sha"; }
   fi
   echo "$v"
 }
 
+# Every answer is one of the known words; anything else (a crash, an empty line) is ERROR, which blocks.
+known() { local v; read -r v || v=""; [[ "$v" =~ ^(CLEAN|P1|P2ONLY|ERROR|NONE)$ ]] || v=ERROR; echo "$v"; }
+
 case "$cmd" in
   id) review_id "$wt" "${3:-$(default_base "$wt")}" ;;
-  verdict) verdict "$wt" ;;
+  verdict) verdict "$wt" | known ;;
   ensure)
-    v=$(verdict "$wt")
+    v=$(verdict "$wt" | known)
     if [ "$v" = NONE ] || [ "$v" = ERROR ]; then
       # mreview from PATH (~/.local/bin, or a test's fake), else the one beside this script (a Mac lane's PATH has none).
       rb=${MREVIEW_BIN:-$(command -v mreview || echo "$here/mreview")}
       "$rb" "$wt" >/dev/null 2>&1; v=$(verdict "$wt"); [ "$v" = NONE ] && v=ERROR
     fi
-    echo "$v" ;;
+    echo "$v" | known ;;
   file) review_file "$wt" ;;
   *) echo "mreview-cache: unknown command $cmd" >&2; exit 2 ;;
 esac

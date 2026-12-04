@@ -309,10 +309,13 @@ if [ -n "$deployed" ]; then
 fi
 bkey="bundles/$key-$H.bundle"  # refs inside are named per worktree, so the bundle is too
 if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/dev/null 2>&1; then
-  tmpb=$(mktemp --suffix=.bundle)
-  git -C "$root" bundle create -q "$tmpb" "refs/mremote/$key/head" "refs/mremote/$key/base" 2>/dev/null
-  aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/$bkey" || { rm -f "$tmpb"; log "bundle upload failed"; exit 75; }
-  rm -f "$tmpb"
+  # In a subshell with its own trap, so the bundle (tens of MB) is removed however this step ends; 2026-12-04: a
+  # run killed mid-upload left 3.5 GB of /tmp/tmp.*.bundle and /tmp hit ENOSPC. A bundle that failed to write (a
+  # full disk) is never uploaded.
+  ( tmpb=""; trap 'rm -f "$tmpb"' EXIT; trap 'exit 143' TERM INT HUP
+    tmpb=$(mktemp --suffix=.bundle) || exit 1
+    git -C "$root" bundle create -q "$tmpb" "refs/mremote/$key/head" "refs/mremote/$key/base" 2>/dev/null || exit 1
+    aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/$bkey" ) || { log "bundle create or upload failed"; exit 75; }
 fi
 ov=$(mktemp -d)
 # A ready-check script outside the worktree (mready writes its typecheck/tests scripts into its own tmp dir, and they
