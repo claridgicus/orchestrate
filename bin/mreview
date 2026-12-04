@@ -17,7 +17,11 @@ branch=$("$(dirname "$(readlink -f "$0")")/mslug")
 repo=$(git rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
 # The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review.
 base=${MREVIEW_BASE:-$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)}
-out="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$out")"
+# Each run writes its own private file and publishes it whole (rename) only once its footer is complete: nobody ever
+# reads a review in progress (its tail can be another review it printed) or two runs' lines mixed in one file.
+final="$HOME/.cache/orchestrate/review-$branch.md"; mkdir -p "$(dirname "$final")"
+out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
+publish() { mv -f "$out" "$final"; echo "$final"; }
 focus=${*:-}
 rules=""; [ -f "$repo/CLAUDE.md" ] && rules="Hold the change to the repository's rules in $repo/CLAUDE.md (and README.md's contributor section)."
 instructions="Review the changes on this branch: run git diff $base...HEAD and git log $base..HEAD in this repository, and read the changed files as needed. Review them as a senior engineer. Report only real problems, most severe first: correctness bugs, data loss or security issues, broken idempotency or migrations, missing tests for new behaviour, and violations of the repo's rules. $rules
@@ -88,7 +92,7 @@ fi
 if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$(dirname "$(readlink -f "$0")")/mhygiene" clean "$PWD"; then
   # Invalidate the cache; a review of a moving worktree is not evidence for either commit.
   printf '\nVERDICT: ERROR\nREVIEW-DONE %s\n' "$(date -Is)" >> "$out"
-  echo "$out"; exit 1
+  publish; exit 1
 fi
 echo "REVIEWED-SHA $sha" >> "$out"
 # Always an identity line: "none" when it couldn't be taken, so this review never counts as a legacy SHA-only one
@@ -98,4 +102,4 @@ echo "REVIEWED-DIFF ${id:-none}" >> "$out"
 # counts; a review that died (model at capacity, a crash) ends VERDICT: ERROR so nobody reads the echo.
 grep -qx 'VERDICT: \(CLEAN\|FINDINGS\)' "$out" || echo "VERDICT: ERROR (review did not finish: $(grep -m1 -o 'ERROR: .*' "$out" || echo 'no verdict'))" >> "$out"
 echo "REVIEW-DONE $(date -Is)" >> "$out"
-echo "$out"
+publish

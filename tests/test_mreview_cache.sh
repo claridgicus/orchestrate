@@ -113,6 +113,7 @@ check "mreview: codex timed out (124) over an embedded CLEAN → ERROR" ERROR "$
 check "mreview: codex killed (143) → ERROR" ERROR "$(mr 143)"
 check "mreview: codex failed (exit 1) → ERROR" ERROR "$(mr 1)"
 check "mreview: codex finished → CLEAN" CLEAN "$(mr 0)"
+check "mreview: publishes whole, leaves no run file" 0 "$(find "$HOME/.cache/orchestrate" -name 'review-*.run.*' | wc -l)"
 check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC" id "$lane")$" "$rf" && echo yes)"
 
 # ready.sh: the marker is written only for CLEAN or P2ONLY, read again right before it is written.

@@ -228,13 +228,14 @@ run_app_gate() {
   "$here/mchecks" script "$PWD" origin/main "$ld" remote > "$ld/mready-checks.sh" && "$here/mchecks" script "$PWD" origin/main "$ld" local > "$ld/local-checks.sh" \
     || { echo "mtrain: the repo's checks could not be read" | tee "$log"; gate_ok=0; return; }
   chmod +x "$ld/mready-checks.sh" "$ld/local-checks.sh"
-  : > "$log"; local installed=0 ran=0 f r
-  # "No checks" must mean grep found none (exit 1), never that it couldn't read the script (exit 2: a full disk).
-  for f in "$ld/mready-checks.sh" "$ld/local-checks.sh"; do
-    grep -q '^check ' "$f"; r=$?
-    [ $r -le 1 ] || { echo "mtrain: could not read the generated checks $f (grep exit $r)" | tee -a "$log"; gate_ok=0; return; }
-  done
-  if grep -q '^check ' "$ld/mready-checks.sh"; then
+  : > "$log"; local installed=0 ran=0 r has_remote=0 has_local=0
+  # Which parts have checks, read once and kept: "no checks" must mean grep found none (exit 1), never that it couldn't
+  # read the script (exit 2: a full disk), and a later read can't shrink what the gate must prove.
+  grep -q '^check ' "$ld/mready-checks.sh"; r=$?; [ $r = 0 ] && has_remote=1
+  [ $r -le 1 ] || { echo "mtrain: could not read the generated checks $ld/mready-checks.sh (grep exit $r)" | tee -a "$log"; gate_ok=0; return; }
+  grep -q '^check ' "$ld/local-checks.sh"; r=$?; [ $r = 0 ] && has_local=1
+  [ $r -le 1 ] || { echo "mtrain: could not read the generated checks $ld/local-checks.sh (grep exit $r)" | tee -a "$log"; gate_ok=0; return; }
+  if [ $has_remote = 1 ]; then
     ran=1; echo "mtrain: app gate (the repo's ready checks) on the train tip (log $log)"
     # MREMOTE_REV: AWS runs exactly the train tip, whatever the caller's environment names.
     MREMOTE_REV=$(git rev-parse HEAD) "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
@@ -245,13 +246,13 @@ run_app_gate() {
     fi
     [ $rc = 0 ] || gate_ok=0
   fi
-  if grep -q '^check ' "$ld/local-checks.sh"; then
+  if [ $has_local = 1 ]; then
     ran=1; [ $installed = 1 ] || { install_app >>"$log" 2>&1 || { gate_ok=0; return; }; }
     MHEAVY_LANDING=1 timeout 3700 mheavy timeout 3600 "$ld/local-checks.sh" >>"$log" 2>&1 || gate_ok=0
   fi
   [ $ran = 1 ] || { echo "mtrain: $(basename "$repo") has no checks; the reviews are its gate" | tee -a "$log"; return; }
   # A pass needs its proof: every part that ran printed its summary line.
-  local parts=0; grep -q '^check ' "$ld/mready-checks.sh" && parts=$((parts + 1)); grep -q '^check ' "$ld/local-checks.sh" && parts=$((parts + 1))
+  local parts=$((has_remote + has_local))
   if [ "$gate_ok" = 1 ] && [ "$(grep -c '^mchecks: .* all passed' "$log")" -lt "$parts" ]; then
     echo "mtrain: the app gate exited 0 without its summary line; treating it as FAILED" | tee -a "$log"; gate_ok=0
   fi

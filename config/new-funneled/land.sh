@@ -210,8 +210,12 @@ fi
 
 tip=$gate_tip
 [ -n "$tip" ] && [ "$(git rev-parse HEAD)" = "$tip" ] || { echo "land: the train moved after its gate passed (gated ${tip:0:7}); nothing pushed" >&2; exit 1; }
-# The review gate, read once more right before the push (2026-12-04: a verdict parse failed open on a full /tmp): each
-# lane's cached verdict must still be CLEAN or P2ONLY, at the commit the gate ran on.
+
+# 5. Fast-forward push.
+git fetch -q origin || exit 1
+git merge-base --is-ancestor origin/main HEAD || { echo "land: origin/main moved during the gate; re-run" >&2; exit 1; }
+# The review gate, read once more right before the push and after the fetch (2026-12-04: a verdict parse failed open
+# on a full /tmp): each lane's cached verdict must still be CLEAN or P2ONLY, at the commit the gate ran on.
 if [ "${LAND_NO_REVIEW:-0}" != 1 ]; then
   for i in "${!paths[@]}"; do
     v=$("$orch_bin/mreview-cache" verdict "${paths[$i]}"); h=$(git -C "${paths[$i]}" rev-parse HEAD)
@@ -221,10 +225,6 @@ if [ "${LAND_NO_REVIEW:-0}" != 1 ]; then
   done
 fi
 if [ "${LAND_DRY_PUSH:-0}" = 1 ]; then echo "land: would push $(git rev-parse --short HEAD) to origin/main: ${landed[*]} (dry run: no push, receipts or sync)"; dry=1; exit 0; fi
-
-# 5. Fast-forward push.
-git fetch -q origin || exit 1
-git merge-base --is-ancestor origin/main HEAD || { echo "land: origin/main moved during the gate; re-run" >&2; exit 1; }
 ORCHESTRATE_LAND=1 taskset -c 0-7 git push -q origin "$tip:refs/heads/main" || { echo "land: push refused; nothing landed" >&2; exit 1; }
 pushed=1
 echo "land: pushed $(git rev-parse --short HEAD): ${landed[*]}"
