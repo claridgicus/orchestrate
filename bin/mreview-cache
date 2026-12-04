@@ -40,13 +40,14 @@ answer() { # <file>
 # The severity of the review's answer: findings are tagged [P0]..[P3] by the prompt; an older review without
 # tags falls back to any bare P0/P1 mention. Only the final answer counts: its own VERDICT line (one in earlier tool
 # output does not carry over), and a leading [P0]/[P1] there beats VERDICT: CLEAN. Fails closed: any read or parse
-# failure, or an answer that is not one of the four, is ERROR, never P2ONLY or CLEAN.
+# failure, an answer that is not one of the four, or a transcript ending in a tool call is ERROR, never P2ONLY or CLEAN.
 classify() { # <file> → CLEAN|P1|P2ONLY|ERROR
   local f=$1 v rc
   [ -r "$f" ] || { echo ERROR; return; }
   v=$(LC_ALL=C awk '
     /^VERDICT: [A-Z]+/ { split($0, w, " "); verdict = w[2] }
-    /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; next }   # only the final answer counts
+    /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; unfinished = 0; next }   # only the final answer counts
+    /^exec$/ { unfinished = 1 }   # a tool call after the last answer: the run ended mid-work, its "VERDICT" is tool output
     {
       if ($0 ~ /\[P[0-3]\]/) tagged = 1
       # A finding tag leads its line ("- [P1] …", "1. **[P1]** …"); prose like "no [P0] or [P1] problems" is not one (2026-11-25).
@@ -54,7 +55,7 @@ classify() { # <file> → CLEAN|P1|P2ONLY|ERROR
       if ($0 ~ /(^|[^A-Za-z0-9_])P[01]([^A-Za-z0-9_]|$)/) bare = 1
     }
     END {
-      if (verdict != "CLEAN" && verdict != "FINDINGS") print "ERROR"
+      if (unfinished || (verdict != "CLEAN" && verdict != "FINDINGS")) print "ERROR"
       else if (verdict == "CLEAN" && !p1tag) print "CLEAN"   # a leading [P1] beats a CLEAN line
       else if (tagged ? p1tag : bare) print "P1"
       else print "P2ONLY"
@@ -77,8 +78,10 @@ verdict() { # <wt>
   local wt=$1 f id sha br v
   f=$(review_file "$wt"); [ -f "$f" ] || { echo NONE; return; }
   id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
-  # Cover by identity first; a review from before identities were recorded still covers its exact commit.
-  if ! grep -aqx "REVIEWED-DIFF $id" "$f" && ! grep -aqx "REVIEWED-SHA $sha" "$f"; then echo NONE; return; fi
+  # Cover by identity. A review that records one covers that diff only (the same HEAD against another base is
+  # another diff); a review from before identities were recorded still covers its exact commit.
+  if grep -aq '^REVIEWED-DIFF ' "$f"; then grep -aqx "REVIEWED-DIFF $id" "$f" || { echo NONE; return; }
+  elif ! grep -aqx "REVIEWED-SHA $sha" "$f"; then echo NONE; return; fi
   v=$(classify "$f")
   if [ "$v" = P2ONLY ]; then
     br=$("$here/mslug" -C "$wt")

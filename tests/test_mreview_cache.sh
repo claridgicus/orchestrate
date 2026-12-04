@@ -62,6 +62,14 @@ review p1clean; check "a leading [P1] beats VERDICT: CLEAN → P1" P1 "$("$MRC" 
 # An earlier VERDICT (in tool output before the final "codex") does not carry over to an unfinished answer.
 { echo "REVIEWED-SHA $sha"; echo "exec"; echo "VERDICT: CLEAN"; echo "codex"; echo "- [P1] half an answer"; } > "$rf"
 check "earlier VERDICT: CLEAN, unfinished final answer → ERROR" ERROR "$("$MRC" verdict "$lane")"
+# A run that ended in a tool call: the "VERDICT" it printed last is tool output, not the reviewer's answer.
+{ echo "REVIEWED-SHA $sha"; echo "codex"; echo "Looking."; echo "exec"; echo "cat tests/x"; echo "VERDICT: CLEAN"; } > "$rf"
+check "transcript ending in a tool call → ERROR" ERROR "$("$MRC" verdict "$lane")"
+# A review that records its diff identity covers that diff only, even at the same HEAD.
+review clean; sed -i "1i REVIEWED-DIFF 0000000000000000000000000000000000000000" "$rf"
+check "REVIEWED-DIFF of another diff, same HEAD → NONE" NONE "$("$MRC" verdict "$lane")"
+sed -i "1s/.*/REVIEWED-DIFF $("$MRC" id "$lane")/" "$rf"
+check "REVIEWED-DIFF of this diff → CLEAN" CLEAN "$("$MRC" verdict "$lane")"
 realawk=$(command -v awk)   # an awk that dies on the classifier's program only (the patch-id one still runs)
 printf '#!/bin/sh\ncase "$*" in *VERDICT*) exit 2 ;; esac\nexec %s "$@"\n' "$realawk" > "$bad/awk"; chmod +x "$bad/awk"
 review p2;    check "awk dies → ERROR, not P2ONLY" ERROR "$(PATH="$bad:$PATH" "$MRC" verdict "$lane" 2>/dev/null)"
@@ -118,6 +126,11 @@ review p1
 check "ready: re-run at the same sha, now P1 → exit 1" 1 "$(run_ready env)"
 check "ready: … → the earlier marker is withdrawn" no "$([ -e "$marker" ] && echo yes || echo no)"
 check "ready: … → the old-path marker too" no "$([ -e "$HOME/.cache/orchestrate/ready/fix/lane" ] && echo yes || echo no)"
+
+# A full /tmp stops ready.sh before it makes its log dir, after the earlier marker is withdrawn.
+echo "$sha origin/main x" > "$marker"; review p2
+check "ready: full /tmp → exit 2" 2 "$(run_ready env PATH="$bad:$T/bin:$PATH")"
+check "ready: full /tmp → the earlier marker is withdrawn" no "$([ -e "$marker" ] && echo yes || echo no)"
 
 # A failed fetch stops ready.sh: the base it would check against may be stale.
 rm -rf "$HOME/.cache/orchestrate/ready"; review p2; mv "$T/origin.git" "$T/origin.moved"
