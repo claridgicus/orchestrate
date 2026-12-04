@@ -99,7 +99,7 @@ while :; do
         echo "$(date +%H:%M) RESUMED $branch ($pane)"
       fi
     fi
-    if [ "$status" != blocked ]; then
+    if [ "$status" != blocked ] && [ "$status" != error ]; then   # an errored session isn't settled: it's resumed above
       marked=$([ -f "$rd/$branch" ] && cut -d' ' -f1 "$rd/$branch")
       # A worker waiting on its own background job (mready, a queued suite) is not idle.
       busy=$(mpane read "$pane" 2>/dev/null | tail -16 | grep -cE "(shells?|monitors?)[^·]* still running")
