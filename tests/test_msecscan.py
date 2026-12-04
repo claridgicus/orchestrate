@@ -160,6 +160,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn('app', self.run_('status').stdout)
 
     def test_deep_alternates_and_quota_is_not_a_finding(self):
+        self.env['MSECSCAN_AGENT'] = 'claude'                  # this test drives the Claude path
         skill = Path(self.env['MSECSCAN_SKILL']); skill.mkdir()
         ws = self.code / 'app' / '.deepsec' / 'node_modules' / '.bin'; ws.mkdir(parents=True)
         (ws / 'deepsec').write_text('#!/bin/sh\necho "$1" >> "$FX/deepsec.calls"\n[ "$1" = export ] && echo \'[]\'\nexit 0\n')
@@ -183,6 +184,25 @@ class EndToEnd(unittest.TestCase):
         p = self.run_('app', '--deep')
         self.assertIn('1 new (1 high)', p.stdout)
         self.assertEqual(json.loads((self.sec() / 'state.json').read_text())['last_deep_kind'], 'skill')
+
+
+    def test_codex_runs_the_skill_audit_by_default(self):
+        # James 2026-12-04: audits use codex. Its run folder is its workspace; a quota message is a skip.
+        self.env.pop('MSECSCAN_AGENT', None)
+        skill = Path(self.env['MSECSCAN_SKILL']); skill.mkdir(exist_ok=True); (skill / 'SKILL.md').write_text('# audit\n')
+        st = self.sec(); st.mkdir(parents=True, exist_ok=True)
+        (st / 'state.json').write_text(json.dumps({'seen': {}, 'last_deep_kind': 'deepsec'}))
+        self.script('codex', '#!/bin/sh\necho "$@" > "$FX/codex.args"\necho "You have hit your usage limit" >&2\nexit 1\n')
+        p = self.run_('app', '--deep')
+        args = (self.fx / 'codex.args').read_text()
+        self.assertIn('exec -C', args)
+        self.assertIn('-s workspace-write', args)
+        self.assertIn('skipped: quota', p.stdout)
+        self.script('codex', '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -C ] && rd=$2; shift; done; mkdir -p "$rd"\n'
+                             'echo \'[{"title":"SSRF","severity":"high","verdict":"confirmed","fingerprint":"c1",'
+                             '"evidence":[{"file":"src/f.ts","line":9}]}]\' > "$rd/findings.json"\n')
+        p = self.run_('app', '--deep')
+        self.assertIn('1 new (1 high)', p.stdout)
 
 
 if __name__ == '__main__':
