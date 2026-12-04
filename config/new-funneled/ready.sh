@@ -64,7 +64,10 @@ fi
 marker="$HOME/.cache/orchestrate/ready/$lane_branch"
 lock="$HOME/.cache/orchestrate/ready-locks/new-funneled.$lane_branch"
 mkdir -p "$(dirname "$lock")" && exec 7>"$lock" && flock -n 7 || { echo "ready: another ready.sh is running on this lane (or its lock $lock can't be taken); wait for it" >&2; exit 1; }
-rm -f "$marker" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
+# Withdrawn only when it names a commit of this repo: another repo's lane may own a marker by this name.
+if o=$(awk '{print $1; exit}' "$marker" 2>/dev/null) && [ -n "$o" ] && git cat-file -e "$o^{commit}" 2>/dev/null; then
+  rm -f "$marker" || { echo "ready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
+fi
 log=$(mktemp -d) && [ -d "$log" ] || { echo "ready: cannot make a temporary directory (is /tmp full?)" >&2; exit 2; }
 # A ✗ is counted as it is recorded (failed), not grepped back out of the list (a grep -q in a pipe can lose).
 results=(); failed=0
@@ -80,6 +83,10 @@ fi
 
 step "2/5 rebase onto $onto"
 git fetch -q origin 2>"$log/fetch" || { echo "ready: git fetch origin failed, so $onto may be stale:" >&2; cat "$log/fetch" >&2; exit 1; }
+# A rebase would flatten merge commits, dropping a conflict resolution recorded only in the merge: refuse them first.
+if [ $rebase = 1 ] && mrg=$(git rev-list --merges "$onto..HEAD") && [ -n "$mrg" ]; then
+  echo "ready: this lane has merge commit(s) ($(head -c 9 <<<"$mrg")…) over $onto; rebase them out yourself (keeping their resolutions), then: ready.sh --onto $onto --no-rebase" >&2; exit 1
+fi
 if [ $rebase = 1 ] && ! git rebase "$onto" >"$log/rebase" 2>&1; then
   echo "ready: rebase onto $onto stopped on conflicts in:" >&2
   git diff --name-only --diff-filter=U >&2

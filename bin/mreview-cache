@@ -30,20 +30,19 @@ review_id() { # <wt> [base-ref]
 
 review_file() { local br; br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$1"); echo "$HOME/.cache/orchestrate/review-$br.md"; }
 
-# The review's answer: the text after Codex's last "codex" line, in one awk pass over the file (no tac, no
-# here-string, no temp file: on 2026-12-04 /tmp hit ENOSPC, tac failed, the answer came out empty and a review
-# with three [P1]s classified P2ONLY). Fails (non-zero) when the file can't be read.
-answer() { # <file>
-  LC_ALL=C awk '/^codex$/{n=0; next} {a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}' "$1"
+# The review's answer: the text after Codex's last "codex" line, in one awk pass (no tac, no here-string, no temp
+# file: on 2026-12-04 /tmp hit ENOSPC, tac failed, the answer came out empty and a review with three [P1]s
+# classified P2ONLY). Reads the review on stdin.
+answer() {
+  LC_ALL=C awk '/^codex$/{n=0; next} {a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}'
 }
 
 # The severity of the review's answer: findings are tagged [P0]..[P3] by the prompt; an older review without
 # tags falls back to any bare P0/P1 mention. Only the final answer counts: its own VERDICT line (one in earlier tool
 # output does not carry over), and a leading [P0]/[P1] there beats VERDICT: CLEAN. Fails closed: any read or parse
 # failure, an answer that is not one of the four, or a transcript ending in a tool call is ERROR, never P2ONLY or CLEAN.
-classify() { # <file> → CLEAN|P1|P2ONLY|ERROR
-  local f=$1 v rc
-  [ -r "$f" ] || { echo ERROR; return; }
+classify() { # review on stdin → CLEAN|P1|P2ONLY|ERROR
+  local v rc
   v=$(LC_ALL=C awk '
     /^VERDICT: [A-Z]+/ { split($0, w, " "); verdict = w[2] }
     /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; unfinished = 0; next }   # only the final answer counts
@@ -59,40 +58,43 @@ classify() { # <file> → CLEAN|P1|P2ONLY|ERROR
       else if (verdict == "CLEAN" && !p1tag) print "CLEAN"   # a leading [P1] beats a CLEAN line
       else if (tagged ? p1tag : bare) print "P1"
       else print "P2ONLY"
-    }' "$f" 2>/dev/null); rc=$?
+    }' 2>/dev/null); rc=$?
   [ $rc = 0 ] && [[ "$v" =~ ^(CLEAN|P1|P2ONLY|ERROR)$ ]] || v=ERROR
   echo "$v"
 }
 
 # The follow-ups file for a P2ONLY verdict, written whole or not at all (a partial one would stick: it is only
 # written when missing). A failure here is reported, never turned into a different verdict.
-write_followups() { # <review file> <out> <branch> <id> <sha>
-  local f=$1 out=$2 tmp
+write_followups() { # <out> <branch> <id> <sha>, the review on stdin
+  local out=$1 tmp
   tmp=$(mktemp "$out.XXXXXX" 2>/dev/null) || { echo "mreview-cache: could not write follow-ups $out" >&2; return 1; }
-  if { echo "# Follow-ups from the Codex review of $3 (diff $4, $5): P2 or lower, landed per the stopping rule"; echo
-       answer "$f" | sed '/^VERDICT/,$d'; } > "$tmp" && mv -f "$tmp" "$out"; then return 0; fi
+  if { echo "# Follow-ups from the Codex review of $2 (diff $3, $4): P2 or lower, landed per the stopping rule"; echo
+       answer | sed '/^VERDICT/,$d'; } > "$tmp" && mv -f "$tmp" "$out"; then return 0; fi
   rm -f "$tmp"; echo "mreview-cache: could not write follow-ups $out" >&2; return 1
 }
 
 verdict() { # <wt>
-  local wt=$1 f id sha br v
+  local wt=$1 f id sha br v snap
   f=$(review_file "$wt"); [ -f "$f" ] || { echo NONE; return; }
+  # One read of the file: the footer, the identity and the verdict all come from this snapshot, never from a file a
+  # concurrent review (another lane with this slug, another base) rewrote in between. In memory, through pipes only.
+  { snap=$(cat -- "$f"); } 2>/dev/null || { echo NONE; return; }
   # mreview writes REVIEW-DONE last, after REVIEWED-SHA/-DIFF: a file without it at the end is a review still
   # running, or one cut short (a full disk) between those lines, and covers nothing.
   # The footer mreview appends after the reviewer has ended (REVIEWED-SHA, REVIEWED-DIFF, maybe a VERDICT: ERROR,
   # REVIEW-DONE) is the only place the identity is read: the transcript above it can quote other reviews' lines.
-  local foot; foot=$(tail -n 4 "$f" 2>/dev/null) || { echo NONE; return; }
+  local foot; foot=$(printf '%s\n' "$snap" | tail -n 4) || { echo NONE; return; }
   printf '%s\n' "$foot" | tail -n 1 | grep -qE '^REVIEW-DONE( |$)' || { echo NONE; return; }
   id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
   # Cover by identity. A review that records one covers that diff only (the same HEAD against another base is
   # another diff); a review from before identities were recorded still covers its exact commit.
   if printf '%s\n' "$foot" | grep -aq '^REVIEWED-DIFF '; then printf '%s\n' "$foot" | grep -aqx "REVIEWED-DIFF $id" || { echo NONE; return; }
   elif ! printf '%s\n' "$foot" | grep -aqx "REVIEWED-SHA $sha"; then echo NONE; return; fi
-  v=$(classify "$f")
+  v=$(printf '%s\n' "$snap" | classify)
   if [ "$v" = P2ONLY ]; then
     br=$("$here/mslug" -C "$wt")
     local out="$HOME/.cache/orchestrate/followups/$br-${id:0:8}.md"
-    mkdir -p "$HOME/.cache/orchestrate/followups" && { [ -f "$out" ] || write_followups "$f" "$out" "$br" "$id" "$sha"; }
+    mkdir -p "$HOME/.cache/orchestrate/followups" && { [ -f "$out" ] || printf '%s\n' "$snap" | write_followups "$out" "$br" "$id" "$sha"; }
   fi
   echo "$v"
 }

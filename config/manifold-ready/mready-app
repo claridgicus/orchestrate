@@ -81,7 +81,7 @@ if [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|reve
 fi
 # A lane's history is linear (mgitflow check rejects merge commits): refuse one here, before a rebase could flatten
 # it (dropping a conflict resolution recorded only in the merge) and the push below publish that.
-if mrg=$(git rev-list --merges "$onto..HEAD" 2>/dev/null) && [ -n "$mrg" ]; then
+if [ $rebase = 1 ] && mrg=$(git rev-list --merges "$onto..HEAD" 2>/dev/null) && [ -n "$mrg" ]; then
   echo "mready: $branch0 has merge commit(s) ($(head -c 9 <<<"$mrg")…) over $onto; rebase them out yourself (keeping their resolutions), then re-run" >&2; exit 1
 fi
 if [ $rebase = 1 ]; then

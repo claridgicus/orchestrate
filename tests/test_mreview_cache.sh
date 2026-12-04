@@ -162,6 +162,19 @@ rm -rf "$HOME/.cache/orchestrate/ready"; review p2; mv "$T/origin.git" "$T/origi
 check "ready: fetch fails → exit 1, no marker" "1 no" "$(run_ready env) $([ -e "$marker" ] && echo yes || echo no)"
 mv "$T/origin.moved" "$T/origin.git"
 
+# ready.sh: another repo's marker with this lane's name is not withdrawn (it names no commit here).
+mkdir -p "$(dirname "$marker")"; echo "1111111111111111111111111111111111111111 origin/main y" > "$marker"; touch "$lane/stray"
+run_ready env >/dev/null
+check "ready: another repo's marker by this name is left alone" yes "$([ -e "$marker" ] && echo yes || echo no)"
+rm -f "$lane/stray" "$marker"
+
+# ready.sh refuses to rebase away a merge commit (its conflict resolution would be lost).
+git -C "$lane" checkout -q -b side origin/main; echo s > "$lane/s"; git -C "$lane" add s; git -C "$lane" commit -qm side
+git -C "$lane" checkout -q lane; git -C "$lane" merge -q --no-edit side
+out=$(cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_CHECKS=$T/checks.sh "$READY" 2>&1); rc=$?
+check "ready: a merge commit over the base, with rebase → refused" "1 yes" "$rc $(grep -q 'merge commit' <<<"$out" && echo yes)"
+git -C "$lane" reset -q --hard "$sha"
+
 # land.sh: a <type>/<slug> lane lands through mtrain (its PR), never by land.sh's direct push.
 git -C "$T/code/new-funneled" worktree add -q -b feat/typed "$T/code/new-funneled-typed" origin/main 2>/dev/null
 out=$(cd "$T/code/new-funneled" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/new-funneled/land.sh" "$T/code/new-funneled-typed" 2>&1); rc=$?
