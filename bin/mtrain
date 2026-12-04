@@ -236,7 +236,8 @@ run_app_gate() {
   done
   if grep -q '^check ' "$ld/mready-checks.sh"; then
     ran=1; echo "mtrain: app gate (the repo's ready checks) on the train tip (log $log)"
-    "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
+    # MREMOTE_REV: AWS runs exactly the train tip, whatever the caller's environment names.
+    MREMOTE_REV=$(git rev-parse HEAD) "${MREMOTE_BIN:-mremote}" -- timeout 3600 "$ld/mready-checks.sh" >>"$log" 2>&1; rc=$?
     if [ $rc = 75 ]; then
       echo "mtrain: AWS can't take the gate (75); it runs here" | tee -a "$log"
       install_app >>"$log" 2>&1 || { gate_ok=0; return; }; installed=1

@@ -48,9 +48,9 @@ classify() { # review on stdin → CLEAN|P1|P2ONLY|ERROR
     /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; unfinished = 0; next }   # only the final answer counts
     /^exec$/ { unfinished = 1 }   # a tool call after the last answer: the run ended mid-work, its "VERDICT" is tool output
     {
-      # Unicode spaces (NBSP, en/em and other U+2000-200A, U+202F, U+205F, U+3000) count as spaces, in any locale:
-      # "•<en space>[P1]" is a finding (grep in a UTF-8 locale saw it so; this awk runs in C).
-      gsub(/\302\240|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200/, " ")
+      # Every space [[:space:]] matched in a UTF-8 locale counts as one here (this awk runs in C): CR, VT, FF and the
+      # Unicode spaces (NBSP, U+2000-200A, U+2028/9, U+202F, U+205F, U+3000). "•<en space>[P1]" is a finding.
+      gsub(/\015|\013|\014|\302\240|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200/, " ")
       if ($0 ~ /\[P[0-3]\]/) tagged = 1
       # A finding tag leads its line ("- [P1] …", "1. **[P1]** …"); prose like "no [P0] or [P1] problems" is not one (2026-11-25).
       if ($0 ~ /^[ \t]*(-|\*|•|[0-9]+[.)])?[ \t]*(\*\*)?\[P[01]\]/) p1tag = 1
