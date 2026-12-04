@@ -19,6 +19,41 @@
 set -uo pipefail
 verb=${1:?usage: mpane read|send|keys|agents|tab …}; shift
 old() { [[ "$1" == *:p* ]]; }
+# Who a terminal is, from the registries the tools keep: "<repo> <role>" (orch, merge, lead:<lane>, doer:<lane>), or
+# nothing for a terminal that isn't a registered team member (James 2026-12-05: headless's orch typed `aws login` into
+# plutocracy's orchestrator, taking it for an idle shell).
+role_of() {
+  local t=$1 c f r rt rp n
+  [ -n "$t" ] || return 1
+  c="$HOME/.cache/orchestrate"
+  for f in "$c"/orch/*/terminal; do [ -f "$f" ] && [ "$(awk '{print $1}' "$f")" = "$t" ] && { echo "$(basename "$(dirname "$f")") orch"; return 0; }; done
+  for f in "$c"/merge/*/terminal; do [ -f "$f" ] && [ "$(awk '{print $1}' "$f")" = "$t" ] && { echo "$(basename "$(dirname "$f")") merge"; return 0; }; done
+  for f in "$c"/leads/*; do [ -f "$f" ] || continue; read -r rt _ r < "$f"; [ "$rt" = "$t" ] && { echo "$r lead:$(basename "$f")"; return 0; }; done
+  for f in "$c"/lanes/*; do
+    [ -f "$f" ] || continue; read -r rt _ rp _ < "$f"; [ "$rt" = "$t" ] || continue
+    n=$(basename "$f"); r=$(basename "$rp"); r=${r%-"$n"}
+    echo "$r doer:$n"; return 0
+  done
+  return 1
+}
+# guard <target> <flags…>: may this session type into <target>? Yes for the watchdog and other scripts (no sender
+# terminal), and for a registered member of the sender's own repo team. --cross allows another repo's team, --any a
+# terminal that isn't a registered team member (a plain shell, someone's own session). MPANE_UNGUARDED=1 skips it.
+guard() {
+  local tgt=$1 cross=$2 any=$3 me tr sr
+  [ "${MPANE_UNGUARDED:-0}" = 1 ] && return 0
+  me=${HC_TERMINAL_ID:-}; [ -n "$me" ] || return 0
+  [ "$me" = "$tgt" ] && return 0
+  tr=$(role_of "$tgt") || { [ "$any" = 1 ] && return 0; echo "mpane: refused: $tgt isn't a registered team member (orch, merge, a lane manager or doer). It may be someone else's session or a plain shell; check with \`mpane read $tgt\`, then pass --any if you really mean it." >&2; return 1; }
+  sr=$(role_of "$me" | cut -d' ' -f1)
+  if [ -z "$sr" ]; then
+    local common; common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && sr=$(basename "$(dirname "$common")")
+  fi
+  [ "${tr%% *}" = "$sr" ] && return 0
+  [ "$cross" = 1 ] && return 0
+  echo "mpane: refused: $tgt is ${tr#* } of ${tr%% *}, not of ${sr:-your repo}. Use the bus for another repo's team (mevent send ${tr%% *} …), or pass --cross if you really mean to type there." >&2
+  return 1
+}
 case "$verb" in
   read)
     a=$1; n=${2:-0}
@@ -28,14 +63,19 @@ case "$verb" in
     # HC_TERMINAL_ID set, hc send wraps the text as <hc from="tX">…</hc>: fine for a message to a Claude, wrong for a
     # slash command (Claude reads "/exit" as a message) or a shell line (bash gets a syntax error). A text starting
     # with "/" is always sent raw.
-    raw=0; [ "${1:-}" = --raw ] && { raw=1; shift; }
+    raw=0; cross=0; any=0
+    while :; do case "${1:-}" in --raw) raw=1; shift ;; --cross) cross=1; shift ;; --any) any=1; shift ;; *) break ;; esac; done
     a=$1; shift; text="$*"
+    guard "$a" "$cross" "$any" || exit 3
     [ "${text:0:1}" = / ] && raw=1
     if old "$a"; then herdr pane send-text "$a" "$text" && herdr pane send-keys "$a" Enter
     elif [ "$raw" = 1 ]; then env -u HC_TERMINAL_ID -u HC_SCOPE hc send --force "$a" "$text" >/dev/null
     else hc send --force "$a" "$text" >/dev/null; fi ;;
   keys)
+    cross=0; any=0
+    while :; do case "${1:-}" in --cross) cross=1; shift ;; --any) any=1; shift ;; *) break ;; esac; done
     a=$1; shift
+    guard "$a" "$cross" "$any" || exit 3
     if old "$a"; then
       for k in "$@"; do
         case "$k" in enter) k=Enter ;; esc) k=Escape ;; up) k=Up ;; down) k=Down ;; tab) k=Tab ;; esac
