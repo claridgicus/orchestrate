@@ -20,7 +20,9 @@ fi
 "$helper" clean "$PWD"
 # Rebase can change the commit; the review sticks to the diff (mreview-cache, James 2026-11-24): Codex is asked
 # only when no finished review covers this diff.
-"$(dirname "$(readlink -f "$0")")/mreview-cache" ensure "$PWD" >/dev/null
+# Both must pass: mreview-cache's verdict (fails closed: a parse or IO failure is ERROR) and mhygiene's record check.
+v=$(MREVIEW_BASE=origin/main "$(dirname "$(readlink -f "$0")")/mreview-cache" ensure "$PWD")
+[[ "$v" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "mland: review blocked ($v); retain lane" >&2; exit 1; }
 "$helper" reviewed "$PWD" || { echo 'mland: review blocked; retain lane' >&2; exit 1; }
 source=$(git rev-parse HEAD)
 finish_landing() {

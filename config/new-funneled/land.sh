@@ -36,9 +36,9 @@ flock -n 8 || { echo "land: another new-funneled landing is running; waiting for
 # The landing block (24-31). mheavy lets a lane check borrow it while no mtrain runs, so a gate here can wait for
 # one borrowed step (its flock sits outside LAND_GATE_TIMEOUT).
 export MHEAVY_LANDING=1 MHOST=0 MREMOTE=0
-# Reviews are of each lane's diff against origin/main, the base the train cherry-picks from (a caller's MREVIEW_BASE
-# would review a shorter diff than the one that lands).
-unset MREVIEW_BASE
+# Reviews are of each lane's diff against origin/main, the base the train cherry-picks from (a caller's MREVIEW_BASE,
+# or an origin/HEAD pointing elsewhere, would review a shorter diff than the one that lands).
+export MREVIEW_BASE=origin/main
 
 normalized=(); declare -A want=()
 for arg in "$@"; do

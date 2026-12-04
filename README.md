@@ -39,7 +39,6 @@ mroute variants              # the variant checkouts
 mroute install               # (re)link every command; run after adding a command or a variant
 bash tests/test_mroute.sh    # the router's tests
 bash tests/test_mreview_cache.sh  # the review verdict fails closed (a full /tmp is ERROR, never P2ONLY)
-bash tests/test_mreview_cache.sh  # the review verdict fails closed (a full /tmp is ERROR, never P2ONLY)
 ```
 
 Not routed: the `mwatchdog` systemd timer runs with no repo, so it always uses main; the Mac
