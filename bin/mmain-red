@@ -5,7 +5,8 @@
 #                                MMAIN_RED_JOBS (default: stack and e2e jobs) failed. The `shopify-config` job's
 #                                failure never counts (a known 403; the real fix is moving that job out of
 #                                deploy.yml or fixing its 403), nor does `deploy` failing behind a red stack alone.
-#   mmain-red tagged <worktree>  exit 0 when the lane's Brainz task carries the `main-red` tag (it fixes main), 1
+#   mmain-red tagged <worktree>  exit 0 when the lane's Brainz task carries the `main-red` tag (it fixes main), or its
+#                                slug is listed in ~/.cache/orchestrate/main-red-lanes/<repo> (repos with no Brainz vault), 1
 #                                when not, 2 when it cannot tell. The task is the lane record's
 #                                (~/.cache/orchestrate/lanes/<branch>), or the open/taken task herdr:<branch> holds.
 #                                MTRAIN_MAIN_RED_LANES="<lane-or-branch>,…" names lanes by hand.
@@ -47,6 +48,12 @@ tagged)
   name=$(basename "$(git -C "$wt" rev-parse --show-toplevel)")
   IFS=, read -ra by_hand <<<"${MTRAIN_MAIN_RED_LANES:-}"
   for l in "${by_hand[@]}"; do [ -n "$l" ] && { [ "$l" = "$br" ] || [ "$l" = "$name" ]; } && exit 0; done
+  # A repo with no Brainz vault marks its main-red fix lanes in a file (warranbrooke-integration 2026-12-04):
+  # ~/.cache/orchestrate/main-red-lanes/<repo>, one lane (slug) per line, written by the orchestrator. Lines are
+  # removed once the lane lands (msweep closes the lane; a stale line names a lane that no longer exists).
+  rp=$(basename "$(dirname "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)")")
+  mf="$HOME/.cache/orchestrate/main-red-lanes/$rp"
+  [ -f "$mf" ] && grep -qxF -e "$br" -e "$name" < <(sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//' "$mf") && exit 0
   task=""; rec="$HOME/.cache/orchestrate/lanes/$br"; [ -f "$rec" ] && task=$(awk '{print $4}' "$rec")
   if [ -n "${MMAIN_RED_TASKS_JSON:-}" ]; then tasks=$(cat "$MMAIN_RED_TASKS_JSON")
   else
