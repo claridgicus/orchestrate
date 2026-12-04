@@ -75,7 +75,10 @@ claude_review() { # the same prompt through Claude Code, read-only; writes $out 
 if [ "${MREVIEW_ENGINE:-codex}" = claude ]; then
   claude_review
 else
-  timeout 1800 codex exec "${model[@]}" "${nomcp[@]}" -s read-only -C "$wt" "$instructions" < /dev/null > "$out" 2>&1 || true
+  crc=0; timeout 1800 codex exec "${model[@]}" "${nomcp[@]}" -s read-only -C "$wt" "$instructions" < /dev/null > "$out" 2>&1 || crc=$?
+  # Killed (the 30-minute timeout, a signal): whatever "VERDICT" the transcript holds is not this run's answer (it can be
+  # tool output: a cached review it read). The last VERDICT line wins in mreview-cache, so this one decides.
+  if [ "$crc" = 124 ] || [ "$crc" -gt 128 ]; then echo "VERDICT: ERROR (codex did not finish: exit $crc)" >> "$out"; fi
   # Codex out of quota ("ERROR: You've hit your usage limit. … try again at …"): Claude reviews until it resets.
   if grep -aqiE '^ERROR: .*usage limit' "$out"; then
     note="FALLBACK-FROM-CODEX $(grep -aim1 -oE '^ERROR: .*usage limit.*' "$out" | sed 's/^ERROR: //')"; claude_review
@@ -87,7 +90,9 @@ if [ "$(git rev-parse HEAD)" != "$sha" ] || ! "$(dirname "$(readlink -f "$0")")/
   echo "$out"; exit 1
 fi
 echo "REVIEWED-SHA $sha" >> "$out"
-[ -n "$id" ] && echo "REVIEWED-DIFF $id" >> "$out"
+# Always an identity line: "none" when it couldn't be taken, so this review never counts as a legacy SHA-only one
+# (which would cover this HEAD against any base).
+echo "REVIEWED-DIFF ${id:-none}" >> "$out"
 # The prompt (which quotes both verdicts) is echoed into $out, so only a verdict line on its own
 # counts; a review that died (model at capacity, a crash) ends VERDICT: ERROR so nobody reads the echo.
 grep -qx 'VERDICT: \(CLEAN\|FINDINGS\)' "$out" || echo "VERDICT: ERROR (review did not finish: $(grep -m1 -o 'ERROR: .*' "$out" || echo 'no verdict'))" >> "$out"

@@ -168,7 +168,7 @@ if [ -x "$gf_bin" ]; then
       "mgitflow-exit "*) gfx=${l#mgitflow-exit } ;; esac
   done < <("$gf_bin" check "$root" --base "$onto" 2>"$log/mgitflow"; echo "mgitflow-exit $?")
   # The helper's own failure (exit 2 on a detached HEAD, its reason on stderr) is a ✗ even with no ✗ line.
-  [ "$gfx" = 0 ] || [ "$gfx" = 1 ] || bad "git: mgitflow check failed (exit ${gfx:-?}: $(tail -1 "$log/mgitflow"))"
+  [ "$gfx" = 0 ] || bad "git: mgitflow check exited ${gfx:-?}$( [ -s "$log/mgitflow" ] && echo ": $(tail -1 "$log/mgitflow")")"
 else results+=("⚠ git flow not checked: no mgitflow in $orch_bin"); fi
 
 step "5/5 summary"

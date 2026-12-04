@@ -31,6 +31,9 @@ helper="$here/mhygiene"
 mkdir -p "$HOME/.cache/orchestrate"; exec 8>"$HOME/.cache/orchestrate/mtrain.lock"; flock 8
 # Landings run on the reserved landing block (mheavy: 24-31), never queued behind lane tests.
 export MHEAVY_LANDING=1
+# The train cherry-picks each lane from origin/main, so every review lookup is of the diff against origin/main (an
+# inherited MREVIEW_BASE, e.g. a stacked lane's parent, would review a shorter diff than the one that lands).
+export MREVIEW_BASE=origin/main
 flaky_file=${MTRAIN_FLAKY_FILE:-$HOME/.cache/orchestrate/flaky-tests.txt}
 # Stopping rule (James 2026-11-05, Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P1 blocks; a review
 # whose findings are P2 or lower ships, its findings written as follow-ups to file in Brainz (mreview-cache).

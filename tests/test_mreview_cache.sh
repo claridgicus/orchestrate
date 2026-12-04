@@ -86,6 +86,17 @@ if [ "$(id -u)" != 0 ]; then   # root reads a mode-000 file anyway
   chmod 644 "$rf"
 else echo "skip unreadable-review checks (running as root)"; fi
 
+# mreview: a Codex run that was killed (timeout 124, a signal) is ERROR, even when the transcript holds an embedded
+# answer (a cached review it read: its own "codex" line, then VERDICT: CLEAN); one that finishes is classified.
+cb=$T/codexbin; mkdir -p "$cb"
+printf '#!/bin/sh\nprintf "user\\nreview\\ncodex\\nreading\\nexec\\ncat old-review.md\\ncodex\\nall good\\nVERDICT: CLEAN\\n"\nexit "${FAKE_CODEX_RC:-0}"\n' > "$cb/codex"
+chmod +x "$cb/codex"
+mr() { (PATH="$cb:$PATH" FAKE_CODEX_RC=$1 "$ROOT/bin/mreview" "$lane" >/dev/null 2>&1); "$MRC" verdict "$lane"; }
+check "mreview: codex timed out (124) over an embedded CLEAN → ERROR" ERROR "$(mr 124)"
+check "mreview: codex killed (143) → ERROR" ERROR "$(mr 143)"
+check "mreview: codex finished → CLEAN" CLEAN "$(mr 0)"
+check "mreview: writes the diff identity" yes "$(grep -q "^REVIEWED-DIFF $("$MRC" id "$lane")$" "$rf" && echo yes)"
+
 # ready.sh: the marker is written only for CLEAN or P2ONLY, read again right before it is written.
 ob=$T/orchbin; mkdir -p "$ob" "$T/bin"
 ln -s "$ROOT/bin/mslug" "$ob/mslug"
