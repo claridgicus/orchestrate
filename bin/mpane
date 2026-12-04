@@ -130,6 +130,9 @@ case "$verb" in
         if (!p) { print "no prompt box"; exit }
         if (p < 2 || !rule(L[p - 1])) { print "no prompt box"; exit }
         rest = L[p]; sub(/^[ \t]*\342\235\257/, "", rest); gsub(/\302\240/, "", rest); gsub(/[ \t]/, "", rest)
+        # A greyed-out placeholder is not a draft: after an API error the empty box shows "Resend your message to try
+        # again" (2026-12-05: 19 sessions sat 18h in error because every resume took it for a draft).
+        if (rest == "Resendyourmessagetotryagain") rest = ""
         if (rest != "") { print "draft in the prompt box"; exit }
         if (p == n || !rule(L[p + 1])) { print "draft in the prompt box"; exit }
         if (need_done) {
