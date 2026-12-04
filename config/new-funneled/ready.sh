@@ -39,6 +39,9 @@ if [[ "$lane_branch" =~ $typed ]]; then
   # The same preflight as the legacy path and land.sh/mtrain (untracked files, unfinished Git operations), before
   # mready-app takes its lock or withdraws the old marker.
   if ! "$orch_bin/mhygiene" clean "$root"; then
+    # A failed run never leaves an earlier run's marker standing (mready-app would have withdrawn it): mlanes ignores
+    # untracked files, so ready/<slug> at this HEAD would still read READY.
+    rm -f "$HOME/.cache/orchestrate/ready/$("$orch_bin/mslug" "$lane_branch")"
     git status --short
     echo "ready: commit your work first (untracked files too: commit, delete or .gitignore them). Never git stash." >&2; exit 1
   fi

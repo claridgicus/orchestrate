@@ -167,5 +167,17 @@ git -C "$T/code/new-funneled" worktree add -q -b feat/typed "$T/code/new-funnele
 out=$(cd "$T/code/new-funneled" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/new-funneled/land.sh" "$T/code/new-funneled-typed" 2>&1); rc=$?
 check "land.sh: a typed lane → refused" "1 yes" "$rc $(grep -q 'lands through mtrain' <<<"$out" && echo yes)"
 
+git -C "$lane" checkout -q --detach
+out=$(cd "$T/code/new-funneled" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/new-funneled/land.sh" "$lane@$sha" 2>&1); rc=$?
+check "land.sh: a detached lane, even pinned → refused" "1 yes" "$rc $(grep -q 'is detached' <<<"$out" && echo yes)"
+git -C "$lane" checkout -q lane
+
+# ready.sh: a typed lane that fails its preflight withdraws the marker mready-app wrote for it.
+tl=$T/code/new-funneled-typed; mkdir -p "$HOME/.cache/orchestrate/ready"; echo "x origin/main y" > "$HOME/.cache/orchestrate/ready/typed"
+touch "$tl/stray"
+(cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
+check "ready: typed lane, dirty → its earlier marker is withdrawn" no "$([ -e "$HOME/.cache/orchestrate/ready/typed" ] && echo yes || echo no)"
+rm -f "$tl/stray"
+
 [ $fail = 0 ] && echo "all passed" || { echo "--- last ready.sh output"; cat "$T/ready.out"; }
 exit $fail

@@ -46,8 +46,10 @@ for arg in "$@"; do
   top=$(git -C "$wt" rev-parse --show-toplevel) || exit 1
   # GitHub flow (nf-prflow): a <type>/<slug> lane lands through its PR (mtrain: orchestrate/gate sign-off, squash
   # merge), never by this script's direct push.
-  if [[ "$(git -C "$top" symbolic-ref --short -q HEAD || true)" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
-    echo "land: $arg is a <type>/<slug> lane: it lands through mtrain (its PR), not land.sh" >&2; exit 1
+  # Only an attached, slash-free (bare) branch lands here: a detached checkout could be any lane's commit.
+  lbr0=$(git -C "$top" symbolic-ref --short -q HEAD) || { echo "land: $arg is detached: check out the lane's branch" >&2; exit 1; }
+  if [[ "$lbr0" == */* ]]; then
+    echo "land: $arg is on $lbr0: a <type>/<slug> lane lands through mtrain (its PR), not land.sh" >&2; exit 1
   fi
   if [ -n "$pin" ]; then
     want[$top]=$(git -C "$top" rev-parse -q --verify "$pin^{commit}") || { echo "land: $arg: no commit $pin in that lane" >&2; exit 1; }
