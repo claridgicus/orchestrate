@@ -29,9 +29,14 @@ same_lane
 if [ "${MREVIEW_IF_UNCOVERED:-0}" = 1 ]; then
   case "$("$(dirname "$(readlink -f "$0")")/mreview-cache" verdict "$PWD")" in CLEAN|P1|P2ONLY) echo "$final"; exit 0 ;; esac
 fi
-# The earlier published review is withdrawn first, before anything that can fail (mktemp on a full disk): if this run
-# dies before it publishes, no verdict is left to reuse (NONE blocks) rather than an older CLEAN it may overturn.
-rm -f "$final" || { echo "mreview: could not withdraw the earlier review $final" >&2; exit 1; }
+# The earlier published review is withdrawn first, by publishing a withdrawal record in its place (VERDICT: ERROR,
+# REVIEW-DONE, no identity: it covers nothing, so NONE, which blocks). If this run dies before it publishes, no older
+# CLEAN it may overturn is left to reuse, here or on a host that copies this file (mlanehome copies it like any
+# review). Can't write the record (a full disk): the file is removed instead; can't do either: stop.
+wd=$(mktemp "$final.wd.XXXXXX" 2>/dev/null) \
+  && printf 'VERDICT: ERROR (withdrawn: a new review of %s started %s)\nREVIEW-DONE %s\n' "$branch" "$(date -Is)" "$(date -Is)" > "$wd" \
+  && mv -f "$wd" "$final" \
+  || { rm -f "${wd:-}"; rm -f "$final" || { echo "mreview: could not withdraw the earlier review $final" >&2; exit 1; }; }
 out=$(mktemp "$final.run.XXXXXX"); trap 'rm -f "$out"' EXIT
 git fetch -q origin   # after the withdrawal: a fetch that fails leaves no earlier verdict standing
 # The repo's default branch (James 2026-12-03: some repos are on master), as mreview-cache keys the review: resolved

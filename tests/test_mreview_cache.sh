@@ -114,8 +114,8 @@ cat > "$cb/codex" <<'FAKE'
 printf 'user\nreview\ncodex\nreading\nexec\ncat old-review.md\ncodex\nall good\nVERDICT: CLEAN\n'
 [ "${FAKE_CODEX_RC:-0}" = 0 ] || exit "$FAKE_CODEX_RC"
 [ -z "${FAKE_SWITCH_TO:-}" ] || git checkout -q "$FAKE_SWITCH_TO"   # the worktree switches branch mid-review
-# FAKE_SEES: a path that must be gone while the review runs (else the answer is a P1 saying so).
-if [ -n "${FAKE_SEES:-}" ] && [ -e "$FAKE_SEES" ]; then FAKE_ANSWER="- [P1] the earlier review was still published"; FAKE_VERDICT=FINDINGS; fi
+# FAKE_SEES: a review that must be withdrawn (no identity left) while the review runs (else the answer is a P1 saying so).
+if [ -n "${FAKE_SEES:-}" ] && grep -q '^REVIEWED-' "$FAKE_SEES" 2>/dev/null; then FAKE_ANSWER="- [P1] the earlier review was still published"; FAKE_VERDICT=FINDINGS; fi
 a="${FAKE_ANSWER:-No findings.}"; v="${FAKE_VERDICT:-CLEAN}"
 printf 'codex\n%s\nVERDICT: %s\ntokens used\n1,234\n%s\nVERDICT: %s\n' "$a" "$v" "$a" "$v"
 FAKE
@@ -126,6 +126,9 @@ check "mreview: codex killed (143) → ERROR" ERROR "$(mr 143)"
 check "mreview: codex failed (exit 1) → ERROR" ERROR "$(mr 1)"
 check "mreview: codex finished → CLEAN" CLEAN "$(mr 0)"
 check "mreview: codex finished with a P1 after reading an old CLEAN review → P1" P1 "$(FAKE_ANSWER='- [P1] broken' FAKE_VERDICT=FINDINGS mr 0)"
+# While a run is in progress (or after one that died), the withdrawal record reads NONE.
+{ printf 'VERDICT: ERROR (withdrawn: a new review of lane started x)\nREVIEW-DONE x\n'; } > "$rf"
+check "a withdrawal record → NONE" NONE "$("$MRC" verdict "$lane")"
 review clean
 check "mreview: the earlier review is withdrawn while a new one runs" CLEAN "$(FAKE_SEES=$rf mr 0)"
 check "mreview: publishes whole, leaves no run file" 0 "$(find "$HOME/.cache/orchestrate" -name 'review-*.run.*' | wc -l)"
