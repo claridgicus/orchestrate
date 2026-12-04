@@ -146,14 +146,28 @@ check_role() { # check_role <repo> <role>: unread events and a blocked pane
         kinds=$(awk '{print $4}' <<<"$waiting" | sort | uniq -c | awk '{printf "%s%s×%s", s, $2, $1; s=", "}')
         local who=orchestrator other=merge; [ "$role" = merge ] && { who="merge orchestrator"; other=orch; }
         local msg="$repo: the $who has waited on your answer for $(ago $((now - since))) ($t); $n event(s) for it are unhandled ($kinds)."
-        alert "$repo" "blocked-$role" "$msg Answer it in $t." || true
-        phone "$repo" "blocked-$role" "$other" "$msg"
+        if [ "$role" = merge ]; then
+          # James 2026-12-04: an alert that only gets relayed solves nothing. The merge orchestrator is the orch's to run:
+          # orch finds out why it's stuck and deals with it; James hears only what needs him. Phone only when orch can't.
+          alert "$repo" "blocked-$role" "$msg Handed to the orchestrator to resolve." || return 0
+          resolve_by_orch "$repo" "the merge orchestrator ($t) has been stuck for $(ago $((now - since))) with $n event(s) for it unhandled ($kinds)" "$t" "mmerge restart $repo" \
+            || phone "$repo" "blocked-$role" "$other" "$msg"
+        else
+          alert "$repo" "blocked-$role" "$msg Answer it in $t." || true
+          phone "$repo" "blocked-$role" "$other" "$msg"
+        fi
       fi
     fi
     # A blocked role can't re-arm anything; the blocked alert already says its events wait. One alert, not two.
     return 0
   else
     rm -f "$bf"
+  fi
+  # The merge orchestrator not running while lanes wait in its queue: orch starts it again.
+  if [ "$role" = merge ] && [ "$st" = gone ] && [ -n "$(ls -A "$base/merge-queue/$repo" 2>/dev/null)" ]; then
+    alert "$repo" "merge-gone" "the merge orchestrator isn't running and lanes are queued" \
+      && resolve_by_orch "$repo" "the merge orchestrator isn't running (no live pane) and lanes are waiting in its queue" "${t:-?}" "mmerge start $repo" || true
+    return 0
   fi
   # unread: events no watch delivered
   unread=$("$mevent" unread "$repo" "$role" 2>/dev/null || true)
@@ -227,6 +241,30 @@ check_errored() { # sessions whose turn ended on an API error (the account pool 
   done
 }
 
+resolve_by_orch() { # resolve_by_orch <repo> <what is wrong> <its terminal> <restart command>: hand a stuck role to orch to
+  # resolve, not relay (James 2026-12-04: "if orchestrator receives a 'ive been waiting' notification it needs to figure
+  # out why and deal with it"). 1 when orch can't take it (busy, blocked, gone): the caller falls back to James's phone.
+  local repo=$1 what=$2 t=$3 fix=$4 o ost
+  o=$(pane_of "$repo" orch); [ -n "$o" ] || return 1
+  ost=$(status_of "$o"); ost=${ost:-gone}
+  nudge "$o" "$ost" "watchdog: $repo: $what. This is yours to resolve, not to relay: read its screen (\`mpane read $t 80\`), work out why it's stuck, and deal with it. A question you can answer from the briefs, the task or a Brainz decision: answer it in its pane (\`mpane send $t \"…\"\`). An API error or a broken session: \`$fix\`. A permission prompt or a menu: answer it if it's within the rules, else treat it as a question for James. Only what genuinely needs James goes to him: a poll, plus PushNotification. Then send one line to the bus saying what was wrong and what you did (\`mevent send $repo orch all NOTE \"…\"\`)."
+}
+
+check_leads() { # check_leads <repo>: a lane manager stuck (blocked on a prompt, or dead) for MWATCHDOG_BLOCKED_MIN goes to orch
+  [ "${MWATCHDOG_LEADS:-1}" = 1 ] || return 0
+  local repo=$1 f t tab name st bf since
+  for f in "$base"/leads/*; do
+    [ -f "$f" ] || continue
+    read -r t tab name < "$f"; [ "$name" = "$repo" ] || continue
+    st=$(status_of "$t"); st=${st:-gone}; bf="$state/$repo.lead.$(basename "$f").stuck"
+    case "$st" in blocked|gone) ;; *) rm -f "$bf"; continue ;; esac
+    [ -s "$bf" ] || echo "$now" > "$bf"; since=$(cat "$bf")
+    [ $((now - since)) -ge "$blocked_after" ] || continue
+    alert "$repo" "lead-stuck-$(basename "$f")" "lane manager lead:$(basename "$f") ($t) $st for $(ago $((now - since)))" || continue
+    resolve_by_orch "$repo" "the lane manager of $(basename "$f") ($t) has been $st for $(ago $((now - since)))" "$t" "mlead restart $(basename "$f")" || true
+  done
+}
+
 check_queue() { # check_queue <repo>
   local repo=$1 q="$base/merge-queue/$1" entries red=0 runnable="" oldest=""
   entries=$(ls -tr "$q" 2>/dev/null) || return 0
@@ -270,6 +308,7 @@ for repo in "${repos[@]}"; do
   check_queue "$repo"
   check_role "$repo" merge
   check_role "$repo" orch
+  check_leads "$repo"
   check_approvals "$repo"
   check_parent "$repo"
 done
