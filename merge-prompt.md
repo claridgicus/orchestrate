@@ -12,7 +12,7 @@ Read the orchestrate skill (`~/.claude/skills/orchestrate/SKILL.md`): its tool t
 ## First turn
 1. `mqueue ls {{NAME}}`, `mevent tail {{NAME}} 60`, `mmain-red status`, and any train still running (`pgrep -af mtrain`, `/tmp/train-*.log`). Don't start a train while another is running.
 2. Watches (Monitor tool, max timeout; **re-arm every one on expiry**):
-   - `mevent watch {{NAME}} merge` (QUEUED entries, notes from the orchestrator and lane managers). It replays whatever arrived since your last watch, so re-arm it even late and handle the replay in order;
+   - your inbox on Claude Code's own message bus (James 2026-12-04): bus events addressed to you arrive as messages (`[bus <repo>] … to=<you> …`), queued and delivered at your next tool round, nothing typed into your prompt. Start it first, with the Bash tool in the background (run_in_background): `minbox {{NAME}} merge`. It replaces the Monitor `mevent watch` (one watch per name, and it doesn't expire). If `minbox live {{NAME}} merge` fails, start it again.
    - one per running train: `tail -n0 -F /tmp/train-<id>.log | grep -E --line-buffered '=== |pushed|dropped|unattributed|implicated|flaky|held'`.
 3. `msweep {{NAME}}` (see Cleanup below).
 4. `mevent send {{NAME}} merge orch STATUS "<queue length, running train, main red/green>"`.

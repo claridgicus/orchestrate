@@ -70,7 +70,7 @@ if [ -n "$on" ]; then
      jq --arg p $path '.projects[\$p] = ((.projects[\$p] // {}) + {hasTrustDialogAccepted: true})' \$f > \$f.mjob && mv \$f.mjob \$f" || { echo "mjob: could not make the worktree on $on" >&2; exit 1; }
   prompt="$HOME/.cache/orchestrate/prompt-$name-$branch.md"
   { cat "$skill/worker-prompt.md"; if [ -f "$conf/worker-extra.md" ]; then echo; cat "$conf/worker-extra.md"; fi; } |
-    sed -e "s|{{TASK}}|$task|g" -e "s|{{PATH}}|$path|g" -e "s|{{BRANCH}}|$branch|g" -e "s|{{GITBRANCH}}|$(R "git -C $path symbolic-ref --short -q HEAD" 2>/dev/null || echo "$gbranch")|g" -e "s|{{REPO}}|$g|g" -e "s|{{BASE}}|$base|g" -e "s|$HOME|$rhome|g" > "$prompt"
+    sed -e "s|{{TASK}}|$task|g" -e "s|{{NAME}}|$name|g" -e "s|{{PATH}}|$path|g" -e "s|{{BRANCH}}|$branch|g" -e "s|{{GITBRANCH}}|$(R "git -C $path symbolic-ref --short -q HEAD" 2>/dev/null || echo "$gbranch")|g" -e "s|{{REPO}}|$g|g" -e "s|{{BASE}}|$base|g" -e "s|$HOME|$rhome|g" > "$prompt"
   rprompt="$rhome/.cache/orchestrate/prompt-$name-$branch.md"
   R "mkdir -p ~/.cache/orchestrate && cat > $rprompt" < "$prompt"
   launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
@@ -104,7 +104,7 @@ fi
 mkdir -p "$HOME/.cache/orchestrate/lanes"
 prompt="$HOME/.cache/orchestrate/prompt-$name-$branch.md"
 { cat "$skill/worker-prompt.md"; if [ -f "$conf/worker-extra.md" ]; then echo; cat "$conf/worker-extra.md"; fi; } |
-  sed -e "s|{{TASK}}|$task|g" -e "s|{{PATH}}|$path|g" -e "s|{{BRANCH}}|$branch|g" -e "s|{{GITBRANCH}}|$(git -C "$path" symbolic-ref --short -q HEAD 2>/dev/null || echo "$gbranch")|g" -e "s|{{REPO}}|$repo|g" -e "s|{{BASE}}|$base|g" > "$prompt"
+  sed -e "s|{{TASK}}|$task|g" -e "s|{{NAME}}|$name|g" -e "s|{{PATH}}|$path|g" -e "s|{{BRANCH}}|$branch|g" -e "s|{{GITBRANCH}}|$(git -C "$path" symbolic-ref --short -q HEAD 2>/dev/null || echo "$gbranch")|g" -e "s|{{REPO}}|$repo|g" -e "s|{{BASE}}|$base|g" > "$prompt"
 launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
 setup=""; [ -x "$conf/setup.sh" ] && setup="$conf/setup.sh; "
 # The tab outlives the worker: when Claude exits (a crash, a full disk), a login shell stays in the

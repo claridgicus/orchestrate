@@ -25,7 +25,8 @@ case "$verb" in
     "$here/mevent" send "$repo" "$by" merge QUEUED "$branch ${sha:0:9} $refix$*"
     # Wake the merge orchestrator now rather than at its next watch (merge-watchdog, 2026-11-27), only when it can
     # take text: text typed into a turn in progress, a blocked pane or over a draft would land wrong.
-    if [ -z "${MQUEUE_NO_NUDGE:-}" ] && [ -s "$HOME/.cache/orchestrate/merge/$repo/terminal" ]; then
+    # The QUEUED event above reaches the merge orchestrator through its inbox (minbox) when that's running: no typing.
+    if [ -z "${MQUEUE_NO_NUDGE:-}" ] && ! "$here/minbox" live "$repo" merge 2>/dev/null && [ -s "$HOME/.cache/orchestrate/merge/$repo/terminal" ]; then
       t=$(cut -d' ' -f1 "$HOME/.cache/orchestrate/merge/$repo/terminal")
       mp=${MPANE_BIN:-$here/mpane}
       # `mpane ready`: its turn is over (watches armed keep it `working`) and its prompt box holds no draft
