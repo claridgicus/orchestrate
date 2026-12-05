@@ -51,6 +51,12 @@ check() { # <instance repo>
   label="never gc'd";                             ok test "$(i config gc.auto)" = 0
 }
 
+echo "a bad revision:"
+label="history_pack fails on a revision the repository lacks, without the caller's pipefail"
+ok not bash -c '. "$1"; history_pack "$2" "$3" 0123456789abcdef0123456789abcdef01234567 "" > /dev/null' _ "$here/mremote-history.sh" "$src" "$base"
+label="… and on a deployed release it lacks"
+ok not bash -c '. "$1"; history_pack "$2" "$3" "$4" 0123456789abcdef0123456789abcdef01234567 > /dev/null' _ "$here/mremote-history.sh" "$src" "$base" "$rev"
+
 echo "a fresh instance:"
 w=$t/fresh; git init -q "$w"
 (cd "$w" && history_receive "$t/h.pack" "$base" "$rev" lane origin/main) || { echo "FAIL: history_receive"; fails=$((fails + 1)); }

@@ -13,9 +13,15 @@
 # grafts (every commit's parents are there).
 
 # history_pack <repo> <base> <head> <deployed: comma-separated, may be empty>: the pack, on stdout.
-history_pack() {
-  local repo=$1 base=$2 head=$3 deployed=${4:-}
+history_pack() { (
+  # A subshell with its own pipefail: a bad revision fails the pack whatever the caller set (an empty pack is never
+  # a pack), and the caller's options stay as they were.
+  set -o pipefail
+  local repo=$1 base=$2 head=$3 deployed=${4:-} c
   local releases=${deployed//,/ }
+  for c in "$base" "$head" $releases; do
+    git -C "$repo" cat-file -e "$c^{commit}" 2>/dev/null || { echo "history_pack: no commit $c in $repo" >&2; return 1; }
+  done
   {
     git -C "$repo" rev-list --objects "$head" "^$base" || return 1
     git -C "$repo" rev-list --objects --no-walk "$base" || return 1
@@ -34,7 +40,7 @@ history_pack() {
     # shellcheck disable=SC2086
     git -C "$repo" rev-list "$base" $releases || return 1
   } | cut -d' ' -f1 | sort -u | git -C "$repo" pack-objects -q --stdout
-}
+) }
 
 # history_receive <pack file> <base> <head> <branch> <dbase>: run in the instance's work repository (cwd), makes it
 # hold the pack and point origin/main (and origin/<default branch> when it is another), refs/mremote/head and
