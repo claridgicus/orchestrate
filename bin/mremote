@@ -32,6 +32,8 @@
 #   exported into the remote command. A revision with the step whose releases cannot be resolved or shipped exits 1.
 set -uo pipefail
 here="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=mremote-history.sh
+. "$here/mremote-history.sh"
 FLEET=${MREMOTE_FLEET:-}
 if [ "$FLEET" = us ]; then
   GATE_CLI=${MREMOTE_GATE_CLI:-$HOME/code/manifold/infra/alchemy/ops/ci-gate.ts}
@@ -274,26 +276,26 @@ else id=$(acquire) || exit 75; fi
 export GIT_AUTHOR_NAME=mremote GIT_AUTHOR_EMAIL=mremote@local GIT_COMMITTER_NAME=mremote GIT_COMMITTER_EMAIL=mremote@local
 export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z" GIT_COMMITTER_DATE="2000-01-01T00:00:00Z"
 # MREMOTE_REV=<sha> ships exactly that commit and nothing uncommitted (a merge gate vouching for a SHA must run that
-# SHA). MREMOTE_HISTORY=1 replays the real commits from the merge base (each message, trailers and author kept), so a
-# gate that reads history (lint:limits' Limits-Approved-By, per-commit checks) sees it; otherwise one synthetic commit.
-if [ "${MREMOTE_HISTORY:-0}" = 1 ] && [ "$(git -C "$root" rev-list --merges "$dbase..$rev" | wc -l)" = 0 ]; then
-  mb=$(git -C "$root" merge-base "$dbase" "$rev")
-  B=$(git -C "$root" commit-tree "$mb^{tree}" -m base </dev/null)
-  H=$B
-  for c in $(git -C "$root" rev-list --reverse "$mb..$rev"); do
-    H=$(GIT_AUTHOR_NAME="$(git -C "$root" log -1 --format=%an "$c")" GIT_AUTHOR_EMAIL="$(git -C "$root" log -1 --format=%ae "$c")" \
-      GIT_AUTHOR_DATE="$(git -C "$root" log -1 --format=%aI "$c")" \
-      git -C "$root" commit-tree "$c^{tree}" -p "$H" -m "$(git -C "$root" log -1 --format=%B "$c")" </dev/null)
-  done
+# SHA). MREMOTE_HISTORY=1 ships the real history (2026-12-05, manifold fleet-gate-output: a replay onto a synthetic
+# base gave the commits other ids and the instance no main, so `afterRelease: <commit>` — an ancestor here — was "not a
+# commit this change is built on" there, and the deployed release, grafted shallow, could not be shown to contain it):
+# one pack of the branch's commits whole (merges included), the merge base's and each deployed release's trees, and
+# every commit object of main's and the releases' history without their trees (~1.6 MB for 2.7k commits), so the
+# instance's HEAD, origin/main and releases are the real commits and `git merge-base --is-ancestor` answers as here
+# (history_pack). Otherwise one synthetic commit on a synthetic base, in a bundle.
+hist=0; [ "${MREMOTE_HISTORY:-0}" = 1 ] && hist=1
+if [ "$hist" = 1 ]; then
+  B=$(git -C "$root" merge-base "$dbase" "$rev") || { log "$dbase and $rev share no history: nothing to ship as history"; exit 1; }
+  H=$rev
 else
-  # A gate that reads history must get it: merge commits cannot be replayed, so it runs where the history is.
-  [ "${MREMOTE_HISTORY:-0}" = 1 ] && { log "$dbase..$rev holds merge commits, which mremote cannot ship as history: run it locally"; exit 75; }
   B=$(git -C "$root" commit-tree "$(git -C "$root" rev-parse "$dbase^{tree}")" -m base </dev/null)
   H=$(git -C "$root" commit-tree "$rev^{tree}" -p "$B" -m head </dev/null)
+  git -C "$root" update-ref "refs/mremote/$key/base" "$B"; git -C "$root" update-ref "refs/mremote/$key/head" "$H"
 fi
-git -C "$root" update-ref "refs/mremote/$key/base" "$B"; git -C "$root" update-ref "refs/mremote/$key/head" "$H"
 dkey=""
-if [ -n "$deployed" ]; then
+if [ -n "$deployed" ] && [ "$hist" = 1 ]; then
+  log "production may run ${deployed//,/, } (MANIFOLD_DEPLOYED_SHA): its commits and trees ship with the history"
+elif [ -n "$deployed" ]; then
   # Each release's commit and whole tree, less what the bundle's two trees already carry (usually a few dozen objects).
   dkey="bundles/$key-$H-deployed-$(printf '%s' "$deployed" | sha1sum | cut -c1-12).pack"
   if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$dkey" >/dev/null 2>&1; then
@@ -308,7 +310,16 @@ if [ -n "$deployed" ]; then
   log "production may run ${deployed//,/, } (MANIFOLD_DEPLOYED_SHA): its objects ship with the code"
 fi
 bkey="bundles/$key-$H.bundle"  # refs inside are named per worktree, so the bundle is too
-if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/dev/null 2>&1; then
+[ "$hist" = 1 ] && bkey="bundles/history-$H-$B-$(printf '%s' "$deployed" | sha1sum | cut -c1-12).pack"
+if [ "$hist" = 1 ]; then
+  if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/dev/null 2>&1; then
+    ( tmpb=""; trap 'rm -f "$tmpb"' EXIT; trap 'exit 143' TERM INT HUP
+      tmpb=$(mktemp --suffix=.pack) || exit 1
+      history_pack "$root" "$B" "$H" "$deployed" > "$tmpb" && [ -s "$tmpb" ] || { log "the history pack of $B..$H could not be built"; exit 1; }
+      aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/$bkey" || { log "the history pack could not be uploaded to s3://$MREMOTE_BUCKET/$bkey"; exit 1; } ) \
+      || { log "history pack create or upload failed (above)"; exit 75; }
+  fi
+elif ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/dev/null 2>&1; then
   # In a subshell with its own trap, so the bundle (tens of MB) is removed however this step ends; 2026-12-04: a
   # run killed mid-upload left 3.5 GB of /tmp/tmp.*.bundle and /tmp hit ENOSPC. A bundle that failed to write (a
   # full disk) is never uploaded.
@@ -388,6 +399,18 @@ bunv=$(git -C "$root" show "$rev:.bun-version" 2>/dev/null || echo "$BUN_V")
 # The deployed commits' objects, indexed, grafted shallow (their real ids resolve, their parents are not needed) and
 # checked whole; then MANIFOLD_DEPLOYED_SHA for the command. Only when there is something to ship.
 deployed_ship=""
+# With real history (MREMOTE_HISTORY=1) the releases came in the history pack, ancestry and all: checked whole, never grafted.
+[ "$hist" = 1 ] && [ -n "$deployed" ] && deployed_ship=$(cat <<EOF
+for s in ${deployed//,/ }; do
+  git update-ref refs/mremote/deployed/\$s \$s
+  git rev-list --objects --no-walk \$s > /tmp/$key-deployed.objs 2>/dev/null \
+    && [ "\$(cut -d' ' -f1 /tmp/$key-deployed.objs | git cat-file --batch-check | awk '/ missing\$/ { n++ } END { print n + 0 }')" = 0 ] \
+    || { echo "mremote: the deployed commit \$s arrived incomplete"; exit 1; }
+  rm -f /tmp/$key-deployed.objs
+done
+export MANIFOLD_DEPLOYED_SHA=$deployed
+EOF
+)
 [ -n "$dkey" ] && deployed_ship=$(cat <<EOF
 aws s3 cp --quiet s3://$MREMOTE_BUCKET/$dkey /tmp/$key-deployed.pack && git index-pack --stdin </tmp/$key-deployed.pack >/dev/null \
   || { echo "mremote: the deployed commit's objects did not arrive"; exit 1; }
@@ -408,9 +431,16 @@ work=$(cat <<EOF
 set -o pipefail
 w=/work/$key; mkdir -p /work; find /work -mindepth 1 -maxdepth 1 ! -name $key -exec rm -rf {} + 2>/dev/null; mkdir -p \$w; cd \$w
 [ -d .git ] || { git init -q; git config user.email r@l; git config user.name r; }
+$(if [ "$hist" = 1 ]; then
+  declare -f history_receive
+  echo "aws s3 cp --quiet s3://$MREMOTE_BUCKET/$bkey /tmp/$key.bundle || { echo 'mremote: the history pack did not arrive'; exit 1; }"
+  echo "history_receive /tmp/$key.bundle $B $H $branch $dbase || exit 1"
+else cat <<EOS
 aws s3 cp --quiet s3://$MREMOTE_BUCKET/$bkey /tmp/$key.bundle
 git fetch -q /tmp/$key.bundle "+refs/mremote/$key/head:refs/mremote/head" "+refs/mremote/$key/base:refs/remotes/origin/main" $([ "$dbase" = origin/main ] || echo "+refs/mremote/$key/base:refs/remotes/$dbase") || exit 1
 git checkout -q -f -B $branch refs/mremote/head || exit 1
+EOS
+fi)
 git clean -qfdx -e node_modules -e '**/node_modules' -e .bun
 aws s3 cp --quiet s3://$MREMOTE_BUCKET/$okey /tmp/$key-ov.tgz && mkdir -p /tmp/$key-ov && tar -xzf /tmp/$key-ov.tgz -C /tmp/$key-ov
 [ -s /tmp/$key-ov/changes.patch ] && git apply --binary --whitespace=nowarn /tmp/$key-ov/changes.patch
