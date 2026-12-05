@@ -268,6 +268,17 @@ check_leads() { # check_leads <repo>: a lane manager stuck (blocked on a prompt,
     read -r t tab name < "$f"; [ "$name" = "$repo" ] || continue
     st=$(status_of "$t"); st=${st:-gone}; bf="$state/$repo.lead.$(basename "$f").stuck"
     case "$st" in blocked|gone) ;; *) rm -f "$bf"; continue ;; esac
+    # A manager that ended itself after LIVE leaves its registry entry (edmo-integration 2026-12-05: "gone" alerts for
+    # managers of finished lanes). Its lane closed (no lane record) or landed (a receipt): finished, not dead. Drop it.
+    if [ "$st" = gone ]; then
+      local lr="$base/lanes/$(basename "$f")" lwt
+      lwt=$([ -f "$lr" ] && awk '{print $3}' "$lr")
+      if [ ! -f "$lr" ] || { [ -d "$lwt" ] && "$(tool mhygiene)" receipt "$lwt" >/dev/null 2>&1; }; then
+        if [ "$dry" = 1 ]; then echo "LEAD-DONE $repo lead:$(basename "$f") (lane finished)"
+        else rm -f "$f" "$bf"; printf '%s %s %s\n' "$(date -Is -d "@$now")" "lead-done" "lead:$(basename "$f") registry removed (lane finished)" >> "$state/$repo.log"; fi
+        continue
+      fi
+    fi
     [ -s "$bf" ] || echo "$now" > "$bf"; since=$(cat "$bf")
     [ $((now - since)) -ge "$blocked_after" ] || continue
     alert "$repo" "lead-stuck-$(basename "$f")" "lane manager lead:$(basename "$f") ($t) $st for $(ago $((now - since)))" || continue
