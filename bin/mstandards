@@ -279,9 +279,11 @@ def agent_cmd(repo, tree, rd, text):
     if who == 'codex':
         return ['codex', 'exec', '-C', str(rd), '-s', 'workspace-write', '--skip-git-repo-check', '--ephemeral',
                 '-o', str(rd / 'last-message.txt'), text]
-    tools = ['Read', 'Grep', 'Glob', f'Write({rd}/**)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git ls-files:*)']
+    # File permission rules are Edit(path) rules, whichever tool writes (a Write(path) rule matches nothing), and an
+    # absolute path needs a leading // (a single / is relative to the project); only the run folder is allowed.
+    tools = ['Read', 'Grep', 'Glob', f'Edit(/{rd}/**)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git ls-files:*)']
     return ['claude', '-p', '--model', MODEL, '--restricted', '--strict-mcp-config', '--tools', 'Read,Grep,Glob,Bash,Write',
-            '--allowedTools', *tools, '--disallowedTools', 'WebFetch', 'WebSearch', 'Edit', 'NotebookEdit',
+            '--allowedTools', *tools, '--disallowedTools', 'WebFetch', 'WebSearch', 'NotebookEdit',
             '--permission-mode', 'dontAsk', '--no-session-persistence', '--output-format', 'text',
             '--add-dir', str(tree), '--add-dir', str(rd), '--', text]
 

@@ -85,7 +85,9 @@ class StandardsTest(unittest.TestCase):
         args = (self.fx / 'claude.args').read_text()
         for flag in ('--restricted', 'claude-sonnet-5-5', 'dontAsk'):
             self.assertIn(flag, args)
-        self.assertIn('Edit', args[args.index('--disallowedTools'):])
+        self.assertIn('WebFetch', args[args.index('--disallowedTools'):])
+        self.assertIn('Edit(', args)                                                      # the run folder, by an Edit rule
+        self.assertNotIn('Write(', args)
         bus = (self.home / '.cache/orchestrate/events/app.log').read_text()
         self.assertIn('from=mstandards to=orch NOTE mstandards: 3 coding-standards proposal(s) for app', bus)
         self.assertEqual(subprocess.run(['git', '-C', self.code / 'app', 'status', '--porcelain'], capture_output=True,
