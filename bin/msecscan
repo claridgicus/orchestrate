@@ -437,7 +437,7 @@ def deep(repo, out, dry):
                  f'{rd}. Validate findings.json and coverage-ledger.json with the skill\'s validators '
                  f'(`node {SKILL}/validate-findings.cjs {rd}/findings.json` and validate-coverage-ledger.cjs). '
                  f'End your answer with one line: AUDIT-DONE {rd}')
-        tools = ['Read', 'Grep', 'Glob', 'Agent', 'Task', f'Write({rd}/**)', f'Edit({rd}/**)', 'Bash(git log:*)',
+        tools = ['Read', 'Grep', 'Glob', 'Agent', 'Task', f'Edit(/{rd}/**)', 'Bash(git log:*)',
                  'Bash(git show:*)', 'Bash(git ls-files:*)', f'Bash(node {SKILL}/validate-findings.cjs:*)',
                  f'Bash(node {SKILL}/validate-coverage-ledger.cjs:*)', f'Bash(mkdir -p {rd}:*)']
         if repo_conf(repo).get('agent', AGENT) == 'codex':

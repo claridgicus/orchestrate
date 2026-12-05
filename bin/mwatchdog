@@ -341,6 +341,15 @@ if [ "${MWATCHDOG_SECSCAN:-1}" = 1 ] && [ $# = 0 ]; then
     else echo "$now" > "$state/secscan.last"; timeout 300 "$(tool msecscan)" due --launch >> "$state/secscan.log" 2>&1; fi
   fi
 fi
+# Coding standards (James 2026-12-05): mstandards visits each repo weekly (staggered, one at a time) and proposes lint
+# rules to its orch; launched at most every MWATCHDOG_STANDARDS_MIN (30). MWATCHDOG_STANDARDS=0 turns it off.
+if [ "${MWATCHDOG_STANDARDS:-1}" = 1 ] && [ $# = 0 ]; then
+  stlast=$(cat "$state/standards.last" 2>/dev/null || echo 0)
+  if [ $(( now - stlast )) -ge $(( ${MWATCHDOG_STANDARDS_MIN:-30} * 60 )) ]; then
+    if [ "$dry" = 1 ]; then "$(tool mstandards)" due
+    else echo "$now" > "$state/standards.last"; timeout 120 "$(tool mstandards)" due --launch >> "$state/standards.log" 2>&1; fi
+  fi
+fi
 # Lane cleanup (James 2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
 # repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
 # cleaned up. MWATCHDOG_SWEEP=0 turns it off; MWATCHDOG_RETRO=0 turns off the retro scan that runs with it.
