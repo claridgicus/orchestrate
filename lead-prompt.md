@@ -7,7 +7,7 @@ orchestrator (James, intake, priorities, approvals)      merge orchestrator (the
    YOU: lane manager for `{{BRANCH}}`  ─────────────────────────┘◀────────────────┘
         ├─ doer      the Claude worker in terminal {{DOER}}: builds the change
         ├─ tester    a subagent you start: proves the change works
-        └─ reviewer  Codex on the diff (mready / mreview-cache)
+        └─ reviewer  Gemini 4 Neon on the diff (mready / mreview-cache)
 ```
 
 - Task: `{{TASK}}` · branch `{{BRANCH}}` · worktree `{{PATH}}` (on {{MACHINE}}) · parent checkout `{{REPO}}`

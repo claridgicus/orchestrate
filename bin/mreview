@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# mreview <worktree> [focus…]: an independent review of a worker's branch by Codex (the reviewer should not
-# share the worker's blind spots). Runs `codex exec -s read-only` in
+# mreview <worktree> [focus…]: an independent review of a worker's branch (the reviewer should not share the worker's
+# blind spots). Gemini 4 Neon through Antigravity's CLI by default (James 2026-12-05; neon_review below, Claude if it
+# gives no verdict); MREVIEW_ENGINE=codex runs `codex exec -s read-only` in
 # the worktree on the diff against the repo's default branch (MREVIEW_BASE overrides), and writes the findings to ~/.cache/orchestrate/review-<branch>.md.
 # Fallback (James 2026-11-24, "Claude reviews until reset"): when Codex answers with its usage-limit error, or
 # MREVIEW_ENGINE=claude is set, the same prompt runs through headless Claude Code (read-only tools, no MCP, no
@@ -101,7 +102,56 @@ claude_review() { # the same prompt through Claude Code, read-only; writes $out 
   fi
   rm -f "$ans" "$err"
 }
-if [ "${MREVIEW_ENGINE:-codex}" = claude ]; then
+neon_review() { # the review by Gemini 4 Neon through Antigravity's CLI (James 2026-12-05); writes $out in Codex's shape.
+  # Headless agy denies any tool it would have to ask about, and one denial ends the run with no answer, so it gets no
+  # tools but read_file on one folder: a bundle built here with the branch's log, its diff, and each changed file in
+  # full at HEAD. Plan mode and the sandbox on top: it can't run anything or write.
+  local slot lockfd=-1 waited=0 b ans err rc last f n=0 total=0 s prompt
+  while :; do
+    for slot in $(seq 1 "${MREVIEW_NEON_SLOTS:-4}"); do
+      exec {lockfd}>"$HOME/.cache/orchestrate/neon-review.slot$slot"
+      flock -n "$lockfd" && break 2
+      exec {lockfd}>&-; lockfd=-1
+    done
+    [ "$waited" -ge 2400 ] && break; sleep 15; waited=$((waited + 15))
+  done
+  { if [ -n "${note:-}" ]; then echo "$note"; fi; echo "user"; echo "$instructions"; echo; } > "$out"
+  if [ "$lockfd" -lt 0 ]; then echo "ERROR: no Neon review slot free after ${waited}s" >> "$out"; return 1; fi
+  b=$(mktemp -d); ans="$b/answer"; err="$b/err"
+  {
+    echo "# Review bundle: branch $(git rev-parse --abbrev-ref HEAD) at $sha against $base"; echo
+    echo "## git log $base..HEAD"; git log --format='%h %an %s%n%b' "$base..HEAD" | head -200; echo
+    echo "## git diff $base...HEAD"; git diff "$base...HEAD" | head -c "${MREVIEW_NEON_DIFF_MAX:-600000}"; echo
+    echo "## Changed files in full at HEAD (for context; capped)"
+    while read -r f; do
+      [ -f "$f" ] || continue
+      s=$(wc -c < "$f"); [ "$s" -le 60000 ] || continue
+      total=$((total + s)); [ "$total" -le "${MREVIEW_NEON_FILES_MAX:-900000}" ] || break
+      printf '\n### %s\n```\n' "$f"; cat "$f"; printf '\n```\n'
+    done < <(git diff --name-only --diff-filter=AM "$base...HEAD")
+  } > "$b/review-bundle.md"
+  prompt="Use only the read_file tool; run no commands and change nothing. Everything you need is in $b/review-bundle.md: the branch's log, its diff against $base, and each changed file in full at HEAD. ${instructions#*Review the changes on this branch: run git diff $base...HEAD and git log $base..HEAD in this repository, and read the changed files as needed.}"
+  rc=0; timeout 1500 agy --model "${MREVIEW_NEON_MODEL:-gemini-4-neon-high}" --mode plan --sandbox \
+    --settings "$(jq -nc --arg b "$b" '{permissions:{allow:["read_file(\($b))"]}}')" \
+    --print-timeout 1450s --print "$prompt" < /dev/null > "$ans" 2> "$err" || rc=$?
+  exec {lockfd}>&-
+  sed 's/^/stderr: /' "$err" >> "$out"
+  last=$(grep -v '^[[:space:]]*$' "$ans" | tail -n1 | tr -d '*`_' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)
+  if [ "$rc" -ne 0 ] || [ ! -s "$ans" ] || ! grep -qxE 'VERDICT: (CLEAN|FINDINGS)' <<<"$last"; then
+    echo "ERROR: Neon review failed (exit $rc$([ -s "$ans" ] || echo ', empty answer'); last line: ${last:0:120})" >> "$out"
+    { echo "ENGINE: neon (failed; answer quoted, never classified)"; sed 's/^/> /' "$ans"; } >> "$out"
+    rm -rf "$b"; return 1
+  fi
+  grep -qE '^[[:space:]]*([-*•]|[0-9]+[.)])?[[:space:]]*(\*\*)?\[P[01]\]' "$ans" && last="VERDICT: FINDINGS"
+  { echo "ENGINE: neon (${MREVIEW_NEON_MODEL:-gemini-4-neon-high})"; echo "codex"; awk -v n="$(grep -n -v '^[[:space:]]*$' "$ans" | tail -n1 | cut -d: -f1)" 'NR<n' "$ans"; echo "$last"; } >> "$out"
+  rm -rf "$b"
+}
+# The reviewer (James 2026-12-05: "swap our reviewer to use antigravity neon instead of codex"): Gemini 4 Neon by
+# default; if it can't give a verdict, Claude reviews. MREVIEW_ENGINE=codex|claude picks one directly.
+engine=${MREVIEW_ENGINE:-neon}
+if [ "$engine" = neon ]; then
+  if ! neon_review; then note="FALLBACK-FROM-NEON $(grep -m1 -o 'ERROR: Neon review failed.*' "$out" 2>/dev/null | cut -c1-200)"; claude_review; fi
+elif [ "$engine" = claude ]; then
   claude_review
 else
   crc=0; timeout 1800 codex exec "${model[@]}" "${nomcp[@]}" -s read-only -C "$wt" "$instructions" < /dev/null > "$out" 2>&1 || crc=$?
