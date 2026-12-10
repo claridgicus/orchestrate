@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# mlandref [<dir>]: the ref a repo's lanes land on, as <remote>/<branch> (search-app 2026-12-06: origin is a stale GitHub
+# mirror there and the trunk is gitlab/master, so every tool that assumed origin's default branch rebased, reviewed
+# and recorded receipts against the wrong base). First that is set wins:
+#   1. git config orchestrate.landRef            (the repo's own config; its worktrees share it)
+#   2. ~/.config/orchestrate/<repo>/land-ref     (one line: <remote>/<branch>)
+#   3. origin/<git config orchestrate.parentBranch>
+#   4. origin's default branch (refs/remotes/origin/HEAD), else origin/main
+# mlandref --remote [<dir>] prints just the remote (gitlab), --branch just the branch (master).
+set -uo pipefail
+part=all
+case "${1:-}" in --remote) part=remote; shift ;; --branch) part=branch; shift ;; esac
+dir=${1:-.}
+common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo "mlandref: $dir is not a git checkout" >&2; exit 2; }
+repo=$(basename "$(dirname "$common")")
+ref=$(git -C "$dir" config --get orchestrate.landRef 2>/dev/null)
+[ -n "$ref" ] || { f="$HOME/.config/orchestrate/$repo/land-ref"; [ -s "$f" ] && ref=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$f"); }
+[ -n "$ref" ] || { b=$(git -C "$dir" config --get orchestrate.parentBranch 2>/dev/null); [ -n "$b" ] && ref=origin/$b; }
+[ -n "$ref" ] || ref=$(git -C "$dir" symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)
+ref=${ref:-origin/main}
+[[ "$ref" == */* ]] || { echo "mlandref: '$ref' is not <remote>/<branch>" >&2; exit 2; }
+case $part in remote) echo "${ref%%/*}" ;; branch) echo "${ref#*/}" ;; *) echo "$ref" ;; esac

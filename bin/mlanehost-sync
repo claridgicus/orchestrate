@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# mlanehost-sync [host]   (default: mac)
+# Make a tailnet host able to run whole lanes (2026-11-12: "running entire non critical path lanes
+# on the mac is the right move"). Idempotent: run it again after changing any worker config here.
+# Copies, rewriting this machine's home (/home/you) to the host's:
+#   - skills: orchestrate, atlas-ready, webapp-v3-ready         → ~/.claude/skills/
+#   - per-repo lane config ~/.config/orchestrate/<repo>/       → same path (setup.sh, worker-extra.md, …)
+#   - ~/.claude/hooks/*.sh and the PostToolUse hooks in settings.json (merged, not replaced)
+#   - the brainz MCP server (user scope; its secret is copied, never printed)
+#   - ~/.local/bin: mheavy, mready, mlanes-local helpers, claude-proxy (→ 127.0.0.1:8317, the reverse
+#     tunnel cliproxy-tunnel-mac.service keeps to this box's CLIProxyAPI), a taskset shim (macOS has no
+#     CPU pinning: run the command), and ~/.config/orchestrate/lane-env.sh (PATH with GNU tools first).
+set -euo pipefail
+name=${1:-mac}
+target=$(awk -v n="$name" '$1==n {print $2}' "$HOME/.config/orchestrate/hosts")
+[ -n "$target" ] || { echo "mlanehost-sync: no host '$name' in ~/.config/orchestrate/hosts" >&2; exit 1; }
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=6)
+rhome=$("${SSH[@]}" "$target" 'echo $HOME')
+say() { echo "mlanehost-sync($name): $*"; }
+
+# 1. Skills and per-repo config (no backups, no machine-local state).
+"${SSH[@]}" "$target" 'mkdir -p ~/.claude/skills ~/.claude/hooks ~/.config/orchestrate ~/.local/bin ~/.cache/orchestrate/ready ~/.cache/orchestrate/lanes'
+for s in orchestrate atlas-ready webapp-v3-ready; do
+  rsync -a --delete --exclude '*.bak*' --exclude '*.herdr09.bak' "$HOME/.claude/skills/$s/" "$target:.claude/skills/$s/"
+done
+for d in "$HOME"/.config/orchestrate/*/; do
+  r=$(basename "$d")
+  rsync -a --delete --exclude '*.bak*' --exclude 'pending-tasks.md' "$d" "$target:.config/orchestrate/$r/"
+done
+rsync -a "$HOME/.claude/hooks/" "$target:.claude/hooks/" --exclude 'herdr-*'
+say "skills, repo configs and hooks copied"
+
+# 2. Rewrite this machine's home in the copied text files.
+"${SSH[@]}" "$target" "export PATH=/opt/homebrew/opt/gnu-sed/libexec/gnubin:/opt/homebrew/opt/grep/libexec/gnubin:/opt/homebrew/bin:\$PATH
+  grep -rlI '$HOME' ~/.claude/skills/orchestrate ~/.claude/skills/atlas-ready ~/.claude/skills/webapp-v3-ready ~/.config/orchestrate ~/.claude/hooks 2>/dev/null | xargs -r sed -i 's#$HOME#$rhome#g'"
+
+# 3. ~/.local/bin: tools, claude-proxy, taskset shim; lane PATH.
+"${SSH[@]}" "$target" 'set -e; cd ~/.local/bin
+  for t in mheavy mhost mpane mhygiene; do ln -sfn ../../.claude/skills/orchestrate/bin/$t $t; done
+  ln -sfn ../../.claude/skills/atlas-ready/bin/mready mready
+  cat > claude-proxy <<"EOF"
+#!/usr/bin/env bash
+# Claude Code through the orchestrator box'"'"'s CLIProxyAPI, reached over the reverse ssh tunnel
+# (cliproxy-tunnel-mac.service there) on this machine'"'"'s loopback.
+export ANTHROPIC_BASE_URL="${CLIPROXY_BASE_URL:-http://127.0.0.1:8317}"
+export ANTHROPIC_AUTH_TOKEN="${CLIPROXY_CLIENT_KEY:-local}"
+exec "$HOME/.local/bin/claude" "$@"
+EOF
+  cat > taskset <<"EOF"
+#!/usr/bin/env bash
+# macOS has no CPU affinity: `taskset -c <cpus> cmd…` runs cmd; `taskset -cp <pid>` reports every cpu.
+case "${1:-}" in
+  -cp|-pc) echo "pid ${2:-$$}'"'"'s current affinity list: 0-$(( $(sysctl -n hw.ncpu) - 1 ))"; exit 0 ;;
+  -c) shift 2 ;;
+  -p) exit 0 ;;
+esac
+exec "$@"
+EOF
+  chmod +x claude-proxy taskset
+  cat > ~/.config/orchestrate/lane-env.sh <<"EOF"
+# Sourced by every lane on this machine: GNU tools first (the lane scripts are written for Linux), then
+# Homebrew, the lane tools, cargo and bun.
+export PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:/opt/homebrew/opt/gnu-sed/libexec/gnubin:/opt/homebrew/opt/grep/libexec/gnubin:/opt/homebrew/opt/findutils/libexec/gnubin:$HOME/.local/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
+export ORCH_LANE_HOST=1
+EOF'
+say "tools, claude-proxy, taskset shim, lane-env.sh"
+
+# 4. Claude settings: this box's PostToolUse hooks (paths rewritten) merged into the host's; brainz MCP.
+hooks=$(jq -c '.hooks.PostToolUse // []' "$HOME/.claude/settings.json" | sed "s#$HOME#$rhome#g")
+"${SSH[@]}" "$target" "export PATH=/opt/homebrew/bin:\$PATH; f=~/.claude/settings.json; [ -f \$f ] || echo '{}' > \$f
+  jq --argjson h '$hooks' '.hooks.PostToolUse = (((.hooks.PostToolUse // []) + \$h) | unique_by(.hooks[0].command))' \$f > \$f.tmp && mv \$f.tmp \$f"
+jq -c '[.projects // {} | to_entries[] | .value.mcpServers.brainz // empty][0]' "$HOME/.claude.json" |
+  "${SSH[@]}" "$target" 'export PATH=/opt/homebrew/bin:$PATH; s=$(cat); [ -n "$s" ] && [ "$s" != null ] || exit 0
+    f=~/.claude.json; jq --argjson s "$s" ".mcpServers.brainz = \$s" $f > $f.tmp && mv $f.tmp $f'
+say "PostToolUse hooks merged, brainz MCP (user scope) set"
+
+# 5. Check: the proxy answers through the tunnel, Claude Code is current.
+"${SSH[@]}" "$target" 'curl -s -o /dev/null -w "proxy via tunnel: HTTP %{http_code}\n" http://127.0.0.1:8317/v1/models'
+lv=$(claude --version | awk '{print $1}'); rv=$("${SSH[@]}" "$target" '~/.local/bin/claude --version' | awk '{print $1}')
+if [ "$lv" != "$rv" ]; then say "Claude Code $rv there, $lv here: updating"; "${SSH[@]}" "$target" '~/.local/bin/claude update' 2>&1 | tail -1; fi
+say "done"

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# mdisk: retention for what the orchestrator tooling leaves on disk (search-app 2026-12-08: /home hit 100% and lanes
+# failed with ENOSPC; ~/.cache/orchestrate 23G, lane cargo targets ~6-12G each, ~/.cache/view-rs 20G).
+#
+#   mdisk free                 free GB on /home (the number the guards use)
+#   mdisk report               what is reclaimable, by kind (nothing deleted)
+#   mdisk clean [--dry-run]    delete what the rules below allow, print what went and how much
+#   mdisk guard <min-gb>       exit 0 when at least <min-gb> is free; else clean, and exit 0 if that was enough,
+#                              28 (ENOSPC) if not, saying so (mjob, mrun and the watchdog use it)
+#
+# Rules (rebuildable or closed things only; a worktree itself is never removed here: msweep/mdone do that, checking
+# for uncommitted work):
+#   - lane-manager folders (~/.cache/orchestrate/leads/<repo>/<slug>) of lanes no longer registered and untouched for
+#     MDISK_LEAD_DAYS (1): their *.md reports are kept in ~/.cache/orchestrate/archive/leads/, the rest goes.
+#   - ~/.cache/orchestrate/tmp entries older than MDISK_TMP_DAYS (1) (mroute also prunes at 2 days).
+#   - cargo target dirs: `target/` in ~/code worktrees and ~/.cache/<name>-target, ~/.cache/view-rs/target-<name>,
+#     untouched for MDISK_TARGET_DAYS (1) when no registered lane owns them, MDISK_LANE_TARGET_DAYS (3) when one does.
+#     A parent checkout's own target/ (a .git directory, not a worktree) is left alone.
+set -uo pipefail
+C=$HOME/.cache/orchestrate
+dry=0; [ "${2:-}" = --dry-run ] && dry=1
+lanes_dir=${MDISK_LANES:-$C/lanes}
+
+free_gb() { # on the filesystem of MDISK_FS (default ~), or of its nearest existing parent (a lanes dir not made yet)
+  local p=${MDISK_FS:-$HOME}; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done
+  df -BG --output=avail "$p" 2>/dev/null | tail -1 | tr -dc 0-9; }
+size_kb() { du -s "$1" 2>/dev/null | cut -f1; }
+recent() { # <dir> <days>: something in its top three levels changed within <days>
+  [ -n "$(find "$1" -maxdepth 3 -mmin "-$(( $2 * 1440 ))" -print -quit 2>/dev/null)" ]
+}
+registered_paths() { awk '{print $3}' "$lanes_dir"/* 2>/dev/null | grep -v '^-$' | sort -u; }
+registered_slugs() { ls "$lanes_dir" 2>/dev/null; }
+
+freed=0
+drop() { # <path> <why>
+  local kb; kb=$(size_kb "$1"); kb=${kb:-0}
+  if [ "$dry" = 1 ]; then printf 'would remove %6.1fG %s (%s)\n' "$(bc -l <<<"$kb/1048576")" "$1" "$2"
+  else rm -rf -- "$1" && printf 'removed %6.1fG %s (%s)\n' "$(bc -l <<<"$kb/1048576")" "$1" "$2"; fi
+  freed=$((freed + kb))
+}
+
+clean() {
+  local paths slugs d slug owner days
+  paths=$(registered_paths); slugs=$(registered_slugs)
+  # Lane-manager folders of closed lanes.
+  for d in "$C"/leads/*/*; do
+    [ -d "$d" ] || continue; slug=$(basename "$d")
+    grep -qx "$slug" <<<"$slugs" && continue
+    recent "$d" "${MDISK_LEAD_DAYS:-1}" && continue
+    if [ "$dry" = 0 ]; then
+      local keep="$C/archive/leads/$(basename "$(dirname "$d")")/$slug"
+      mkdir -p "$keep"; find "$d" -maxdepth 2 -name '*.md' -size -2M -exec cp -p {} "$keep/" \; 2>/dev/null
+    fi
+    drop "$d" "closed lane's manager folder; reports kept in archive"
+  done
+  # Old temp entries.
+  for d in "$C"/tmp/*; do
+    [ -e "$d" ] || continue
+    [ -n "$(find "$d" -maxdepth 0 -mmin "+$(( ${MDISK_TMP_DAYS:-1} * 1440 ))" 2>/dev/null)" ] || continue
+    drop "$d" "temp, older than ${MDISK_TMP_DAYS:-1} day(s)"
+  done
+  # Cargo targets in worktrees (never a parent checkout's own).
+  local root
+  for root in $("$(dirname "$(readlink -f "$0")")/mlanedir" --all); do
+  for d in "$root"/*/target "$root"/*/*/target "$root"/*/*/*/target; do
+    [ -d "$d" ] || continue
+    local wt=${d#"$root"/}; wt="$root/${wt%%/*}"
+    [ -f "$wt/.git" ] || continue
+    if grep -qx "$wt" <<<"$paths"; then days=${MDISK_LANE_TARGET_DAYS:-3}; owner="lane"; else days=${MDISK_TARGET_DAYS:-1}; owner="no lane"; fi
+    recent "$d" "$days" && continue
+    drop "$d" "cargo target, $owner, untouched ${days}d"
+  done
+  done
+  # Cargo targets kept in ~/.cache, named after a lane.
+  for d in "$HOME"/.cache/*-target "$HOME"/.cache/view-rs/target-*; do
+    [ -d "$d" ] || continue
+    local name; name=$(basename "$d"); name=${name%-target}; name=${name#target-}
+    owner="no lane"; days=${MDISK_TARGET_DAYS:-1}
+    while read -r slug; do [ -n "$slug" ] && [[ "$name" == *"$slug"* ]] && { owner="lane $slug"; days=${MDISK_LANE_TARGET_DAYS:-3}; break; }; done <<<"$slugs"
+    recent "$d" "$days" && continue
+    drop "$d" "cargo target, $owner, untouched ${days}d"
+  done
+  printf '%s %.1fG; %sG free on /home\n' "$([ "$dry" = 1 ] && echo 'would free' || echo freed)" "$(bc -l <<<"$freed/1048576")" "$(free_gb)"
+}
+
+report() {
+  echo "free: $(free_gb)G on /home"
+  dry=1 clean | tail -1
+  echo "worktrees in ~/code and the lanes dir with no lane record (msweep or their repo's orchestrator should close them):"
+  local paths d; paths=$(registered_paths)
+  for d in $(for r in $("$(dirname "$(readlink -f "$0")")/mlanedir" --all); do printf '%s\n' "$r"/*/; done); do d=${d%/}; [ -f "$d/.git" ] || continue; grep -qx "$d" <<<"$paths" && continue; printf '%s\t%s\n' "$(size_kb "$d")" "$d"; done |
+    sort -rn | head -15 | awk -F'\t' '{printf "  %6.1fG %s\n", $1/1048576, $2}'
+}
+
+case "${1:-}" in
+  free) free_gb ;;
+  report) report ;;
+  clean) clean ;;
+  guard)
+    min=${2:?usage: mdisk guard <min-gb>}
+    [ "$(free_gb)" -ge "$min" ] && exit 0
+    mkdir -p "$C"; exec 9>"$C/mdisk.lock"; flock -w 600 9 || true
+    [ "$(free_gb)" -ge "$min" ] && exit 0
+    clean >> "$C/mdisk.log" 2>&1
+    f=$(free_gb)
+    [ "$f" -ge "$min" ] && { echo "mdisk: cleaned up to ${f}G free" >&2; exit 0; }
+    echo "mdisk: only ${f}G free on /home (need ${min}G) after cleaning: close finished lanes (msweep), or free space by hand" >&2
+    exit 28 ;;
+  *) sed -n '2,/^set -uo/{/^#/s/^# \{0,1\}//p}' "$0"; exit 2 ;;
+esac

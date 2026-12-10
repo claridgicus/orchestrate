@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# mready-app [--onto <ref>] [--no-rebase]: mready for every repo that is neither atlas nor a Shopify theme
+# (2026-12-03: "mready needs to be adapted for all projects"). mready hands over to it. The same contract as
+# mready and mready-theme: it ends in the READY summary block and writes the same marker
+# (~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>"), which mlanes, mwatchdog and the merge
+# orchestrator read.
+#   0. one run per branch at a time, and this branch's previous marker withdrawn first
+#   1. refuse a dirty tree (untracked files too) and a rebase/merge already in progress
+#   2. fetch, and rebase onto <ref> (default: the repo's default branch, origin/main or origin/master); a conflict
+#      aborts this rebase and prints the files
+#   3. the repo's checks (mchecks: ~/.config/orchestrate/<repo>/checks, else detected from the tree): the shippable
+#      ones as one mready-checks.sh through mheavy, which sends it to AWS (mremote) and brings the logs back; the
+#      [local] ones here through mheavy. [baseline] checks fail only for what the base branch doesn't fail too.
+#      A repo with no checks says so in the summary (`none` in its checks file means: deliberately).
+#   4. the review of the branch's diff (mreview-cache ensure): a P1 blocks
+#   5. the summary block, and the marker only when nothing failed and HEAD, the branch and a clean tree are still
+#      what was checked (a check that writes tracked files voids the run).
+# Test seams: MREADY_ORCH_BIN (the orchestrate bin dir), MREADY_NO_REVIEW=1.
+set -uo pipefail
+export LC_ALL=C   # git's messages are matched below: always in English
+root=$(git rev-parse --show-toplevel) || exit 2
+cd "$root"
+onto=$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || echo origin/main); rebase=1
+while [ $# -gt 0 ]; do case $1 in --onto) onto=$2; shift 2;; --no-rebase) rebase=0; shift;; *) echo "mready: unknown $1" >&2; exit 2;; esac; done
+repo=$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")
+branch0=$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)
+marker="$HOME/.cache/orchestrate/ready/$(sed -E 's#^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/##; s#/#-#g' <<<"$branch0")"   # keyed on the lane slug: feat/x → ready/x
+lock="$HOME/.cache/orchestrate/ready-locks/$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")").${branch0//\//%2F}"   # per repo: same-named branches in two repos never share a lock
+mkdir -p "$(dirname "$marker")" "$(dirname "$lock")"
+exec 7>"$lock"; flock -n 7 || { echo "mready: another mready is running on $branch0; wait for it" >&2; exit 1; }
+old=$(awk '{print $1; exit}' "$marker" 2>/dev/null)
+if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null; then
+  rm -f "$marker" || { echo "mready: could not withdraw the earlier ready marker $marker" >&2; exit 1; }
+fi
+orch_bin_for() {
+  local p
+  if [ -n "${MREADY_ORCH_BIN:-}" ]; then echo "$MREADY_ORCH_BIN"; return; fi
+  p=$(command -v mroute >/dev/null 2>&1 && (cd "$1" && mroute path mreview-cache 2>/dev/null)) && [ -n "$p" ] && { dirname "$p"; return; }
+  echo "$(dirname "$(readlink -f "$0")")/../../orchestrate/bin"
+}
+orch_bin=$(orch_bin_for "$root")
+[ -x "$orch_bin/mchecks" ] || { echo "mready: $orch_bin/mchecks missing (the orchestrate tools)" >&2; exit 2; }
+log=$(mktemp -d) && [ -d "$log" ] || { echo "mready: cannot make a temporary directory" >&2; exit 2; }
+# A ✗ is counted as it is recorded (failed), not grepped back out of the list (a grep -q in a pipe can lose).
+results=(); failed=0
+step() { echo; echo "── mready ($repo): $*"; }
+ok() { results+=("✓ $*"); }
+bad() { results+=("✗ $*"); failed=1; }
+clean() { local s; s=$(git status --porcelain --untracked-files=all) || return 2; [ -z "$s" ]; }
+
+step "1/5 clean tree"
+if ! clean; then
+  git status --short --untracked-files=all
+  echo "mready: commit your work first (untracked files too, or ignore them). Never git stash." >&2; exit 1
+fi
+for op in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD; do
+  [ -e "$(git rev-parse --git-path "$op")" ] && { echo "mready: a $op is in progress here; finish or abort it yourself first" >&2; exit 1; }
+done
+
+step "2/5 rebase onto $onto"
+full=$(git rev-parse --symbolic-full-name "$onto" 2>/dev/null); remote=""
+case $full in refs/remotes/*) remote=${full#refs/remotes/}; remote=${remote%%/*} ;; esac
+[ -z "$remote" ] && [[ "$onto" == */* ]] && git remote | grep -qx "${onto%%/*}" && remote=${onto%%/*}
+if [ -n "$remote" ] && ! git fetch -q "$remote" 2>"$log/fetch"; then
+  echo "mready: git fetch $remote failed, so $onto may be stale:" >&2; cat "$log/fetch" >&2; exit 1
+fi
+if [ "$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)" != "$branch0" ]; then
+  echo "mready: the checkout moved off $branch0 during the fetch; re-run mready" >&2; exit 1
+fi
+if [ $rebase = 1 ]; then
+  for op in rebase-merge rebase-apply; do
+    [ -e "$(git rev-parse --git-path "$op")" ] && { echo "mready: a $op started meanwhile; finish or abort it yourself first" >&2; exit 1; }
+  done
+  if ! git rebase "$onto" "$branch0" >"$log/rebase" 2>&1; then
+    files=$(git diff --name-only --diff-filter=U)
+    if grep -qE '^fatal: .*there is already a rebase-(merge|apply) directory' "$log/rebase"; then
+      echo "mready: another rebase is in progress here; left as it is:" >&2; tail -5 "$log/rebase" >&2; exit 1
+    fi
+    git rebase --abort >/dev/null 2>&1
+    echo "mready: rebase onto $onto conflicts in (rebase aborted, branch unchanged):" >&2
+    printf '  %s\n' $files >&2
+    echo "Rebase by hand keeping both sides' behaviour, commit, then: mready --onto $onto --no-rebase" >&2
+    exit 1
+  fi
+fi
+base=$(git merge-base HEAD "$onto") || { echo "mready: no merge-base with $onto" >&2; exit 2; }
+checked=$(git rev-parse HEAD)
+moves() { git reflog show --format=%H HEAD 2>/dev/null | wc -l; }
+moves0=$(moves)
+if [ $rebase = 1 ]; then ok "on $onto ($(git rev-list --count "$base"..HEAD) commit(s) ahead)"
+else ok "based on $(git rev-parse --short "$base"), $(git rev-list --count "$base".."$onto") behind $onto, $(git rev-list --count "$base"..HEAD) commit(s) ahead (not rebased: --no-rebase)"; fi
+
+step "3/5 checks"
+if ! checks=$("$orch_bin/mchecks" list "$root" 2>"$log/checks-list"); then
+  bad "checks: the checks file could not be read ($(head -1 "$log/checks-list"))"
+elif [ -z "$checks" ]; then
+  if [ -f "$HOME/.config/orchestrate/$repo/checks" ]; then ok "checks: none for $repo (its checks file says so)"
+  else ok "checks: none found for $repo (no ~/.config/orchestrate/$repo/checks, nothing detected): the review is the only gate"; fi
+else
+  printf '%s\n' "$checks" | awk -F'\t' '{printf "  %s%s: %s\n", $1, ($2 == "" ? "" : " [" $2 "]"), $3}'
+  for part in remote local; do
+    # The shippable part is named mready-*.sh: mheavy's ready-check mode sends exactly those to AWS (mremote ships the
+    # script with this checkout's path and its own folder rewritten, and brings the logs back). The local part is
+    # not: it runs through mheavy on a worker block here.
+    s="$log/$([ $part = remote ] && echo mready-checks.sh || echo local-checks.sh)"
+    "$orch_bin/mchecks" script "$root" "$onto" "$log" "$part" > "$s" || { bad "checks: could not build the $part script"; continue; }
+    chmod +x "$s"
+    grep -q '^check ' "$s"; gr=$?   # 1: no checks in this part; 2: unreadable (a full disk), which is a ✗
+    [ $gr = 1 ] && continue
+    [ $gr = 0 ] || { bad "checks: could not read the $part script $s (grep exit $gr)"; continue; }
+    t0=$(date +%s)
+    # MREMOTE_REV: the remote run ships exactly the commit being certified, whatever the caller's environment says.
+    if [ $part = remote ]; then timeout 5400 env MREMOTE_REV="$checked" MHEAVY_READY_CHECK=1 MMAC_READY=0 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1 7>&-; rc=$?
+    else timeout 5400 mheavy timeout 3600 "$s" >"$log/$part.out" 2>&1 7>&-; rc=$?; fi
+    sed 's/^/  /' "$log/$part.out" | grep -vE '^  (── |    )' | head -40
+    while IFS= read -r l || [ -n "$l" ]; do case $l in "✓ "*) ok "${l#✓ }" ;; "✗ "*) bad "${l#✗ }" ;; esac; done < "$log/$part.out"
+    where=$(grep -q '^mremote: running on' "$log/$part.out" && echo "on AWS" || echo "here")
+    if [ $rc != 0 ] && ! grep -q '^✗ ' "$log/$part.out"; then bad "checks ($part) failed without a ✗ line (exit $rc, $where; $log/$part.out)"
+    elif [ $rc = 0 ] && ! grep -q '^mchecks: .* all passed' "$log/$part.out"; then bad "checks ($part) exited 0 without their summary line ($log/$part.out)"
+    else echo "  ($part checks: $(( $(date +%s) - t0 ))s, $where)"; fi
+  done
+fi
+
+step "4/5 review of this branch's diff"
+if [ "${MREADY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (MREADY_NO_REVIEW=1; the train reviews)"
+elif [ $failed = 1 ]; then bad "review: not run until the checks above pass"
+elif ! rmb=$(git merge-base HEAD "$onto" 2>/dev/null) || ! rdiff=$(git diff --name-only "$rmb" HEAD); then bad "review: no diff against $onto could be taken"
+elif [ -z "$rdiff" ]; then ok "review: no diff against $onto"
+else
+  echo "  (up to 30 min; a cached verdict for this diff is reused)"
+  # The review and its cache key are against the same base the lane was rebased onto (MREVIEW_BASE).
+  rv=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" ensure "$root"); rf=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" file "$root")
+  case "$rv" in
+    CLEAN) ok "review: CLEAN ($rf)" ;;
+    P2ONLY) ok "review: P2 or lower only — lands; follow-ups in ~/.cache/orchestrate/followups/ ($rf)" ;;
+    P1) bad "review: P1 finding(s) — fix them, commit, re-run mready ($rf)"
+        tac "$rf" | awk '/^codex$/{exit} {print}' | tac | grep -vE '^(VERDICT|REVIEWED-|REVIEW-DONE)' | head -60 ;;
+    *) bad "review: did not finish ($rv; $rf) — re-run mready --no-rebase" ;;
+  esac
+fi
+
+# GitHub flow (2026-12-03): the lane's branch, commits, push and PR (mgitflow check). A typed lane (<type>/<slug>)
+# is pushed here, after mready's own rebase (--force-with-lease, to its own branch only); a lane from before GitHub flow
+# is never pushed (its upstream can be origin/main) and only warned (⚠), so it lands as it is.
+gf_bin="$orch_bin/mgitflow"
+if [ -x "$gf_bin" ]; then
+  gb=$(git symbolic-ref --short -q HEAD)
+  if [[ "$gb" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then
+    git push -q --force-with-lease -u origin "HEAD:refs/heads/$gb" >"$log/push" 2>&1 || bad "git: push to origin/$gb failed ($(tail -1 "$log/push"))"
+  fi
+  gfx=""
+  while IFS= read -r l; do
+    case "$l" in "✓ "*|"· "*) ok "git: ${l#* }" ;; "✗ "*) bad "git: ${l#* }" ;; "⚠ "*) results+=("⚠ git: ${l#* }") ;;
+      "mgitflow-exit "*) gfx=${l#mgitflow-exit } ;; esac
+  done < <("$gf_bin" check "$root" --base "$onto" 2>"$log/mgitflow"; echo "mgitflow-exit $?")
+  # The helper's own failure (exit 2 on a detached HEAD, its reason on stderr) is a ✗ even with no ✗ line.
+  [ "$gfx" = 0 ] || bad "git: mgitflow check exited ${gfx:-?}$( [ -s "$log/mgitflow" ] && echo ": $(tail -1 "$log/mgitflow")")"
+elif [[ "$branch0" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/ ]]; then bad "git flow not checked: no mgitflow in $orch_bin (a <type>/<slug> lane needs its push and PR checks)"
+else results+=("⚠ git flow not checked: no mgitflow in $orch_bin"); fi
+
+step "5/5 summary"
+echo "READY CHECK $(git rev-parse --short HEAD) onto $onto ($repo)"
+printf '  %s\n' "${results[@]}"
+echo "  logs: $log"
+if [ $failed = 1 ]; then echo "mready: NOT ready — fix the ✗ items and re-run (mready --onto $onto --no-rebase)."; exit 1; fi
+if [ "$(git rev-parse HEAD)" != "$checked" ] || [ "$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)" != "$branch0" ] || ! clean \
+   || [ "$(moves)" != "$moves0" ]; then
+  echo "mready: HEAD, the branch or the working tree changed during the checks (checked ${checked:0:9}); re-run mready." >&2
+  git status --short --untracked-files=all | head -10 >&2; exit 1
+fi
+# The review gate fails closed (2026-12-04: a parse that died on a full /tmp printed "P2 or lower only — lands"
+# over three real P1s). Re-read the cached verdict for exactly this commit; only CLEAN or P2ONLY writes a marker.
+if [ "${MREADY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
+  rv2=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" verdict "$root")
+  [[ "$rv2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "mready: NOT ready — the review verdict for ${checked:0:9} reads ${rv2:-nothing} on re-check (only CLEAN or P2ONLY lands); re-run mready --no-rebase." >&2; exit 1; }
+fi
+[ -d "$marker" ] && { rmdir "$marker" 2>/dev/null || { echo "mready: $marker is a directory; cannot write this one" >&2; exit 1; }; }
+mkdir -p "$(dirname "$marker")" && echo "$checked $onto $(date -Is)" > "$marker.tmp.$$" && mv "$marker.tmp.$$" "$marker" \
+  || { echo "mready: could not write the ready marker $marker" >&2; exit 1; }
+{ echo "READY CHECK $(git rev-parse --short HEAD) onto $onto"; printf '  %s\n' "${results[@]}"; } > "$log/ready-block"
+[ -x "${gf_bin:-}" ] && "$gf_bin" ready "$root" "$log/ready-block" "${rf:-}"
+# Sign-off (2026-12-03: "signing the PR's that we've tested locally"): a commit status orchestrate/ready on the
+# commit the marker names, which the PR's checks list shows green and the merge train requires. Best effort here: a
+# lane from before GitHub flow may have no commit on GitHub to sign; the train then runs mready again or lands by push.
+[ -x "${gf_bin:-}" ] && "$gf_bin" sign "$root" orchestrate/ready \
+  "mready: $(printf '%s\n' "${results[@]}" | grep -c '^✓') checks passed, review ${rv:-n/a}" --sha "$checked" || true
+echo "mready: ready. Report JOB READY with this block (your PR now carries it). Never push to main."

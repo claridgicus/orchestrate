@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# install-glab-locked: put glab-locked at ~/.local/bin/glab, the real binary at ~/.local/libexec/glab/glab. Safe to run
+# again: after a glab upgrade (which writes a new binary over ~/.local/bin/glab) it moves the new binary aside and
+# restores the wrapper link.
+set -euo pipefail
+bin=$HOME/.local/bin/glab
+realdir=$HOME/.local/libexec/glab
+wrapper=$(dirname "$(readlink -f "$0")")/glab-locked
+mkdir -p "$realdir"
+if [ -L "$bin" ] && [ "$(readlink -f "$bin")" = "$(readlink -f "$wrapper")" ]; then
+  echo "install-glab-locked: already installed ($("$realdir/glab" --version 2>/dev/null | head -1))"; exit 0
+fi
+[ -f "$bin" ] && file "$bin" | grep -q ELF || { echo "install-glab-locked: $bin is not the glab binary; nothing changed" >&2; exit 1; }
+mv -f "$bin" "$realdir/glab"
+ln -s "$wrapper" "$bin"
+echo "install-glab-locked: $bin -> $wrapper; real glab at $realdir/glab ($("$realdir/glab" --version | head -1))"

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# mrun-guard: a Claude Code PreToolUse hook (Bash) that refuses heavy commands run raw in a lane (2026-12-07:
+# "hard block" — the machine hit load 136 on 32 cores with lanes running tsc, vite build, gradle, rustc and test
+# suites directly). Only sessions working inside a registered lane worktree (~/.cache/orchestrate/lanes/*, field 3)
+# are checked; orchestrators, merge orchestrators and everything else pass untouched. A heavy command — a build,
+# typecheck, test, lint or cargo/gradle step — must go through mrun (or a tool that wraps it: mheavy, mready, mtrain,
+# mland, mremote, mchecks), which runs it on AWS. Installs, git, dev servers and everything else pass.
+# Reads the hook JSON on stdin; prints a deny decision or nothing. MRUN_GUARD_OFF=1 (in the hook's environment)
+# disables it; MRUN_GUARD_LANES overrides the lane records directory (tests).
+set -uo pipefail
+[ "${MRUN_GUARD_OFF:-0}" = 1 ] && exit 0
+in=$(cat)
+cmd=$(jq -r '.tool_input.command // empty' <<<"$in" 2>/dev/null) || exit 0
+cwd=$(jq -r '.cwd // empty' <<<"$in" 2>/dev/null)
+[ -n "$cmd" ] || exit 0
+cwd=${cwd:-$PWD}
+
+# A lane session: its working directory is inside a registered lane worktree.
+lanes=${MRUN_GUARD_LANES:-$HOME/.cache/orchestrate/lanes}
+inlane=0
+for rec in "$lanes"/*; do
+  [ -f "$rec" ] || continue
+  p=$(awk '{print $3; exit}' "$rec" 2>/dev/null)
+  [ -n "$p" ] && [ "$p" != - ] || continue
+  case "$cwd/" in "$p"/*) inlane=1; break ;; esac
+done
+[ "$inlane" = 1 ] || exit 0
+
+# Already wrapped: the wrappers route their heavy steps themselves.
+if grep -qE '(^|[^[:alnum:]_.-])(mrun|mheavy|mready|mready-app|mready-theme|mtrain|mland|mremote|mchecks)([[:space:]]|$)' <<<"$cmd"; then exit 0; fi
+# Asking a tool about itself is not heavy.
+grep -qE '[[:space:]](--help|-h|--version|-V)([[:space:]]|$)' <<<"$cmd" && exit 0
+
+S='(^|[;&|(`]|&&|\|\||\$\()[[:space:]]*([A-Z_][A-Z0-9_]*=[^[:space:]]*[[:space:]]+)*(timeout[[:space:]]+[0-9]+[smh]?[[:space:]]+|taskset[[:space:]]+-c[[:space:]]+[0-9,-]+[[:space:]]+|nice[[:space:]]+(-n[[:space:]]*[0-9]+[[:space:]]+)?|env[[:space:]]+)*'
+RUNNER='(bun|npm|pnpm|yarn)([[:space:]]+run)?[[:space:]]+(build|test|typecheck|type-check|lint|check|tsc|vitest|jest)([:.][^[:space:]]*)?([[:space:]]|$)'
+TOOLS='((npx|bunx|pnpm[[:space:]]+exec|pnpm[[:space:]]+dlx|yarn[[:space:]]+dlx)[[:space:]]+)?(tsc|vue-tsc|svelte-check|vitest|jest|ng[[:space:]]+(build|test)|next[[:space:]]+build|vite[[:space:]]+build|webpack|rollup|biome[[:space:]]+(check|ci|lint)|eslint|playwright[[:space:]]+test|pytest|mvn|go[[:space:]]+(build|test|vet))([[:space:]]|$)'
+CARGO='([^[:space:]]*/)?cargo([[:space:]]+\+[^[:space:]]+)?[[:space:]]+(build|check|clippy|test|run|bench|doc|nextest)([[:space:]]|$)'
+GRADLE='(\./)?(gradlew|gradle)([[:space:]]|$)'
+BUNTEST='bun[[:space:]]+test([[:space:]]|$)'
+if grep -qE "$S($RUNNER|$TOOLS|$CARGO|$GRADLE|$BUNTEST)" <<<"$cmd"; then
+  reason="mrun-guard: in a lane, heavy commands go through mrun, which runs them on AWS (2026-12-07: hard block; this machine hit load 136 with lanes building and testing locally). Put mrun directly in front of the heavy command, e.g. 'mrun bun test', 'cd app && mrun bun run build', 'mrun cargo clippy --workspace' (one heavy command per mrun call; 'mrun --where <cmd>' shows where it would run; if mrun exits 75, wait and retry or tell your lead, never run it raw). Refused: $cmd"
+  jq -nc --arg r "$reason" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $r}}'
+fi
+exit 0

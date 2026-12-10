@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""minbox: a session's inbox on Claude Code's own message bus (2026-12-04: "communicate between panes with the
+internal claude message bus rather than copying text into the text input").
+
+A session starts it itself, from its own shell, in the background (Bash run_in_background), as its first act:
+
+    minbox <repo> <name>        e.g. minbox atlas orch | merge | lead:<lane> | doer:<lane>
+
+It follows the session's stream on the orchestrate event bus (`mevent watch <repo> <name>`, which replays whatever
+arrived since the name's cursor) and delivers each event into the session through the session's own messaging socket,
+with the session's own child token (CLAUDE_CODE_MESSAGING_SOCKET / CLAUDE_CODE_MESSAGING_TOKEN, which Claude Code
+gives the processes it starts: the designed way for a session's children to inject messages). Messages queue and
+arrive at the session's next tool round, even mid-turn, so nothing is typed into its prompt box. It never touches
+another session's socket or token. It replaces the session's Monitor `mevent watch`: one watch per name, so starting
+it supersedes a Monitor watch of the same name, and it doesn't expire.
+
+    minbox live <repo> <name>   exit 0 when that name's inbox is running (scripts use it to send by the bus instead of
+                                typing: mevent send <repo> <from> <name> <KIND> <text>)
+    minbox ls                   every live inbox
+
+It exits when its session's socket goes away (the session ended).
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DIR = Path.home() / '.cache/orchestrate/inbox'
+HERE = Path(__file__).resolve().parent
+
+
+def key(repo, name):
+    return DIR / f"{repo}.{name.replace('/', '%2F')}.json"
+
+
+def alive(rec):
+    try:
+        os.kill(int(rec['pid']), 0)
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+    return Path(rec.get('socket', '')).exists()
+
+
+def read(repo, name):
+    try:
+        return json.loads(key(repo, name).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def inject(sock, token, text):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(10)
+    try:
+        s.connect(sock)
+        s.sendall((json.dumps({'type': 'auth', 'token': token}) + '\n'
+                   + json.dumps({'type': 'user', 'message': {'role': 'user', 'content': text}}) + '\n').encode())
+        s.shutdown(socket.SHUT_WR)
+        s.recv(4096)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def run(repo, name):
+    sock, token = os.environ.get('CLAUDE_CODE_MESSAGING_SOCKET'), os.environ.get('CLAUDE_CODE_MESSAGING_TOKEN')
+    if not sock or not token:
+        sys.exit('minbox: no CLAUDE_CODE_MESSAGING_SOCKET/TOKEN here: start it from the session\'s own shell '
+                 '(its Bash tool, in the background), not from a script')
+    DIR.mkdir(parents=True, exist_ok=True)
+    rec = read(repo, name)
+    if rec and alive(rec) and int(rec['pid']) != os.getpid():
+        if rec.get('socket') == sock:
+            print(f'minbox: {repo}/{name} already running (pid {rec["pid"]})')
+            return 0
+        # another session took the name (a restarted session): the newer one owns it
+    k = key(repo, name)
+    tmp = k.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'pid': os.getpid(), 'socket': sock, 'repo': repo, 'name': name, 'since': time.time()}))
+    tmp.replace(k)
+    inject(sock, token, f'[minbox] inbox for {repo}/{name} is live: bus events addressed to {name} arrive as messages '
+                        f'like this one; no Monitor `mevent watch` needed.')
+    w = subprocess.Popen([str(HERE / 'mevent'), 'watch', repo, name], stdout=subprocess.PIPE, text=True, bufsize=1)
+    try:
+        for line in w.stdout:
+            line = line.rstrip('\n')
+            if not line:
+                continue
+            if not Path(sock).exists() or not inject(sock, token, f'[bus {repo}] {line}'):
+                return 0                                   # the session ended
+            r = read(repo, name)
+            if not r or int(r.get('pid', 0)) != os.getpid():
+                return 0                                   # superseded by a newer inbox for the name
+    finally:
+        w.terminate()
+        r = read(repo, name)
+        if r and int(r.get('pid', 0)) == os.getpid():
+            k.unlink(missing_ok=True)
+    return 0
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0 if a else 2
+    if a[0] == 'live':
+        r = read(a[1], a[2])
+        return 0 if r and alive(r) else 1
+    if a[0] == 'ls':
+        for f in sorted(DIR.glob('*.json')) if DIR.is_dir() else []:
+            try:
+                r = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if alive(r):
+                print(f"{r['repo']}\t{r['name']}\tpid {r['pid']}")
+        return 0
+    if len(a) != 2:
+        print('usage: minbox <repo> <name> | live <repo> <name> | ls', file=sys.stderr)
+        return 2
+    return run(a[0], a[1])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

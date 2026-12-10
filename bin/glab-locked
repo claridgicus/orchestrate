@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# glab-locked: ~/.local/bin/glab, serialising glab's OAuth refresh (search-app 2026-12-07: the grant was revoked on 5, 6
+# and 7 Dec). glab's access token lasts 2 h and its refresh token rotates on every refresh: when several lanes called
+# glab just after expiry, each refreshed with the same refresh token, one won, the rest presented a spent one, and
+# GitLab revoked the whole grant (invalid_grant; the user had to redo the device flow). This wrapper lets exactly one
+# process refresh: when the token is expired or within GLAB_REFRESH_MARGIN seconds (120) of oauth2_expiry_date, it
+# takes a machine-wide lock, re-reads the expiry (someone else may have refreshed meanwhile), and only if it is still
+# due runs one cheap call (`glab api user`) that refreshes and writes config.yml under the lock, in its own session so
+# killing the caller can't cut a refresh in half (logged to ~/.cache/orchestrate/glab-refresh.log). Everything else runs
+# straight through. Installed by: install-glab-locked (moves the real binary to ~/.local/libexec/glab/glab).
+#   GLAB_REAL           the real glab (default ~/.local/libexec/glab/glab)
+#   GLAB_CONFIG_DIR     glab's own setting (default ~/.config/glab-cli)
+#   GLAB_REFRESH_MARGIN seconds before expiry that count as due (default 120)
+#   GLAB_REFRESH_LOCK   the lock file (default ~/.cache/orchestrate/glab-refresh.lock)
+set -u
+real=${GLAB_REAL:-$HOME/.local/libexec/glab/glab}
+[ -x "$real" ] || { echo "glab-locked: no real glab at $real (run install-glab-locked)" >&2; exit 127; }
+cfg=${GLAB_CONFIG_DIR:-$HOME/.config/glab-cli}/config.yml
+lock=${GLAB_REFRESH_LOCK:-$HOME/.cache/orchestrate/glab-refresh.lock}
+
+due() { # the OAuth token is expired or about to be (no OAuth token, or an unreadable date: not due)
+  local v e
+  v=$(sed -n 's/^[[:space:]]*oauth2_expiry_date:[[:space:]]*//p' "$cfg" 2>/dev/null | head -1 | tr -d "\"'")
+  [ -n "$v" ] || return 1
+  e=$(date -d "$v" +%s 2>/dev/null) || return 1
+  [ $(( e - $(date +%s) )) -lt "${GLAB_REFRESH_MARGIN:-120}" ]
+}
+
+log=${GLAB_REFRESH_LOG:-$HOME/.cache/orchestrate/glab-refresh.log}
+if [ "${1:-}" = --refresh-under-lock ]; then
+  # The refresh itself, in its own session (search-app 2026-12-08: the grant died again overnight). A refresh is two
+  # steps, GitLab issuing new tokens and glab saving them, and it ran inside whatever process called glab first
+  # after expiry; killing that process between the two (a tool timeout, `timeout N glab`, a killed ship, systemd)
+  # left a spent refresh token on disk and every later call got invalid_grant. Detached, holding the lock itself,
+  # it finishes even when its caller is killed, and nobody else starts a second refresh while it runs.
+  mkdir -p "$(dirname "$lock")"
+  exec 8>"$lock"
+  flock -w 180 8 || { echo "$(date -Is) $$ lock wait timed out" >> "$log"; exit 0; }
+  if due; then
+    before=$(sed -n 's/^[[:space:]]*oauth2_expiry_date:[[:space:]]*//p' "$cfg" | tr -d '"')
+    "$real" api user >/dev/null 2>"$log.err.$$"; rc=$?
+    after=$(sed -n 's/^[[:space:]]*oauth2_expiry_date:[[:space:]]*//p' "$cfg" | tr -d '"')
+    echo "$(date -Is) $$ refresh rc=$rc expiry $before -> $after $(grep -o 'invalid_grant' "$log.err.$$" | head -1)" >> "$log"
+    rm -f "$log.err.$$"
+  fi
+  exit 0
+fi
+if due; then
+  mkdir -p "$(dirname "$log")"
+  setsid "$0" --refresh-under-lock </dev/null >/dev/null 2>&1 &
+  wait $! 2>/dev/null || true
+fi
+exec "$real" "$@"

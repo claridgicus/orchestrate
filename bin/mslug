@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# mslug [<branch>] | mslug -C <dir>: the lane key for a git branch (2026-12-03, GitHub flow: a lane's branch is
+# <type>/<slug>, e.g. feat/cart-totals, but every internal key stays the bare slug: lane records, ready markers, the
+# merge queue, review files, the lead registry, bus names lead:<slug>, worktree dirs <repo>-<slug>, herdr tabs).
+# A bare branch name (lanes from before) is its own key. With no argument: the current directory's branch.
+set -uo pipefail
+if [ "${1:-}" = -C ]; then
+  b=$(git -C "${2:?usage: mslug -C <dir>}" symbolic-ref --short -q HEAD || git -C "$2" rev-parse --short HEAD) || exit 1
+else
+  b=${1:-$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)} || exit 1
+fi
+if [[ "$b" =~ ^(feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert)/(.+)$ ]]; then b=${BASH_REMATCH[2]}; fi
+echo "${b//\//-}"

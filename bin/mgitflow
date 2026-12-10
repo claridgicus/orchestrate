@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# mgitflow: the lanes' GitHub flow (2026-12-03: "our lanes need to practice proper git flow as well").
+# A lane is a branch <type>/<slug> (feat fix docs chore refactor test ci; perf build style revert also accepted) from
+# the repo's default branch, pushed to origin early and often with ITSELF as upstream (never origin/main), with a pull
+# request (draft while building, ready at JOB READY). Commit subjects are conventional: type(scope): subject, or a
+# fixup!/squash! of one until landing. Main gets one squashed commit per lane, titled like its PR (mtrain).
+#
+#   mgitflow check <dir> [--base <ref>]   ✓/✗ lines for mready; exit 1 on any ✗. A lane from before GitHub flow (a
+#                                         bare branch name) gets ⚠ instead of ✗: it lands as it is (the user: in-flight
+#                                         lanes keep their branches).
+#   mgitflow merged <dir>                 the lane's PR is MERGED: its merge commit (exit 1 if not)
+#   mgitflow pr <dir>                     the lane's open PR as JSON (number url title body isDraft headRefOid state);
+#                                         exit 1 when there is none, 3 when origin isn't GitHub
+#   mgitflow title <dir> [--base <ref>]   the squash commit's title: the PR's, else the lane's first conventional
+#                                         commit subject, else "chore: <slug>"
+#   mgitflow message <dir> [--base <ref>] the whole squash message: title, the PR body (mready's block left out),
+#                                         PR: #n, and the lane's trailers
+#   mgitflow ready <dir> <ready-file> [<review-file>]
+#                                         at JOB READY: the PR body carries the READY block, a draft PR is marked
+#                                         ready, the review verdict is commented (once per HEAD). Best effort.
+#   mgitflow sign <dir> <context> <description> [--sha <sha>]
+#                                         sign a commit off on GitHub (2026-12-03: "we should be signing the PR's
+#                                         that we've tested locally"): a commit status, state success, on <sha>
+#                                         (default HEAD). Contexts: orchestrate/ready (mready's checks and review passed
+#                                         at that commit), orchestrate/gate (the merge train's gate passed with it in).
+#                                         Commit statuses are free on every plan; the PR's checks list shows them green.
+#   mgitflow signed <dir> <context>       exit 0 iff a success status <context> is on exactly the PR's current head
+#                                         (the latest status of that context counts); 1 if not, or no open PR
+#   Not GitHub: sign/signed do nothing and say why (signed exits 0, so such repos aren't blocked).
+# MGITFLOW_GH overrides the gh binary (tests).
+set -uo pipefail
+TYPES='feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert'
+CONV="^($TYPES)(\\([A-Za-z0-9._/-]+\\))?!?: .+"
+FIX="^(fixup|squash|amend)! "
+gh=${MGITFLOW_GH:-gh}
+verb=${1:-}; dir=${2:-.}; shift 2 2>/dev/null || shift $#
+base=""
+sha_opt=""
+args=(); while [ $# -gt 0 ]; do case $1 in --base) base=$2; shift 2;; --sha) sha_opt=$2; shift 2;; *) args+=("$1"); shift;; esac; done
+cd "$dir" 2>/dev/null || { echo "mgitflow: no such directory $dir" >&2; exit 2; }
+gb=$(git symbolic-ref --short -q HEAD) || { echo "mgitflow: detached HEAD" >&2; exit 2; }
+[ -n "$base" ] || base=$("$(dirname "$(readlink -f "$0")")/mlandref" . 2>/dev/null || echo origin/main)
+typed=0; [[ "$gb" =~ ^($TYPES)/.+ ]] && typed=1
+slug=$(sed -E "s#^($TYPES)/##; s#/#-#g" <<<"$gb")
+origin=$(git remote get-url origin 2>/dev/null || true)
+github=0; [[ "$origin" == *github.com* ]] && github=1
+# A repo that lands through another remote (mlandref: search-app lands on gitlab/master; origin is a GitHub mirror) has no
+# GitHub PR flow: its PR checks are skipped as on any non-GitHub origin.
+land_remote=$("$(dirname "$(readlink -f "$0")")/mlandref" --remote . 2>/dev/null || echo origin)
+[ "$land_remote" = origin ] || github=0
+
+pr_json() { # the open PR for this branch, or nothing
+  [ "$github" = 1 ] || return 3
+  local j; j=$("$gh" pr view "$gb" --json number,url,title,body,isDraft,headRefOid,state 2>/dev/null) || return 1
+  [ "$(jq -r '.state' <<<"$j")" = OPEN ] || return 1
+  echo "$j"
+}
+subjects() { git log --no-merges --format=%s "$base..HEAD" 2>/dev/null; }
+
+case "$verb" in
+  check)
+    bad=0; say() { echo "$1 $2"; }
+    fail() { if [ "$typed" = 1 ]; then say "✗" "$1"; bad=1; else say "⚠" "$1 (a lane from before GitHub flow: not enforced)"; fi; }
+    if [ "$typed" = 1 ]; then say "✓" "branch $gb"; else fail "branch $gb is not <type>/<slug> (feat/ fix/ docs/ chore/ refactor/ test/ ci/)"; fi
+    merges=$(git rev-list --merges --count "$base..HEAD" 2>/dev/null || echo 0)
+    [ "$merges" = 0 ] || fail "$merges merge commit(s) on the lane: rebase onto $base instead of merging it"
+    nonconv=$(subjects | grep -Ev "$CONV" | grep -Ev "$FIX" || true)
+    if [ -n "$nonconv" ]; then fail "commit subjects not conventional (type(scope): subject): $(head -3 <<<"$nonconv" | paste -sd'|' - | cut -c1-160)"
+    else say "✓" "conventional commits ($(subjects | grep -c . || true))"; fi
+    if [ "$land_remote" != origin ]; then
+      # Landing through another remote (search-app: gitlab), the worker pushes its branch and opens the MR after mready.
+      say "·" "push and merge request through $land_remote: the worker's, after mready (not checked here)"
+    else
+      up=$(git rev-parse --abbrev-ref -q '@{upstream}' 2>/dev/null || true)
+      if [ "$up" = "origin/$gb" ]; then say "✓" "tracks origin/$gb"; else fail "upstream is ${up:-none}, not origin/$gb (git push -u origin $gb)"; fi
+      rhead=$(git ls-remote origin "refs/heads/$gb" 2>/dev/null | cut -f1)
+      if [ "$rhead" = "$(git rev-parse HEAD)" ]; then say "✓" "HEAD pushed"; else fail "HEAD not pushed to origin/$gb (git push)"; fi
+    fi
+    if [ "$github" = 1 ]; then
+      if j=$(pr_json); then
+        if [ "$(jq -r .headRefOid <<<"$j")" = "$(git rev-parse HEAD)" ]; then say "✓" "PR #$(jq -r .number <<<"$j") at HEAD"
+        else fail "PR #$(jq -r .number <<<"$j") is behind HEAD (push)"; fi
+        jq -r .title <<<"$j" | grep -Eq "$CONV" || fail "PR title isn't conventional: $(jq -r .title <<<"$j")"
+      else fail "no open PR for $gb (gh pr create --draft)"; fi
+    else say "·" "no PR: origin isn't GitHub (${origin:-none})"; fi
+    exit $bad ;;
+  pr) pr_json ;;
+  merged) # the lane's PR is merged: print its merge commit (exit 1 if not merged or no PR; 3 if origin isn't GitHub)
+    [ "$github" = 1 ] || exit 3
+    j=$("$gh" pr view "$gb" --json state,mergeCommit,headRefOid 2>/dev/null) || exit 1
+    [ "$(jq -r .state <<<"$j")" = MERGED ] || exit 1
+    # what merged must be this lane's HEAD: commits made after the merge are work that isn't on main
+    [ "$(jq -r .headRefOid <<<"$j")" = "$(git rev-parse HEAD)" ] || { echo "mgitflow: $gb has commits after its PR merged" >&2; exit 1; }
+    jq -r '.mergeCommit.oid // empty' <<<"$j" | grep . ;;
+  title)
+    if j=$(pr_json) && t=$(jq -r .title <<<"$j") && grep -Eq "$CONV" <<<"$t"; then echo "$t"; exit 0; fi
+    t=$(git log --no-merges --reverse --format=%s "$base..HEAD" 2>/dev/null | grep -E "$CONV" | head -1)
+    echo "${t:-chore: $slug}" ;;
+  message)
+    t=$("$0" title "$PWD" --base "$base")
+    echo "$t"; echo
+    if j=$(pr_json); then
+      jq -r .body <<<"$j" | sed '/<!-- mready -->/,/<!-- \/mready -->/d' | head -40
+      echo; echo "PR: #$(jq -r .number <<<"$j")"
+    else
+      git log --no-merges --reverse --format='- %s' "$base..HEAD" | grep -Ev '^- (fixup|squash|amend)! ' | grep -Fxv -- "- $t" | head -30
+    fi
+    tr=$(git log --no-merges --format='%(trailers:only,unfold)' "$base..HEAD" | grep -v '^$' | sort -u)
+    [ -n "$tr" ] && { echo; echo "$tr"; }
+    exit 0 ;;
+  ready)
+    rf=${args[0]:-}; vf=${args[1]:-}
+    j=$(pr_json) || { [ $? = 3 ] && echo "mgitflow: origin isn't GitHub; no PR to update" || echo "mgitflow: no open PR for $gb"; exit 0; }
+    n=$(jq -r .number <<<"$j"); head=$(git rev-parse HEAD)
+    if [ -n "$rf" ] && [ -f "$rf" ]; then
+      body=$(jq -r .body <<<"$j" | sed '/<!-- mready -->/,/<!-- \/mready -->/d')
+      printf '%s\n\n<!-- mready -->\n### Ready (%s)\n```\n%s\n```\n<!-- /mready -->\n' "$body" "${head:0:12}" "$(cat "$rf")" > "$rf.body"
+      "$gh" pr edit "$n" --body-file "$rf.body" >/dev/null 2>&1 && echo "mgitflow: PR #$n body carries the READY block"
+      rm -f "$rf.body"
+    fi
+    [ "$(jq -r .isDraft <<<"$j")" = true ] && "$gh" pr ready "$n" >/dev/null 2>&1 && echo "mgitflow: PR #$n marked ready"
+    if [ -n "$vf" ] && [ -f "$vf" ]; then
+      if ! "$gh" pr view "$n" --json comments --jq '.comments[].body' 2>/dev/null | grep -q "review at ${head:0:12}"; then
+        { echo "**Codex review at ${head:0:12}:** $(grep -m1 -E '^VERDICT:' "$vf" | sed 's/^VERDICT: //')"; echo
+          grep -E '^\s*([-*•]|[0-9]+[.)])?\s*(\*\*)?\[P[0-3]\]' "$vf" | head -30; } > "$vf.comment"
+        "$gh" pr comment "$n" --body-file "$vf.comment" >/dev/null 2>&1 && echo "mgitflow: review verdict commented on PR #$n"
+        rm -f "$vf.comment"
+      fi
+    fi
+    exit 0 ;;
+  sign)
+    ctx=${args[0]:?usage: mgitflow sign <dir> <context> <description> [--sha <sha>]}; desc=${args[1]:-signed off}
+    [ "$github" = 1 ] || { echo "mgitflow: origin isn't GitHub (${origin:-none}); nothing to sign"; exit 0; }
+    sha=${sha_opt:-$(git rev-parse HEAD)}
+    # gh fills {owner}/{repo} from this checkout's remote
+    if "$gh" api -X POST "repos/{owner}/{repo}/statuses/$sha" -f state=success -f context="$ctx" \
+         -f description="$(printf '%s' "$desc" | cut -c1-140)" >/dev/null 2>&1; then
+      echo "mgitflow: signed $ctx on ${sha:0:12}"
+    else echo "mgitflow: could not sign $ctx on ${sha:0:12} (gh api statuses failed)" >&2; exit 1; fi ;;
+  signed)
+    ctx=${args[0]:?usage: mgitflow signed <dir> <context>}
+    [ "$github" = 1 ] || { echo "mgitflow: origin isn't GitHub; no sign-off to check"; exit 0; }
+    j=$(pr_json) || { echo "mgitflow: no open PR for $gb" >&2; exit 1; }
+    sha=$(jq -r .headRefOid <<<"$j")
+    # statuses come newest first: the latest of this context decides
+    st=$("$gh" api "repos/{owner}/{repo}/commits/$sha/statuses" --jq "[.[] | select(.context == \"$ctx\")][0].state // empty" 2>/dev/null)
+    if [ "$st" = success ]; then echo "mgitflow: $ctx signed on ${sha:0:12}"; exit 0; fi
+    echo "mgitflow: $ctx not signed on the PR head ${sha:0:12}${st:+ (latest: $st)}" >&2; exit 1 ;;
+  *) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

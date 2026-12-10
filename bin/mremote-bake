@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# mremote-bake: build the prebaked AMI mremote boots from, in the TEST account (2026-11-07:
+# "get that boot time down"). The image carries the whole toolchain and warm caches, so a new heavy
+# instance only has to boot and fetch the lane's code:
+#   - docker + compose/buildx plugins + git/zstd/jq, bun (the local version), node (the one mremote pins)
+#   - a C toolchain ("Development Tools": gcc, g++, make, binutils; clang, pkgconf, openssl-devel) and Rust (rustup
+#     stable in /root/.cargo with clippy and rustfmt), so Rust checks run on AWS rather than [local] (2026-12-06)
+#   - the base images the stack and tests pull (compose.yaml's images, oven/bun, postgres)
+#   - a warm bun install cache from origin/main's lockfile (/root/.bun/install/cache) and a
+#     /opt/warm checkout of main with node_modules
+#   - the stack's service images built once from main (BuildKit cache), so e2e/stack builds are incremental
+# Writes MREMOTE_AMI to ~/.config/orchestrate/mremote.env and keeps the two newest AMIs. mremote boots it when it is
+# available (describe-images), else stock AL2023; new instances pick it up, existing pool instances keep their disk.
+# Re-run when bun or the lockfile moves far (mremote works without it, just slower to boot).
+# Cost: one c7i.4xlarge for the bake (~30-45 min, well under $1) and the image's snapshot (MREMOTE_BAKE_DISK_GB,
+# default 60; a few $/month, two kept). The image's size is the least root disk mremote gives an instance booted from it.
+# The bake instance is terminated however this ends.
+#   Run:  mremote-bake [--arch x86_64|arm64]   (from a shell with the `test` AWS profile; ~45 min)
+# --arch arm64 (variants, 2026-12-09) bakes the Graviton image on a c8g.4xlarge and writes MREMOTE_AMI_ARM64; the
+# default x86_64 writes MREMOTE_AMI. Each arch keeps its own two newest (images tagged Arch).
+set -uo pipefail
+source "$HOME/.config/orchestrate/mremote.env"
+P=(--profile test --region us-east-1)
+ARCH=x86_64
+while [ $# -gt 0 ]; do
+  case "$1" in --arch) ARCH=${2:-}; shift 2 ;; --arch=*) ARCH=${1#--arch=}; shift ;;
+    *) echo "usage: mremote-bake [--arch x86_64|arm64]" >&2; exit 2 ;; esac
+done
+case "$ARCH" in
+  x86_64|amd64) ARCH=x86_64 BAKE_TYPE=c7i.4xlarge NODE_ARCH=x64 GO_ARCH=amd64 AMI_KEY=MREMOTE_AMI ;;
+  arm64|aarch64) ARCH=arm64 BAKE_TYPE=c8g.4xlarge NODE_ARCH=arm64 GO_ARCH=arm64 AMI_KEY=MREMOTE_AMI_ARM64 ;;
+  *) echo "mremote-bake: --arch must be x86_64 or arm64" >&2; exit 2 ;;
+esac
+BUN_V=$(bun --version)
+NODE_V=v24.19.0   # mremote's pinned Node
+BAKE_DISK=${MREMOTE_BAKE_DISK_GB:-60}
+repo="$HOME/code/atlas"
+log() { echo "mremote-bake: $*" >&2; }
+
+# Ship origin/main as a bundle (one synthetic commit: its tree only).
+export GIT_AUTHOR_NAME=mremote GIT_AUTHOR_EMAIL=mremote@local GIT_COMMITTER_NAME=mremote GIT_COMMITTER_EMAIL=mremote@local
+export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z" GIT_COMMITTER_DATE="2000-01-01T00:00:00Z"
+git -C "$repo" fetch -q origin
+M=$(git -C "$repo" commit-tree "$(git -C "$repo" rev-parse 'origin/main^{tree}')" -m main </dev/null)
+git -C "$repo" update-ref refs/mremote/bake/main "$M"
+tmpb=$(mktemp --suffix=.bundle); git -C "$repo" bundle create -q "$tmpb" refs/mremote/bake/main 2>/dev/null
+aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/bake/main.bundle"; rm -f "$tmpb"
+images=$(git -C "$repo" show origin/main:compose.yaml | awk '/^\s+image:/{print $2}' | sort -u | tr '\n' ' ')
+
+ud=$(mktemp)
+cat > "$ud" <<EOF
+#!/bin/bash
+exec >/var/log/mremote-bake.log 2>&1
+set -x
+shutdown -h +120
+dnf install -y -q docker git tar gzip zstd unzip jq procps-ng
+dnf groupinstall -y -q "Development Tools"
+dnf install -y -q gcc gcc-c++ make clang pkgconf-pkg-config openssl-devel dbus-devel python3.11
+ln -sf /usr/bin/python3.11 /usr/local/bin/python3
+systemctl enable --now docker
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-\$(uname -m) -o /usr/local/lib/docker/cli-plugins/docker-compose && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+curl -fsSL https://github.com/docker/buildx/releases/download/v0.19.3/buildx-v0.19.3.linux-$GO_ARCH -o /usr/local/lib/docker/cli-plugins/docker-buildx && chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$BUN_V"
+curl -fsSL https://nodejs.org/dist/$NODE_V/node-$NODE_V-linux-$NODE_ARCH.tar.xz -o /tmp/node.txz && tar -xJf /tmp/node.txz -C /usr/local --strip-components=1 && rm -f /tmp/node.txz
+export HOME=/root PATH=/usr/local/bin:\$PATH
+curl --proto =https -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable -c clippy -c rustfmt -t wasm32-unknown-unknown
+# Not baked unless the whole toolchain is there.
+/root/.cargo/bin/cargo --version && cc --version && c++ --version && make --version && node --version && bun --version \
+  && docker compose version && jq --version && git --version || exit 1
+for i in $images oven/bun:1.3 postgres:18 postgres:18-alpine; do docker pull -q \$i || true; done
+mkdir -p /opt/warm && cd /opt/warm && git init -q
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/bake/main.bundle /tmp/main.bundle
+git fetch -q /tmp/main.bundle +refs/mremote/bake/main:refs/heads/main && git checkout -q -f main
+bun install --silent || bun install --silent
+[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent)
+# Build the stack's images once so later builds hit the cache (best effort).
+docker compose -f compose.yaml build >/var/log/mremote-bake-build.log 2>&1 || true
+rm -f /tmp/main.bundle
+dnf clean all
+touch /root/.mremote-baked
+EOF
+
+base_ami=resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-$ARCH
+id=$(aws ec2 run-instances "${P[@]}" --image-id "$base_ami" --instance-type "$BAKE_TYPE" \
+  --iam-instance-profile Name="$MREMOTE_PROFILE_NAME" --security-group-ids "$MREMOTE_SG" \
+  --instance-initiated-shutdown-behavior stop \
+  --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":$BAKE_DISK,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+  --metadata-options HttpTokens=required --user-data "file://$ud" \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Purpose,Value=orchestrate-bake},{Key=Name,Value=heavy-bake}]' \
+  --query 'Instances[0].InstanceId' --output text) || { rm -f "$ud"; log "run-instances failed"; exit 1; }
+rm -f "$ud"; log "baking on $id"
+# However this ends (a failure, ^C, done), the bake instance does not outlive it.
+trap 'aws ec2 terminate-instances "${P[@]}" --instance-ids "$id" >/dev/null 2>&1 && log "terminated $id"' EXIT
+aws ec2 wait instance-running "${P[@]}" --instance-ids "$id"
+# Wait for the bake marker (SSM), up to 60 min.
+out=""
+for i in $(seq 1 120); do
+  on=$(aws ssm describe-instance-information "${P[@]}" --filters Key=InstanceIds,Values="$id" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null)
+  if [ "$on" = Online ]; then
+    cid=$(aws ssm send-command "${P[@]}" --instance-ids "$id" --document-name AWS-RunShellScript --parameters 'commands=["test -f /root/.mremote-baked && echo BAKED || echo WAIT"]' --query Command.CommandId --output text 2>/dev/null)
+    sleep 5
+    out=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id "$id" --query StandardOutputContent --output text 2>/dev/null)
+    [ "${out%%[[:space:]]*}" = BAKED ] && break
+  fi
+  sleep 25
+done
+[ "${out%%[[:space:]]*}" = BAKED ] || { log "bake did not finish (see /var/log/mremote-bake.log on $id); terminating it"; exit 1; }
+aws ec2 stop-instances "${P[@]}" --instance-ids "$id" >/dev/null; aws ec2 wait instance-stopped "${P[@]}" --instance-ids "$id"
+name="orchestrate-heavy-$([ "$ARCH" = arm64 ] && echo arm64-)$(date +%Y%m%d-%H%M)"
+ami=$(aws ec2 create-image "${P[@]}" --instance-id "$id" --name "$name" --tag-specifications "ResourceType=image,Tags=[{Key=Purpose,Value=orchestrate-heavy},{Key=Arch,Value=$ARCH}]" "ResourceType=snapshot,Tags=[{Key=Purpose,Value=orchestrate-heavy}]" --query ImageId --output text) \
+  || { log "create-image failed"; exit 1; }
+for i in $(seq 1 120); do [ "$(aws ec2 describe-images "${P[@]}" --image-ids "$ami" --query "Images[0].State" --output text)" = available ] && break; sleep 30; done  # up to 60 min: the waiter's limit is shorter
+[ "$(aws ec2 describe-images "${P[@]}" --image-ids "$ami" --query "Images[0].State" --output text)" = available ] || { log "$ami never became available: not using it"; exit 1; }
+sed -i "/^$AMI_KEY=/d" "$HOME/.config/orchestrate/mremote.env"; echo "$AMI_KEY=$ami" >> "$HOME/.config/orchestrate/mremote.env"
+# Keep the two newest baked AMIs of this arch (and their snapshots); images from before the Arch tag are x86_64.
+aws ec2 describe-images "${P[@]}" --owners self --filters Name=tag:Purpose,Values=orchestrate-heavy Name=architecture,Values="$([ "$ARCH" = arm64 ] && echo arm64 || echo x86_64)" --query 'sort_by(Images,&CreationDate)[].[ImageId,BlockDeviceMappings[0].Ebs.SnapshotId]' --output text | head -n -2 | while read -r old snap; do
+  aws ec2 deregister-image "${P[@]}" --image-id "$old" && aws ec2 delete-snapshot "${P[@]}" --snapshot-id "$snap" && log "removed old $old"
+done
+log "baked $ami ($name)"

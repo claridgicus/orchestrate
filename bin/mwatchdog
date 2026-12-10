@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# mwatchdog: wake the team's long-running roles when they stop listening (merge-watchdog, 2026-11-27: the
+# orchestrator sat in a question 03:49 → 09:53, its watches expired, and the main-red fix approved for
+# landing at 05:00 waited until 10:23; nothing in the team noticed). Run by a systemd user timer every
+# 5 minutes (mwatchdog.timer), never under a Claude session: a session that is blocked or asleep is exactly
+# what this has to see. One pass, then exit.
+#
+#   mwatchdog [repo…]     check each repo (default: every repo with a merge orchestrator,
+#                         ~/.cache/orchestrate/merge/<repo>/terminal)
+#
+# Per repo it checks:
+#   queue   mqueue holds a runnable entry (main green, or main red and the lane is tagged main-red) older than
+#           MWATCHDOG_STALE_MIN, no mtrain is running and no train log moved in that time. → nudge the merge
+#           pane if idle; a STALE event to orch.
+#   unread  events to merge/orch that no `mevent watch` has delivered (its cursor), the oldest older than
+#           MWATCHDOG_STALE_MIN: the role's watch has lapsed. → nudge the pane if idle (re-arm; the watch
+#           replays them).
+#   blocked the merge/orch pane has sat `blocked` (a question or a permission prompt) for MWATCHDOG_BLOCKED_MIN
+#           (15) with events to it arriving meanwhile. → the user gets a desktop notification and a phone
+#           notification (2026-11-27: keep the polls, alert them; MWATCHDOG_BLOCKED_ALERT=0 turns both
+#           off). The watchdog never presses a key into a blocked pane: text there would answer it.
+#   approval an approval request (APPROVE-ME) has waited MWATCHDOG_APPROVAL_MIN (15) with no answer (mapprovals):
+#           a desktop notification; orch is nudged to poll the user and push it; else a phone push via merge. Hourly.
+#           MWATCHDOG_APPROVALS=0 turns it off.
+#   parent  the parent checkout (~/code/<repo>) fast-forwards to origin every pass (mhygiene sync); local changes
+#           there → orch is asked to check them and discard or land them; the merge orchestrator's staging checkout
+#           (mstaging) follows origin's staging branch. MWATCHDOG_PARENT_SYNC=0 turns both off.
+# The phone: the one channel the tooling has is Claude Code's PushNotification tool (agentPushNotifEnabled),
+# which only a Claude session can call. So the watchdog relays it: it types a `watchdog: phone` line into the
+# other role's pane (orch blocked → the merge orchestrator; merge blocked → the orchestrator), only when that
+# pane is idle; the session sends the push and ends its turn. Not relayed yet (the relay busy or gone) → it
+# tries again on the next pass; once relayed, at most every MWATCHDOG_REPEAT_MIN. MWATCHDOG_PHONE_RELAY=<pane>
+# names another relay pane.
+# A nudge only ever goes to a pane `mpane ready` passes, asked immediately before the send: its turn over
+# (idle/done, or `working` only on background shells/monitors) and its prompt box empty. Every alert is also a desktop notification
+# (notify-send) and a line in ~/.cache/orchestrate/watchdog/<repo>.log; the same alert repeats at most every
+# MWATCHDOG_REPEAT_MIN (60). MWATCHDOG_DRY=1 prints what it would do and does nothing.
+#
+# The orchestrator's pane: ~/.cache/orchestrate/orch/<repo>/terminal (orch writes it at setup), else the one Claude
+# process running in ~/code/<repo> or below it, else the one agent pane whose cwd is ~/code/<repo>. Test seams: MPANE_BIN, MMAIN_RED_BIN, MWATCHDOG_TRAIN_RUNNING (0/1 instead of
+# pgrep), MWATCHDOG_TRAIN_LOGS (train log dir, default /tmp), MWATCHDOG_NOW (epoch seconds).
+set -uo pipefail
+export MPANE_UNGUARDED=1   # the watchdog is a system process: its relays cross repos on purpose (mpane's team guard is for sessions)
+here=$(dirname "$(readlink -f "$0")")
+tool() { if [ -x "$here/$1" ]; then echo "$here/$1"; else command -v "$1" || echo "$1"; fi; }
+mpane=${MPANE_BIN:-$(tool mpane)}; mmainred=${MMAIN_RED_BIN:-$(tool mmain-red)}; mevent=$(tool mevent)
+stale=$(( ${MWATCHDOG_STALE_MIN:-20} * 60 )); blocked_after=$(( ${MWATCHDOG_BLOCKED_MIN:-15} * 60 )); repeat=$(( ${MWATCHDOG_REPEAT_MIN:-60} * 60 ))
+now=${MWATCHDOG_NOW:-$(date +%s)}
+base="$HOME/.cache/orchestrate"; state="$base/watchdog"; mkdir -p "$state"
+dry=${MWATCHDOG_DRY:-0}
+
+ago() { local m=$(( ($1) / 60 )); if [ $m -ge 60 ]; then echo "$((m / 60))h$((m % 60))m"; else echo "${m}m"; fi; }
+epoch() { date -d "$1" +%s 2>/dev/null || echo "$now"; }
+
+# alert <repo> <key> <message>: log + notify, at most once per MWATCHDOG_REPEAT_MIN per key. Exit 1 when muted.
+alert() {
+  local repo=$1 key=$2 msg=$3 f="$state/$repo.sent" last
+  touch "$f"; last=$(awk -v k="$key" '$1==k {t=$2} END {print t+0}' "$f")
+  [ $((now - last)) -ge "$repeat" ] || return 1
+  if [ "$dry" = 1 ]; then echo "ALERT $repo $key: $msg"; return 0; fi
+  { grep -v "^$key " "$f"; echo "$key $now"; } > "$f.tmp" && mv "$f.tmp" "$f"
+  printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "$msg" >> "$state/$repo.log"
+  command -v notify-send >/dev/null && notify-send -u critical -a orchestrate "$repo: $key" "$msg" 2>/dev/null || true
+  return 0
+}
+# phone <repo> <key> <relay-role> <message>: the user's phone, through PushNotification in a ready relay session:
+# <relay-role>'s pane of this repo first, then any ready merge/orch pane of another repo (2026-12-02: a team
+# that is down is exactly when an alert must still reach them; viz-app's waited 30 h with its relay gone).
+phone() {
+  local repo=$1 key="phone-$2" via=$3 msg=$4 f="$state/$1.sent" last t st r c role why=""
+  touch "$f"; last=$(awk -v k="$key" '$1==k {t=$2} END {print t+0}' "$f")
+  [ $((now - last)) -ge "$repeat" ] || return 0
+  local cands=()
+  if [ -n "${MWATCHDOG_PHONE_RELAY:-}" ]; then cands=("relay:$MWATCHDOG_PHONE_RELAY")
+  else
+    cands=("$repo:$via")
+    for r in "${repos[@]}"; do [ "$r" = "$repo" ] || cands+=("$r:merge" "$r:orch"); done
+  fi
+  for c in "${cands[@]}"; do
+    r=${c%%:*}; role=${c#*:}
+    if [ "$r" = relay ]; then t=$role; else t=$(pane_of "$r" "$role"); fi
+    [ -n "$t" ] || { why+="$r/$role none; "; continue; }
+    st=$(status_of "$t"); st=${st:-gone}
+    if tell "${r#relay}" "$role" "$t" "$st" "watchdog: phone alert for the user. Call PushNotification with exactly this message, then end your turn without doing anything else: $msg"; then
+      [ "$dry" = 1 ] && return 0
+      { grep -v "^$key " "$f"; echo "$key $now"; } > "$f.tmp" && mv "$f.tmp" "$f"
+      printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "relayed via $r/$role $t" >> "$state/$repo.log"
+      return 0
+    fi
+    why+="$r/$role $t ${nudge_why:-$st}; "
+  done
+  [ "$dry" = 1 ] && echo "PHONE pending (no relay ready: ${why%; }): $msg"
+  [ "$dry" = 1 ] || printf '%s %s %s\n' "$(date -Is -d "@$now")" "$key" "not relayed: ${why%; }" >> "$state/$repo.log"
+  return 0
+}
+event() { [ "$dry" = 1 ] && { echo "EVENT $*"; return; }; "$mevent" send "$@"; }
+tell() { # tell <repo> <name> <pane> <status> <text>: by Claude Code's message bus when <name>'s inbox is running (minbox:
+  # delivered at the session's next tool round, never typed), else typed into the pane (nudge). 2026-12-04.
+  if [ -n "$1" ] && [ -n "$2" ] && "$(tool minbox)" live "$1" "$2" 2>/dev/null; then
+    [ "$dry" = 1 ] && { echo "TELL $1/$2: $5"; return 0; }
+    "$mevent" send "$1" watchdog "$2" NOTE "$5" >/dev/null 2>&1 && return 0
+  fi
+  nudge "$3" "$4" "$5"
+}
+nudge() { # nudge <pane> <status> <text>: only into a pane that can take text right now
+  local t=$1 st=$2 text=$3
+  nudge_why=""
+  case "$st" in idle|done|working|error) ;; *) nudge_why=$st; return 1 ;; esac
+  [ "$dry" = 1 ] && { echo "NUDGE $t: $text"; return 0; }
+  # Asked of this one pane immediately before sending: the snapshot can be minutes old (mmain-red, several
+  # repos), and `mpane send` is `hc send --force`, text plus Enter in any state. `mpane ready` passes a turn that
+  # is over (a session whose watches are armed reads `working` for good) with an empty prompt box, and refuses
+  # a blocked pane, a turn in progress and a draft.
+  nudge_why=$("$mpane" ready "$t" 2>/dev/null) || { nudge_why=${nudge_why:-not ready}; return 1; }
+  "$mpane" send "$t" "$text" >/dev/null 2>&1
+}
+
+agents=$("$mpane" agents 2>/dev/null || true)
+status_of() { awk -F'\t' -v t="$1" '$1==t {print $2; exit}' <<<"$agents"; }
+pane_of() { # pane_of <repo> <role>
+  local repo=$1 role=$2 f
+  if [ "$role" = merge ]; then f="$base/merge/$repo/terminal"; else f="$base/orch/$repo/terminal"; fi
+  if [ -s "$f" ]; then cut -d' ' -f1 "$f"; return; fi
+  [ "$role" = orch ] || return
+  # Unregistered: the one Claude whose real working directory is ~/code/<repo> or below it (2026-12-02: viz-app's
+  # orch ran in ~/code/viz-app/models and was taken for gone; herdr's own pane cwd can differ from the process's).
+  local rows="" p c tid
+  for p in $(pgrep -x claude 2>/dev/null); do
+    c=$(readlink "/proc/$p/cwd" 2>/dev/null) || continue
+    case "$c/" in "$HOME/code/$repo/"*) ;; *) continue ;; esac
+    tid=$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n 's/^HC_TERMINAL_ID=//p' | head -1)
+    [ -n "$tid" ] && rows+="$tid"$'\n'
+  done
+  rows=$(sort -u <<<"$rows" | grep .)
+  if [ "$(grep -c . <<<"$rows")" != 1 ]; then
+    rows=$(awk -F'\t' -v c="$HOME/code/$repo" '$3==c || $3==c"/" {print $1}' <<<"$agents")
+  fi
+  [ "$(grep -c . <<<"$rows")" = 1 ] && echo "$rows"
+}
+
+check_role() { # check_role <repo> <role>: unread events and a blocked pane
+  local repo=$1 role=$2 t st unread oldest n kinds
+  t=$(pane_of "$repo" "$role"); st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
+  # blocked: track since when; alert when events reached it meanwhile
+  local bf="$state/$repo.$role.blocked"
+  if [ "$st" = blocked ]; then
+    [ -s "$bf" ] || echo "$now" > "$bf"
+    local since; since=$(cat "$bf")
+    if [ $((now - since)) -ge "$blocked_after" ] && [ "${MWATCHDOG_BLOCKED_ALERT:-1}" = 1 ]; then
+      # the log's stamps are `date -Is` in local time, so they compare as strings
+      local waiting; waiting=$(awk -v s="$(date -Is -d "@$since")" -v r="$role" '$1 >= s && (index($0, " to=" r " ") || index($0, " to=all "))' \
+        "$base/events/$repo.log" 2>/dev/null)
+      n=$(grep -c . <<<"$waiting")
+      if [ -n "$waiting" ] && [ "$n" -gt 0 ]; then
+        kinds=$(awk '{print $4}' <<<"$waiting" | sort | uniq -c | awk '{printf "%s%s×%s", s, $2, $1; s=", "}')
+        local who=orchestrator other=merge; [ "$role" = merge ] && { who="merge orchestrator"; other=orch; }
+        local msg="$repo: the $who has waited on your answer for $(ago $((now - since))) ($t); $n event(s) for it are unhandled ($kinds)."
+        if [ "$role" = merge ]; then
+          # 2026-12-04: an alert that only gets relayed solves nothing. The merge orchestrator is the orch's to run:
+          # orch finds out why it's stuck and deals with it; the user hears only what needs them. Phone only when orch can't.
+          alert "$repo" "blocked-$role" "$msg Handed to the orchestrator to resolve." || return 0
+          resolve_by_orch "$repo" "the merge orchestrator ($t) has been stuck for $(ago $((now - since))) with $n event(s) for it unhandled ($kinds)" "$t" "mmerge restart $repo" \
+            || phone "$repo" "blocked-$role" "$other" "$msg"
+        else
+          alert "$repo" "blocked-$role" "$msg Answer it in $t." || true
+          phone "$repo" "blocked-$role" "$other" "$msg"
+        fi
+      fi
+    fi
+    # A blocked role can't re-arm anything; the blocked alert already says its events wait. One alert, not two.
+    return 0
+  else
+    rm -f "$bf"
+  fi
+  # The merge orchestrator not running while lanes wait in its queue: orch starts it again.
+  if [ "$role" = merge ] && [ "$st" = gone ] && [ -n "$(ls -A "$base/merge-queue/$repo" 2>/dev/null)" ]; then
+    alert "$repo" "merge-gone" "the merge orchestrator isn't running and lanes are queued" \
+      && resolve_by_orch "$repo" "the merge orchestrator isn't running (no live pane) and lanes are waiting in its queue" "${t:-?}" "mmerge start $repo" || true
+    return 0
+  fi
+  # unread: events no watch delivered
+  "$(tool minbox)" live "$repo" "$role" 2>/dev/null && return 0   # its inbox is running: the events are on their way
+  unread=$("$mevent" unread "$repo" "$role" 2>/dev/null || true)
+  [ -n "$unread" ] || return 0
+  oldest=$(epoch "$(head -1 <<<"$unread" | cut -d' ' -f1)")
+  [ $((now - oldest)) -ge "$stale" ] || return 0
+  n=$(grep -c . <<<"$unread"); kinds=$(awk '{print $4}' <<<"$unread" | sort | uniq -c | awk '{printf "%s%s×%s", s, $2, $1; s=", "}')
+  local msg="$role's event watch has lapsed: $n event(s) unread, oldest $(ago $((now - oldest))) ago ($kinds)."
+  alert "$repo" "unread-$role" "$msg" || return 0
+  nudge "$t" "$st" "watchdog: $msg Your inbox isn't running: start \`minbox $repo $role\` with the Bash tool in the background now (it replays what you missed), then act on them." || true
+}
+
+check_approvals() { # check_approvals <repo>: approval requests waiting on the user (2026-12-02: they sat for
+  # hours because they never bubbled up). Any APPROVE-ME unanswered for MWATCHDOG_APPROVAL_MIN (15) → a desktop
+  # notification, then orch is nudged to put the poll to the user and push it to their phone; when orch can't take text
+  # (blocked on another poll, busy, gone), the phone push goes through the merge pane instead. Hourly until answered.
+  [ "${MWATCHDOG_APPROVALS:-1}" = 1 ] || return 0
+  local repo=$1 rows n list t st msg
+  rows=$("$(tool mapprovals)" --tsv --older "${MWATCHDOG_APPROVAL_MIN:-15}" "$repo" 2>/dev/null) || return 0
+  [ -n "$rows" ] || return 0
+  n=$(grep -c . <<<"$rows")
+  list=$(awk -F'\t' '{ printf "%s%s (%s)", (NR > 1 ? "; " : ""), $3, ($1 >= 3600 ? sprintf("%.1fh", $1 / 3600) : sprintf("%dm", $1 / 60)) }' <<<"$rows")
+  msg="$repo: $n approval request(s) waiting on the user: $list. mapprovals $repo lists them."
+  alert "$repo" "approval" "$msg" || return 0
+  t=$(pane_of "$repo" orch); st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
+  if [ -n "$t" ] && tell "$repo" orch "$t" "$st" "watchdog: $msg Put each to the user now as a poll (Asking the user), and call PushNotification with one line naming them."; then
+    return 0
+  fi
+  phone "$repo" "approval" merge "$msg"
+}
+
+check_parent() { # check_parent <repo>: the orchestrator's parent checkout follows origin's main branch, and the merge
+  # orchestrator's staging checkout follows staging (2026-12-03). Every pass; a block is reported, hourly.
+  [ "${MWATCHDOG_PARENT_SYNC:-1}" = 1 ] || return 0
+  local repo=$1 p="$HOME/code/$1" out files
+  [ -d "$p/.git" ] || return 0
+  if [ "$dry" = 1 ]; then echo "PARENT $("$(tool mhygiene)" status "$p" 2>&1 | tail -1)"; else
+    # GitHub auth hung: an HTTPS fetch through gh's credential helper would only hang too.
+    [ "$gh_down" = 1 ] && [[ "$(git -C "$p" remote get-url origin 2>/dev/null)" == https://github.com/* ]] && return 0
+    out=$(timeout 120 "$(tool mhygiene)" sync "$p" 2>&1)
+    case "$out" in
+      *"parent SYNCED"*) printf '%s %s %s\n' "$(date -Is -d "@$now")" "parent" "${out##*parent }" >> "$state/$repo.log" ;;
+      *"parent CURRENT"*) ;;
+      *"changes; preserved"*)
+        files=$(git -C "$p" status --porcelain --untracked-files=all | head -8 | cut -c4- | tr '\n' ' ')
+        if alert "$repo" "parent-dirty" "the parent checkout $p has local changes, so it can't follow origin: $files"; then
+          event "$repo" watchdog orch NOTE "parent checkout $p can't sync with origin: local changes ($files). Check what they are (2026-12-03): discard what is redundant or junk (already on origin, scratch output), move anything worth keeping onto a branch and land it through a lane; never stash or reset blindly. It syncs on the next watchdog pass once clean."
+        fi ;;
+      *) alert "$repo" "parent-sync" "parent sync blocked: $(tail -1 <<<"$out")" || true ;;
+    esac
+  fi
+  if [ "$dry" = 1 ]; then local sp; sp=$("$(tool mstaging)" "$repo" --path); [ -n "$sp" ] && echo "STAGING $repo → $sp"; return 0; fi
+  out=$(timeout 300 "$(tool mstaging)" "$repo" 2>&1) || alert "$repo" "staging" "$(tail -1 <<<"$out")" || true
+  case "$out" in *created*|*updated*) printf '%s %s %s\n' "$(date -Is -d "@$now")" "staging" "$out" >> "$state/$repo.log" ;; esac
+}
+
+check_errored() { # sessions whose turn ended on an API error (the account pool spent, a rate limit): nothing else brings
+  # them back (mlanes only resumes doers), so each gets one "continue" per error once it has sat MWATCHDOG_ERROR_MIN (20)
+  # (2026-12-03: 47 sessions sat in error after the pool ran out). If the gateway is still out, it errors again
+  # and is retried after another wait. Only panes mpane ready passes (prompt back, nothing typed).
+  [ "${MWATCHDOG_RESUME_ERRORED:-1}" = 1 ] || return 0
+  local wait=$(( ${MWATCHDOG_ERROR_MIN:-20} * 60 )) t j ms f
+  mkdir -p "$state/errored"
+  for t in $(hc ls --json 2>/dev/null | jq -r '.terminals[] | select(.state=="live" and .status=="error" and (.address|contains("/")|not)) | .address'); do
+    j=$(hc get "$t" 2>/dev/null) || continue
+    jq -r '.status.msg // ""' <<<"$j" | grep -qE 'API Error|auth_not_found|rate.limit|429|503|529|overloaded' || continue
+    ms=$(jq -r '.status_ms // 0' <<<"$j"); f="$state/errored/$t"
+    [ $(( now - ms / 1000 )) -ge "$wait" ] || continue
+    [ "$(cat "$f" 2>/dev/null)" = "$ms" ] && continue          # already nudged for this error
+    if nudge "$t" error "Continue: your last turn stopped on an API error (the Claude gateway was out of accounts or rate limited). Carry on from where you stopped; re-arm any watch that expired."; then
+      [ "$dry" = 1 ] || { echo "$ms" > "$f"; printf '%s %s %s\n' "$(date -Is -d "@$now")" "resume" "$t" >> "$state/errored.log"; }
+    fi
+  done
+}
+
+resolve_by_orch() { # resolve_by_orch <repo> <what is wrong> <its terminal> <restart command>: hand a stuck role to orch to
+  # resolve, not relay (2026-12-04: "if orchestrator receives a 'ive been waiting' notification it needs to figure
+  # out why and deal with it"). 1 when orch can't take it (busy, blocked, gone): the caller falls back to the user's phone.
+  local repo=$1 what=$2 t=$3 fix=$4 o ost
+  o=$(pane_of "$repo" orch); [ -n "$o" ] || return 1
+  ost=$(status_of "$o"); ost=${ost:-gone}
+  tell "$repo" orch "$o" "$ost" "watchdog: $repo: $what. This is yours to resolve, not to relay: read its screen (\`mpane read $t 80\`), work out why it's stuck, and deal with it. A question you can answer from the briefs, the task or a Brainz decision: answer it in its pane (\`mpane send $t \"…\"\`). An API error or a broken session: \`$fix\`. A permission prompt or a menu: answer it if it's within the rules, else treat it as a question for the user. Only what genuinely needs the user goes to them: a poll, plus PushNotification. Then send one line to the bus saying what was wrong and what you did (\`mevent send $repo orch all NOTE \"…\"\`)."
+}
+
+check_leads() { # check_leads <repo>: a lane manager stuck (blocked on a prompt, or dead) for MWATCHDOG_BLOCKED_MIN goes to orch
+  [ "${MWATCHDOG_LEADS:-1}" = 1 ] || return 0
+  local repo=$1 f t tab name st bf since
+  for f in "$base"/leads/*; do
+    [ -f "$f" ] || continue
+    read -r t tab name < "$f"; [ "$name" = "$repo" ] || continue
+    st=$(status_of "$t"); st=${st:-gone}; bf="$state/$repo.lead.$(basename "$f").stuck"
+    case "$st" in blocked|gone) ;; *) rm -f "$bf"; continue ;; esac
+    # A manager that ended itself after LIVE leaves its registry entry (acme-integration 2026-12-05: "gone" alerts for
+    # managers of finished lanes). Its lane closed (no lane record) or landed (a receipt): finished, not dead. Drop it.
+    if [ "$st" = gone ]; then
+      local lr="$base/lanes/$(basename "$f")" lwt
+      lwt=$([ -f "$lr" ] && awk '{print $3}' "$lr")
+      if [ ! -f "$lr" ] || { [ -d "$lwt" ] && "$(tool mhygiene)" receipt "$lwt" >/dev/null 2>&1; }; then
+        if [ "$dry" = 1 ]; then echo "LEAD-DONE $repo lead:$(basename "$f") (lane finished)"
+        else rm -f "$f" "$bf"; printf '%s %s %s\n' "$(date -Is -d "@$now")" "lead-done" "lead:$(basename "$f") registry removed (lane finished)" >> "$state/$repo.log"; fi
+        continue
+      fi
+    fi
+    [ -s "$bf" ] || echo "$now" > "$bf"; since=$(cat "$bf")
+    [ $((now - since)) -ge "$blocked_after" ] || continue
+    alert "$repo" "lead-stuck-$(basename "$f")" "lane manager lead:$(basename "$f") ($t) $st for $(ago $((now - since)))" || continue
+    resolve_by_orch "$repo" "the lane manager of $(basename "$f") ($t) has been $st for $(ago $((now - since)))" "$t" "mlead restart $(basename "$f")" || true
+  done
+}
+
+check_queue() { # check_queue <repo>
+  local repo=$1 q="$base/merge-queue/$1" entries red=0 runnable="" oldest=""
+  entries=$(ls -tr "$q" 2>/dev/null) || return 0
+  [ -n "$entries" ] || return 0
+  # only entries already older than the threshold matter
+  local old=""; for b in $entries; do
+    local ts; ts=$(awk '{print $3}' "$q/$b"); [ $((now - $(epoch "$ts"))) -ge "$stale" ] && old+="$b"$'\n'
+  done
+  [ -n "$old" ] || return 0
+  # a train running, or one that wrote to its log within the threshold, is the merge orchestrator at work
+  local running=${MWATCHDOG_TRAIN_RUNNING:-}
+  # by process name: a script's comm is its file name (pgrep -f would match a prompt that mentions mtrain)
+  [ -n "$running" ] || { pgrep -x mtrain >/dev/null && running=1 || running=0; }
+  [ "$running" = 1 ] && return 0
+  local newest; newest=$(stat -c %Y "${MWATCHDOG_TRAIN_LOGS:-/tmp}"/train-*.log 2>/dev/null | sort -n | tail -1)
+  newest=${newest:-0}; [ $((now - newest)) -lt "$stale" ] && return 0
+  local st_main rc
+  if [ "$gh_down" = 1 ]; then st_main="unknown: GitHub auth not answering"; rc=2
+  else st_main=$("$mmainred" status "$HOME/code/$repo" 2>/dev/null); rc=$?; fi
+  [ $rc = 1 ] && red=1
+  while read -r b; do
+    [ -n "$b" ] || continue
+    if [ $red = 0 ]; then runnable+="$b"$'\n'; continue; fi
+    local wt; wt=$(awk '{print $1}' "$q/$b")
+    [ -d "$wt" ] && "$mmainred" tagged "$wt" >/dev/null 2>&1 && runnable+="$b"$'\n'
+  done <<<"$old"
+  [ -n "$runnable" ] || return 0
+  local first n age; first=$(head -1 <<<"$runnable"); n=$(grep -c . <<<"$runnable")
+  age=$((now - $(epoch "$(awk '{print $3}' "$q/$first")")))
+  local why="main ${st_main%%:*}"; [ $red = 1 ] && why="main red; these fix it"
+  local msg="mqueue: $n runnable lane(s) waiting, oldest $first for $(ago $age) ($why), and no train has run for $(ago $(( newest > 0 ? now - newest : age )))."
+  alert "$repo" "queue" "$msg" || return 0
+  local t st; t=$(pane_of "$repo" merge); st=$( [ -n "$t" ] && status_of "$t" ); st=${st:-gone}
+  event "$repo" watchdog orch STALE "$msg merge pane ${t:-unknown} is $st."
+  tell "$repo" merge "$t" "$st" "watchdog: $msg Run \`mqueue ls $repo\` and start the next batch (merge-prompt.md › Building a batch); re-arm your watches." || true
+}
+
+repos=("$@")
+if [ ${#repos[@]} = 0 ]; then
+  for f in "$base"/merge/*/terminal; do [ -f "$f" ] && repos+=("$(basename "$(dirname "$f")")"); done
+fi
+# GitHub auth answering at all (2026-12-08: the keyring restarted at 00:23 with no login collection, so every gh call,
+# and every git fetch/push over HTTPS through gh's credential helper, hung on an unlock prompt nobody saw; each run of
+# this watchdog then spent minutes on mmain-red and parent syncs and was killed at its limit, 106 times). When gh
+# doesn't answer within 8 s, the user is told (hourly) and this run skips its GitHub steps.
+# Disk (2026-12-08: /home hit 100% and lanes failed with ENOSPC): under MWATCHDOG_DISK_CLEAN_GB (60) free, mdisk
+# cleans in the background (closed lanes' folders, old temp, idle cargo targets); under MWATCHDOG_DISK_ALERT_GB (30),
+# The user is told.
+if [ "$dry" != 1 ]; then
+  free=$("$(tool mdisk)" free 2>/dev/null || echo 999)
+  if [ "${free:-999}" -lt "${MWATCHDOG_DISK_CLEAN_GB:-60}" ]; then
+    setsid nohup flock -n "$state/mdisk.lock" "$(tool mdisk)" clean >> "$state/mdisk.log" 2>&1 < /dev/null &
+  fi
+  if [ "${free:-999}" -lt "${MWATCHDOG_DISK_ALERT_GB:-30}" ]; then
+    repo=machine
+    alert machine disk "Only ${free}G free on /home. Cleaning ran (see ~/.cache/orchestrate/watchdog/mdisk.log); 'mdisk report' lists what else is big, e.g. worktrees of closed lanes for msweep." || true
+  fi
+fi
+gh_down=0
+if [ "$dry" != 1 ] && ! timeout 8 gh auth token >/dev/null 2>&1; then
+  gh_down=1
+  repo=machine   # alert's own local reads it (set -u)
+  alert machine github-auth "GitHub auth isn't answering (gh hangs, so git over HTTPS hangs too): usually the login keyring is locked or missing after a keyring restart. Unlock it (run: secret-tool lookup service gh:github.com) or log out and back in. Landings, PRs and parent syncs wait until then." || true
+fi
+for repo in "${repos[@]}"; do
+  check_queue "$repo"
+  check_role "$repo" merge
+  check_role "$repo" orch
+  check_leads "$repo"
+  check_approvals "$repo"
+  check_parent "$repo"
+done
+[ $# = 0 ] && check_errored
+# Security scanning (2026-12-03): msecscan launches at most one due fast scan and one due deep scan, detached,
+# every MWATCHDOG_SECSCAN_MIN (15); a scan that found something critical leaves secscan/<repo>/page.pending, which goes
+# to the user here (desktop + phone) and is then cleared. MWATCHDOG_SECSCAN=0 turns both off.
+if [ "${MWATCHDOG_SECSCAN:-1}" = 1 ] && [ $# = 0 ]; then
+  for pf in "$base"/secscan/*/page.pending; do
+    [ -f "$pf" ] || continue
+    sr=$(basename "$(dirname "$pf")"); smsg=$(head -c 600 "$pf")
+    if [ "$dry" = 1 ]; then echo "PAGE $sr: $smsg"; continue; fi
+    alert "$sr" "secscan-critical" "$smsg" || true
+    phone "$sr" "secscan-critical" merge "$smsg"
+    rm -f "$pf"
+  done
+  slast=$(cat "$state/secscan.last" 2>/dev/null || echo 0)
+  if [ $(( now - slast )) -ge $(( ${MWATCHDOG_SECSCAN_MIN:-15} * 60 )) ]; then
+    if [ "$dry" = 1 ]; then "$(tool msecscan)" due
+    else echo "$now" > "$state/secscan.last"
+      setsid nohup flock -n "$state/secscan.lock" timeout 300 "$(tool msecscan)" due --launch >> "$state/secscan.log" 2>&1 < /dev/null & fi
+  fi
+fi
+# Coding standards (2026-12-05): mstandards visits each repo weekly (staggered, one at a time) and proposes lint
+# rules to its orch; launched at most every MWATCHDOG_STANDARDS_MIN (30). MWATCHDOG_STANDARDS=0 turns it off.
+if [ "${MWATCHDOG_STANDARDS:-1}" = 1 ] && [ $# = 0 ]; then
+  stlast=$(cat "$state/standards.last" 2>/dev/null || echo 0)
+  if [ $(( now - stlast )) -ge $(( ${MWATCHDOG_STANDARDS_MIN:-30} * 60 )) ]; then
+    if [ "$dry" = 1 ]; then "$(tool mstandards)" due
+    else echo "$now" > "$state/standards.last"; timeout 120 "$(tool mstandards)" due --launch >> "$state/standards.log" 2>&1; fi
+  fi
+fi
+# AWS runner tidy-up, hourly (2026-12-10: nothing ran `mremote --gc`, so stopped overflow instances and their disks
+# piled up: 48 stopped, 2.8 TB of EBS). Detached, one at a time.
+if [ "$dry" != 1 ] && [ $# = 0 ]; then
+  last=$(cat "$state/remote-gc.last" 2>/dev/null || echo 0)
+  if [ $(( now - last )) -ge 3600 ]; then echo "$now" > "$state/remote-gc.last"
+    setsid nohup flock -n "$state/remote-gc.lock" timeout 900 "$(tool mremote)" --gc >> "$state/remote-gc.log" 2>&1 < /dev/null &
+  fi
+fi
+# Lane cleanup (2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a
+# repo with no merge orchestrator, or one that forgot, still gets its landed lanes closed and its gone ones
+# cleaned up. MWATCHDOG_SWEEP=0 turns it off; MWATCHDOG_RETRO=0 turns off the retro scan that runs with it.
+sweep_every=$(( ${MWATCHDOG_SWEEP_MIN:-60} * 60 ))
+if [ "${MWATCHDOG_SWEEP:-1}" = 1 ] && [ $# = 0 ]; then
+  last=$(cat "$state/sweep.last" 2>/dev/null || echo 0)
+  if [ $(( now - last )) -ge "$sweep_every" ]; then
+    if [ "$dry" = 1 ]; then "$(tool msweep)" --all --dry-run
+    # Detached, one at a time (2026-12-08: inline, an hour's sweep of a busy machine outlasted this service's 4-min
+    # limit, so systemd killed the whole run, and every run that hour).
+    else echo "$now" > "$state/sweep.last"
+      setsid nohup flock -n "$state/sweep.lock" timeout 1800 "$(tool msweep)" --all >> "$state/sweep.log" 2>&1 < /dev/null & fi
+    # Retros (2026-12-02): lanes that went LIVE since the last scan and took longer than anticipated.
+    # Detached: a retro is a Claude run of up to 30 min, and the watchdog's pass must stay short.
+    if [ "${MWATCHDOG_RETRO:-1}" = 1 ]; then
+      if [ "$dry" = 1 ]; then "$(tool mretro)" scan --dry-run
+      else setsid nohup "$(tool mretro)" scan >> "$state/retro.log" 2>&1 < /dev/null & fi
+    fi
+  fi
+fi
+exit 0

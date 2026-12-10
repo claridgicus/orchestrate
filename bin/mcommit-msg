@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# mcommit-msg: every commit message on this machine follows Conventional Commits, so release notes can be built from
+# history (2026-12-07: "when anyone works on any project I want the git messages to follow a standard
+# convention"). Runs as a git config-based commit-msg hook from the global git config, so it covers every repo and
+# worktree here (alongside a repo's own hooks, .githooks included) and whoever commits: the user, an orchestrator, a
+# worker, a landing tool.
+#
+#   mcommit-msg install          add the hook to the global git config (hook.conventional-commit.*)
+#   mcommit-msg uninstall        remove it
+#   mcommit-msg check <file>     the hook itself: exit 1, with the format, when the subject isn't conventional
+#   mcommit-msg lint "<subject>" check one subject (for scripts and PR titles)
+#
+# The format: <type>[(<scope>)][!]: <subject>
+#   types   feat fix docs chore refactor test ci perf build style revert
+#   scope   letters, digits, . _ / -   (e.g. feat(app): …, fix(relay/hub): …)
+#   !       a breaking change (or a "BREAKING CHANGE: …" footer)
+# Also accepted, as git writes them: "Merge …", "Revert \"…\"", fixup!/squash!/amend! commits, "Initial commit".
+# MCOMMIT_ALLOW=1 lets one commit through (an import of foreign history); say why in the message. Enforced only in repos
+# under MCOMMIT_ROOTS (default ~/code and ~/.claude): test suites' scratch repos elsewhere are left alone.
+set -uo pipefail
+TYPES='feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert'
+CONV="^($TYPES)(\\([A-Za-z0-9._/-]+\\))?!?: [^[:space:]].*"
+GIT_MADE='^(Merge |Revert "|(fixup|squash|amend)! |Initial commit$)'
+
+ok_subject() { [[ "$1" =~ $CONV ]] || [[ "$1" =~ $GIT_MADE ]]; }
+
+explain() {
+  cat >&2 <<EOF
+mcommit-msg: the commit message doesn't follow Conventional Commits (2026-12-07: release notes are built from them).
+  got:      ${1:-<empty>}
+  want:     <type>[(<scope>)][!]: <what changed, imperative>
+  types:    feat (user-facing feature)  fix (bug fix)  perf  refactor  docs  test  build  ci  style  chore  revert
+  semver:   breaking (! or a BREAKING CHANGE: footer) = major, feat = minor, fix/perf = patch; the rest don't release
+  examples: feat(app): show recipients as badges
+            fix(relay): retry the hub call once on a 502
+            feat(api)!: drop the v1 routes      (! = breaking change; or a "BREAKING CHANGE: …" footer)
+  Reword with: git commit --amend   (MCOMMIT_ALLOW=1 for a one-off import of foreign history)
+EOF
+}
+
+case "${1:-}" in
+  install)
+    git config --global hook.conventional-commit.command "$(readlink -f "$0") check"
+    git config --global --replace-all hook.conventional-commit.event commit-msg
+    echo "mcommit-msg: installed globally (git config --global hook.conventional-commit.*)" ;;
+  uninstall)
+    git config --global --remove-section hook.conventional-commit 2>/dev/null; echo "mcommit-msg: removed" ;;
+  lint)
+    ok_subject "${2:-}" || { explain "${2:-}"; exit 1; } ;;
+  check)
+    f=${2:-}; [ -f "$f" ] || { echo "mcommit-msg: no message file '$f'" >&2; exit 1; }
+    [ "${MCOMMIT_ALLOW:-0}" = 1 ] && exit 0
+    # Only the working repos (MCOMMIT_ROOTS, default ~/code and ~/.claude): a test suite's scratch repo in a temp dir
+    # commits whatever its fixtures say.
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+    inside=0; for r in ${MCOMMIT_ROOTS:-$HOME/code $HOME/.claude $(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$HOME/.config/orchestrate/lanes-dir" 2>/dev/null)}; do case "$top/" in "$r"/*) inside=1 ;; esac; done
+    [ $inside = 1 ] || exit 0
+    # The subject: the first line that isn't blank or a comment (git strips those after the hook).
+    subject=$(grep -v -E '^[[:space:]]*(#|$)' "$f" | head -1)
+    ok_subject "$subject" || { explain "$subject"; exit 1; } ;;
+  *) sed -n '2,/^set -uo/{/^#/s/^# \{0,1\}//p}' "$0"; exit 2 ;;
+esac

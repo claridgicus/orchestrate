@@ -1,0 +1,721 @@
+#!/usr/bin/env bash
+# mrun [--where] [--gpu|--heavy|--docker] [--] <cmd…>: THE way to run a heavy command (2026-12-06: "collapse to a single func";
+# builds and heavy work leave this PC by default). It decides where the command runs, runs it there and brings its
+# outputs back. `mheavy <cmd…>` is the same command (a shim that execs mrun) with every flag and env it ever had.
+#   aws      typecheck, lint, tests, docs:check, mready's check scripts, `cargo check|clippy|test|nextest|build` (cargo
+#            by any path: ~/.cargo/bin/cargo, a rustup toolchain's) and builds (`bun|npm|pnpm|yarn run build`, vite/
+#            ng/next/svelte-kit build, `tsc -b`): mremote on the EC2 pool. A JS build's ignored dist/ build/
+#            .svelte-kit/ .output/ .next/ come back into the lane; MRUN_PULL="<paths…>" (or MHEAVY_PULL) names what
+#            else to bring back — a cargo build's target/ stays on the instance otherwise.
+#            Variants (2026-12-09, the mremote variants plan): every aws route asks mremote for a variant and an
+#            arch (MREMOTE_VARIANT, MREMOTE_ARCH in its environment):
+#              light   the default: typecheck, lint, tests, readiness checks without cargo/gradle/docker.
+#              heavy   cargo and gradle (any path), builds, coverage (coverage-gate, --coverage), gate:merge, fleet-gate,
+#                      --shard, a readiness-check script (mready-*.sh) mentioning cargo/gradle/docker, or `mrun --heavy`.
+#              docker  `mrun --docker '<stack up && tests>'`: a compose stack and the tests that need it, together on an
+#                      AWS docker box (opt-in: without --docker, docker/compose/./stack stay local as before). A single
+#                      string with spaces runs through `bash -c`.
+#            MRUN_VARIANT=light|heavy|docker forces one. Arch: x86_64 unless ~/.config/orchestrate/<repo>/remote-arch
+#            (or the global ~/.config/orchestrate/remote-arch-default) says arm64; gradle/Android and docker always
+#            x86_64. MREMOTE_VARIANTS=0 (rollback) sets neither: mremote behaves as before variants.
+#   aws-gpu  `mrun --gpu …`, MREMOTE_GPU=1, or a WebGL/GPU command: mremote's GPU instances (Chrome on a T4).
+#            `mbrowser …` (the AWS browser for agent-browser) runs as it is: it only drives AWS.
+#   mac      when AWS can't take a job (mremote exit 75) and the Mac suits it (mhost: read-only checks, JS builds,
+#            cargo checks; mmac-ready for mready's checks); also checks AWS doesn't run that the Mac does.
+#   local    only the intentionally-local set — installs, commits, generate, migrate, seed, deploy, docker/compose/
+#            stack, e2e, playwright, runs pointed at a localhost service (a *_URL/*_HOST env on localhost) — landing
+#            steps (MHEAVY_LANDING=1), commands nobody else runs, and anything with MRUN_LOCAL_OK=1 (or MHEAVY_LOCAL_OK=1).
+#   AWS unavailable and the Mac can't take it: exit 75 with
+#            "mrun: AWS unavailable (<reason>) and no fallback; set MRUN_LOCAL_OK=1 to run here". Never a silent local run.
+# --where prints the decision (route, variant/arch, why, then what if AWS is out) without running anything; the
+# variant/arch column is "-" off AWS (and with MREMOTE_VARIANTS=0), "gpu" for aws-gpu. route_for makes every decision.
+# Every run appends one tab-separated line to ~/.cache/orchestrate/mheavy-decisions.log: time, repo/lane, where (aws,
+# aws-ondemand, aws-gpu, mac, local, local-forced, none, refused), seconds, exit code, why, the command's first 120
+# chars, then (added 2026-12-09, at the end so readers of the first 7 keep working) variant, arch, instance type,
+# peak-mem (<used>/<total>), cpu-p95: from mremote's closing "mremote: usage …" line (variant/arch fall back to what
+# mrun asked for; "-" when unknown); rotated to mheavy-decisions.log.1 at 5 MB.
+# Local runs take a machine-wide flock slot pinned to its own 8-core block (2026-10-29: one heavy job per
+# block; cores 0-7 stay free for the desktop).
+#   Worker slots:  8-15 and 16-23, one job each.
+#   Landing block: 24-31, reserved for landings (MHEAVY_LANDING=1: mtrain, the merge gate before a
+#                  push) so a landing never queues behind lane tests (2026-11-05: ready → live
+#                  in 15 min). 2026-11-07: a worker may borrow it while NO train is running
+#                  (mtrain holds its repo's ~/.cache/orchestrate/mtrain.<repo>.lock, or the shared mtrain.lock, for its whole run); a train that
+#                  starts meanwhile waits at most for that one borrowed step.
+#   ORCH_HEAVY_CPUS overrides the block for whatever slot is taken.
+where_only=0; gpu=0; force_variant=""; flags=()
+while :; do case "${1:-}" in
+  -h|--help|"") sed -n '2,/^[^#]/{/^#/s/^# \{0,1\}//p}' "$0"; echo "See also: mhost --status (the Mac), MHOST=0|1, MREMOTE=0, MHEAVY_LANDING=1, MHEAVY_READY_CHECK=1, MRUN_LOCAL_OK=1, MRUN_VARIANT, MREMOTE_VARIANTS=0."; exit 0 ;;
+  --where) where_only=1; shift ;;
+  --gpu) gpu=1; flags+=(--gpu); shift ;;
+  --heavy) force_variant=heavy; flags+=(--heavy); shift ;;
+  --docker) force_variant=docker; flags+=(--docker); shift ;;
+  --) shift; break ;;
+  *) break ;;
+esac; done
+[ $# -gt 0 ] || { echo "mrun: no command" >&2; exit 2; }
+# MRUN_VARIANT forces a variant (orchestrators debugging); a flag on the command line wins over it.
+if [ -z "$force_variant" ] && [ -n "${MRUN_VARIANT:-}" ]; then
+  case "$MRUN_VARIANT" in light|heavy|docker) force_variant=$MRUN_VARIANT ;;
+    *) echo "mrun: MRUN_VARIANT=$MRUN_VARIANT is not light, heavy or docker: ignored" >&2 ;; esac
+fi
+VARIANTS=${MREMOTE_VARIANTS:-1}   # 0 = rollback: mremote gets no variant/arch, --docker is ignored
+[ "$VARIANTS" = 0 ] && [ "$force_variant" = docker ] && force_variant=""
+LOCAL_OK=${MRUN_LOCAL_OK:-${MHEAVY_LOCAL_OK:-0}}
+PULL=${MRUN_PULL:-${MHEAVY_PULL:-}}
+# bun test passes only with its summary (search-app 2026-12-07: on the Mac it exited 0 in 0 s printing only its header, a
+# false green). Wherever it runs, its output (stderr folded into stdout, where bun's results go) is read back: an exit 0
+# with no "Ran N tests across M files" line is a failure.
+if [ "$where_only" = 0 ] && [ -z "${MRUN_SUMMARY_GUARD:-}" ] && [[ " $* " =~ [[:space:]/]bun[[:space:]]+test([[:space:]]|$) ]]; then
+  sf=$(mktemp) || { echo "mrun: cannot make a temp file" >&2; exit 2; }
+  MRUN_SUMMARY_GUARD=1 "$(realpath "$0")" "${flags[@]}" -- "$@" 2>&1 | tee "$sf"; rc=${PIPESTATUS[0]}
+  if [ "$rc" = 0 ] && ! grep -qaE '^[[:space:]]*Ran [0-9]+ tests? across' "$sf"; then
+    echo "mrun: bun test exited 0 without its summary ('Ran N tests across M files'): not a pass (no tests ran, or their output was lost)" >&2
+    rc=1
+  fi
+  rm -f "$sf"; exit "$rc"
+fi
+dir="$HOME/.cache/atlas-heavy"; mkdir -p "$dir"
+here="$(dirname "$(realpath "$0")")"
+
+# ── The decision log (2026-12-06: only stderr said what ran where). One printf per run. ─────────────────────
+mh_t0=$(date +%s); mh_cmd="$*"; mh_cmd=${mh_cmd//[$'\t\n']/ }; mh_why=""; mh_where=""
+mh_variant=""; mh_arch=""; mh_type=""; mh_mem=""; mh_cpu=""   # the trailing fields (mremote's usage line)
+if mh_top=$(git rev-parse --show-toplevel 2>/dev/null); then
+  mh_lane="$(basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)")")/${mh_top##*/}"
+else mh_top=""; mh_lane="-/${PWD##*/}"; fi
+mh_log() { # <where> <rc>
+  local f="$HOME/.cache/orchestrate/mheavy-decisions.log" sz
+  mkdir -p "${f%/*}" 2>/dev/null
+  sz=$(stat -c %s "$f" 2>/dev/null || echo 0); [ "$sz" -gt 5242880 ] && mv -f "$f" "$f.1" 2>/dev/null
+  printf '%s\t%s\t%s\t%ss\trc=%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -Iseconds)" "$mh_lane" "$1" "$(( $(date +%s) - mh_t0 ))" "$2" "${mh_why:--}" "${mh_cmd:0:120}" \
+    "${mh_variant:--}" "${mh_arch:--}" "${mh_type:--}" "${mh_mem:--}" "${mh_cpu:--}" >> "$f" 2>/dev/null
+  return 0
+}
+
+# ── Backends ─────────────────────────────────────────────────────────────────────────────────────────────────────
+# run_here <cpus> <shards> <cmd…>: run the step on this machine pinned to <cpus>, log it, exit with its code. Not
+# `exec` (the log needs the exit code): the step runs in the background with stdin handed over explicitly, and a
+# TERM/INT/HUP to mrun reaches it. The lock fds (7-9) stay open in both until it ends.
+run_here() {
+  local cpus=$1 shards=$2 cp rc mh_in; shift 2
+  # Disk first (2026-12-08: /home hit 100%; a local step then dies half-written): mdisk cleans, else this stops here.
+  "$here/mdisk" guard "${MRUN_MIN_FREE_GB:-10}" || { mh_log local-nodisk 75; exit 75; }
+  rm -f "$dir/waiting/local.$$"   # running now, no longer waiting
+  # The 2>/dev/null inside braces: on a bare `exec` it would silence mrun's (and the step's) stderr for good, which hid
+  # bun test's results and summary (search-app 2026-12-07).
+  { exec {mh_in}<&0; } 2>/dev/null || exec {mh_in}</dev/null
+  taskset -c "$cpus" env ATLAS_TEST_SHARDS="$shards" "$@" <&"$mh_in" {mh_in}<&- & cp=$!
+  exec {mh_in}<&-
+  trap 'kill -TERM $cp 2>/dev/null; wait $cp 2>/dev/null; mh_log "${mh_where:-local}" 143; exit 143' TERM INT HUP
+  wait $cp; rc=$?
+  trap - TERM INT HUP
+  mh_log "${mh_where:-local}" "$rc"; exit "$rc"
+}
+# remote_run <cmd…>: mremote, its stderr copied aside. Sets rr_unavail=1 when AWS couldn't take the job (75 before it
+# ran; rr_reason: mremote's "AWS unavailable: <reason>", else its last line), and mh_where (aws, aws-ondemand). Reads
+# mremote's closing "mremote: usage peak-mem <used>/<total> cpu-p95 <n>% variant <v> arch <a> type <type>" line into
+# the decision log's trailing fields.
+usage_field() { sed -nE "s/.*[[:space:]]$1[[:space:]]+([^[:space:]]+).*/\1/p" <<<"$2"; }
+remote_run() {
+  local ef rc u; ef=$(mktemp 2>/dev/null) || ef="$dir/mremote.$$.err"
+  rr_unavail=0; rr_reason=""
+  { mremote -- "$@" 2>&1 1>&3 3>&- | tee "$ef" >&2; rc=${PIPESTATUS[0]}; } 3>&1
+  mh_where=aws; grep -qiE '^mremote: .*(launch|fall).*on-demand' "$ef" && mh_where=aws-ondemand
+  mh_variant=${MREMOTE_VARIANT:-}; mh_arch=${MREMOTE_ARCH:-}
+  u=$(grep -a '^mremote: usage ' "$ef" | tail -1)
+  if [ -n "$u" ]; then
+    mh_mem=$(usage_field peak-mem "$u"); mh_cpu=$(usage_field cpu-p95 "$u"); mh_type=$(usage_field type "$u")
+    mh_variant=$(usage_field variant "$u"); mh_variant=${mh_variant:-${MREMOTE_VARIANT:-}}
+    mh_arch=$(usage_field arch "$u"); mh_arch=${mh_arch:-${MREMOTE_ARCH:-}}
+  fi
+  if [ "$rc" = 75 ] && ! grep -q '^mremote: running on ' "$ef"; then
+    rr_unavail=1
+    rr_reason=$(sed -n 's/^mremote: AWS unavailable: //p' "$ef" | tail -1)
+    [ -n "$rr_reason" ] || rr_reason=$(sed -n 's/^mremote: //p' "$ef" | tail -1)
+    rr_reason=${rr_reason:-no reason given}
+    mh_variant=""; mh_arch=""; mh_type=""; mh_mem=""; mh_cpu=""   # it never ran there
+  fi
+  rm -f "$ef"
+  return "$rc"
+}
+# no_fallback [<note>]: AWS couldn't take it and nothing else may: fail loudly (75) rather than load this machine.
+no_fallback() {
+  echo "mrun: AWS unavailable ($rr_reason)${1:+; $1} and no fallback; set MRUN_LOCAL_OK=1 to run here" >&2
+  mh_log none 75; exit 75
+}
+# The Mac's landing-gate flag (mtrain's Mac gate writes it and removes it on RETURN). One left by a killed train kept
+# every lane off the Mac (one from Dec 5 was still there on Dec 6): older than the gate's own limit
+# (MTRAIN_GATE_TIMEOUT, 3600 s) + 10 min it is stale, so it's ignored, and removed when no mtrain is running.
+mac_gate_busy() {
+  local f="$dir/mac-gate.running" age
+  [ -e "$f" ] || return 1
+  age=$(( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || date +%s) ))
+  [ "$age" -le $(( ${MTRAIN_GATE_TIMEOUT:-3600} + 600 )) ] && return 0
+  pgrep -f '(^|/)mtrain( |$)' >/dev/null 2>&1 || rm -f "$f"
+  return 1
+}
+
+# ── Classifiers (route_for's inputs) ─────────────────────────────────────────────────────────────────────────────
+# core_words <cmd…>: the command without its env/VAR=/timeout/taskset/nice prefixes, in the array cw.
+core_words() {
+  cw=("$@")
+  while [ ${#cw[@]} -gt 0 ]; do case "${cw[0]}" in
+    env) cw=("${cw[@]:1}") ;;
+    timeout) cw=("${cw[@]:1}"); while [[ "${cw[0]:-}" == -* ]]; do cw=("${cw[@]:1}"); done
+             [[ "${cw[0]:-}" =~ ^[0-9.]+[smhd]?$ ]] && cw=("${cw[@]:1}") ;;
+    taskset) cw=("${cw[@]:1}"); case "${cw[0]:-}" in -c|--cpu-list) cw=("${cw[@]:2}") ;; *) cw=("${cw[@]:1}") ;; esac ;;
+    nice) cw=("${cw[@]:1}"); case "${cw[0]:-}" in -n) cw=("${cw[@]:2}") ;; -[0-9]*|-n*) cw=("${cw[@]:1}") ;; esac ;;
+    *) if [[ "${cw[0]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then cw=("${cw[@]:1}"); else break; fi ;;
+  esac; done
+}
+# docker_command <cmd…>: its first word is docker, `docker compose`, docker-compose or ./stack.
+docker_command() {
+  core_words "$@"
+  case "${cw[0]:-}" in docker|*/docker|docker-compose|*/docker-compose|./stack|stack) return 0 ;; esac
+  return 1
+}
+# ready_script <cmd…>: the readiness-check script among the args (mready-*.sh, or under MHEAVY_READY_CHECK=1 any
+# script file passed), printed; 1 when there is none.
+ready_script() {
+  local x
+  for x in "$@"; do
+    [ -f "$x" ] || continue
+    if [[ "$x" =~ (^|/)mready-[a-z-]+\.sh$ ]] || { [ "${MHEAVY_READY_CHECK:-0}" = 1 ] && head -c 2 "$x" 2>/dev/null | grep -q '#!'; }; then
+      printf '%s\n' "$x"; return 0
+    fi
+  done
+  return 1
+}
+# gradle_command <cmd…>: gradle or gradlew (any path) runs in it, or its readiness-check script mentions gradle.
+gradle_command() {
+  [[ " $* " =~ [[:space:]/\;\&\(](gradle|gradlew)[[:space:]] ]] && return 0
+  local f; f=$(ready_script "$@") && grep -qE 'gradle' "$f" 2>/dev/null
+}
+# heavy_command <cmd…>: 0 = the heavy variant (re_build must already be set by remote_eligible).
+heavy_command() {
+  [ -n "$re_build" ] && return 0
+  [[ " $* " =~ [[:space:]/\;\&\(](cargo|gradle|gradlew)[[:space:]] ]] && return 0
+  [[ " $* " =~ (coverage-gate|[[:space:]]--coverage([[:space:]=]|$)|gate:merge|fleet-gate|[[:space:]]--shard([[:space:]=]|$)) ]] && return 0
+  local f; f=$(ready_script "$@") && grep -qE 'cargo|gradle|docker' "$f" 2>/dev/null
+}
+# remote_arch <variant> <cmd…>: x86_64 or arm64. Gradle/Android and docker stay x86_64; else the repo's
+# ~/.config/orchestrate/<repo>/remote-arch, else ~/.config/orchestrate/remote-arch-default, else x86_64 (rollout).
+remote_arch() {
+  local v=$1 a="" repo=${mh_lane%%/*}; shift
+  [ "$v" = docker ] && { echo x86_64; return; }
+  gradle_command "$@" && { echo x86_64; return; }
+  [ -n "$repo" ] && [ "$repo" != - ] && a=$(tr -d '[:space:]' 2>/dev/null < "$HOME/.config/orchestrate/$repo/remote-arch")
+  [ -n "$a" ] || a=$(tr -d '[:space:]' 2>/dev/null < "$HOME/.config/orchestrate/remote-arch-default")
+  case "$a" in arm64|aarch64) echo arm64 ;; *) echo x86_64 ;; esac
+}
+# remote_base_ok: AWS can run anything here at all. Sets re_why on 1.
+remote_base_ok() {
+  [ "${MREMOTE:-1}" = 1 ] || { re_why=mremote-off; return 1; }
+  [ -n "$mh_top" ] || { re_why=not-a-git-worktree; return 1; }
+  # mremote ships the diff against the repo's landing ref; a repo without one would get a false failure.
+  git rev-parse -q --verify "$("$here/mlandref" . 2>/dev/null || echo origin/main)" >/dev/null 2>&1 || { re_why=no-base-branch; return 1; }
+}
+# remote_eligible <cmd…>: 0 = AWS runs it. Sets re_build (js|cargo: a build) and, on 1, re_why (why it stays).
+remote_eligible() {
+  re_build=""; re_why=""
+  remote_base_ok || return 1
+  # Not core_words: a taskset/nice-prefixed command stays off AWS as before (taskset -c 8-15 fails on an 8-vCPU box).
+  local a=("$@")
+  while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ] || [[ "${a[0]:-}" =~ ^[A-Z_][A-Z0-9_]*= ]]; do a=("${a[@]:1}"); done
+  # A tool by any path (workers call ~/.cargo/bin/cargo, or a rustup toolchain's bin/cargo): judged by its name.
+  case "${a[0]:-}" in */cargo|*/bun|*/bunx|*/npm|*/npx|*/pnpm|*/yarn|*/gradle|*/gradlew) a[0]=${a[0]##*/} ;; esac
+  [ "${a[0]:-}" = cargo ] && [[ "${a[1]:-}" == +* ]] && a=(cargo "${a[@]:2}")   # cargo +stable clippy
+  local s="${a[*]}"
+  # A local service the remote can't reach (not proxies like ANTHROPIC_BASE_URL): stays here.
+  { env; printf '%s\n' "$@"; } | grep -qE '^[A-Z_]*(DATABASE|PG|POSTGRES|REDIS|VALKEY|NATS|S3)[A-Z_]*(URL|HOST)=.*(localhost|127\.0\.0\.1)' && { re_why=local-service; return 1; }
+  # Intentionally local: what writes the lane or needs this machine (install, generate, commit, stack up, deploy,
+  # migrate, seed), e2e and playwright, which need the compose stack or a dev server here. Fixers too (--fix, --write,
+  # -u): their edits wouldn't come back.
+  if [[ "$s" =~ (e2e|playwright|stack\ |docker|compose|generate|install|commit|deploy|migrate|seed) ]]; then
+    re_why=local-only
+    [ "$VARIANTS" != 0 ] && docker_command "$@" && re_why="local-only (docker/compose/stack; mrun --docker '<stack up && tests>' runs it on AWS)"
+    return 1
+  fi
+  [[ "$s" =~ (--fix|--write|--update-snapshots|(^|\ )-u(\ |$)) ]] && { re_why=writes-files; return 1; }
+  # Builds (2026-12-06). A JS build's output dirs come back (build_pull); a cargo build's target/ (gigabytes)
+  # stays on the instance unless MRUN_PULL names what to bring.
+  if [[ "$s" =~ ^(bun\ run|npm\ run|pnpm(\ run)?|yarn(\ run)?)\ build(:[a-z0-9:-]+)?(\ |$) ]] \
+    || [[ "$s" =~ ^(bunx\ |npx\ )?(vite\ build|ng\ build|next\ build|svelte-kit\ build|tsc\ (-p\ [^\ ]+\ )?(-b|--build)|tsc\ -p\ [^\ ]*tsconfig\.build\.json)(\ |$) ]]; then
+    re_build=js; return 0
+  fi
+  [[ "$s" =~ ^cargo\ build(\ |$) ]] && { re_build=cargo; return 0; }
+  # Gradle (Android; the heavy variant's x86_64 box): only with variants on. Its outputs come back via MRUN_PULL.
+  # Gradle stays local until a heavy x86 box has the Android SDK (2026-12-10): MRUN_GRADLE_REMOTE=1 sends it.
+  [ "$VARIANTS" != 0 ] && [ "${MRUN_GRADLE_REMOTE:-0}" = 1 ] && [[ "$s" =~ ^(gradle|gradlew)(\ |$) ]] && { re_build=gradle; return 0; }
+  # Every typecheck, lint and test leaves this machine (2026-12-03: "any lane doing verification should use aws
+  # spot instances - we're lagging my computer too much"): read-only checks, whole suites or single files, and
+  # mready's ready-check scripts (mremote ships them).
+  [[ "$s" =~ ^(bun\ run|npm\ run|pnpm(\ run)?|yarn(\ run)?)\ (test|typecheck|lint|check|tsc|docs:check|test:[a-z0-9:-]+|lint:[a-z0-9:-]+|typecheck:[a-z0-9:-]+|check:[a-z0-9:-]+)(\ |$) ]] && return 0
+  [[ "$s" =~ ^(bun\ test|npm\ test|pnpm\ test|yarn\ test)(\ |$) ]] && return 0
+  [[ "$s" =~ ^(bunx\ |npx\ )?(vitest|tsc|tsgo|eslint|jest|ng\ test|svelte-check|vue-tsc)(\ |$) ]] && return 0
+  [[ "$s" =~ ^(bunx\ |npx\ )?biome\ (check|lint|ci|format\ --check)(\ |$) ]] && return 0
+  [[ "$s" =~ ^cargo\ (test|check|clippy|nextest|fmt\ --check)(\ |$) ]] && return 0
+  [[ "$s" =~ ^bun\ scripts/(coverage-gate|lint-[a-z-]+)\.ts(\ |$) ]] && return 0
+  [[ "${a[0]:-}" =~ /mready-[a-z-]+\.sh$ ]] && return 0   # mready's ready-check scripts (shipped by mremote)
+  re_why=not-an-aws-command; return 1
+}
+# build_pull: the output dirs a JS build leaves, relative to the worktree, as mhost brings back (dist/ build/
+# .svelte-kit/ .output/, and .next/) beside every tracked package.json, only those git ignores.
+build_pull() {
+  local d o c=()
+  while IFS= read -r d; do
+    d=${d%package.json}
+    for o in dist build .svelte-kit .output .next; do c+=("$d$o/"); done
+  done < <(git -C "$mh_top" ls-files -- 'package.json' '*/package.json' 2>/dev/null | grep -v node_modules)
+  [ ${#c[@]} -gt 0 ] || return 0
+  printf '%s\n' "${c[@]}" | git -C "$mh_top" check-ignore --stdin 2>/dev/null | sed 's#/$##' | paste -sd' '
+}
+# GPU work (2026-12-03: browser checks and viz-app's WebGL captures leave this machine).
+gpu_command() {
+  [ "$gpu" = 1 ] || [ "${MREMOTE_GPU:-0}" = 1 ] && return 0
+  [[ "$*" =~ (webgl|WebGL|chrome-gpu|(^|\ )--gpu(\ |$)) ]]
+}
+# No tests in lanes (2026-11-10): a atlas lane worktree doesn't run tests, lint, typecheck or
+# coverage; the merge gate (mtrain, MHEAVY_LANDING=1) runs them. Commits (the light hook), docs:generate,
+# installs, stack bring-ups and demo recordings still run. Off with ~/.cache/orchestrate/lanes-test-locally.
+lane_check_refused() {
+  [ -e "$HOME/.cache/orchestrate/lanes-test-locally" ] && return 1
+  local top; top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  # A lane the orchestrator lets measure (e.g. coverage work): ~/.cache/orchestrate/lanes-test-locally.<worktree>.
+  [ -e "$HOME/.cache/orchestrate/lanes-test-locally.$(basename "$top")" ] && return 1
+  case "$(basename "$top")" in atlas-*) ;; *) return 1 ;; esac
+  local a=("$@")
+  while [ "${a[0]:-}" = timeout ] || [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${a[0]:-}" = env ] || [[ "${a[0]:-}" =~ ^[A-Z_]+= ]]; do a=("${a[@]:1}"); done
+  local s="${a[*]}"
+  # 2026-11-26: lanes run the tests for exactly the files they changed. `bun test` naming only explicit
+  # *.test/*.spec files (no bare suite, no directory) is allowed; whole suites stay refused.
+  if [ "${a[0]:-}" = bun ] && [ "${a[1]:-}" = test ]; then
+    local x files=0 other=0
+    for x in "${a[@]:2}"; do
+      case "$x" in --*|-t) ;; *.test.ts|*.test.tsx|*.spec.ts|*.test.mts) files=$((files+1)) ;; *) [[ "$x" =~ ^[0-9]+$ ]] || other=$((other+1)) ;; esac
+    done
+    [ $files -gt 0 ] && [ $other -eq 0 ] && return 1
+  fi
+  [[ "$s" =~ (^|[\ /;\(\&])(bun\ test|bun\ run\ (test|lint|typecheck|check|test:[a-z:-]+)|bunx\ (tsc|tsgo|vitest)|tsc\ |scripts/coverage-gate\.ts|e2e/run\.sh) ]]
+}
+# Tailnet hosts (2026-11-12: "I keep getting cpu bound… use other compute available on tailscale
+# like my mac"): a read-only check (tsc/tsgo --noEmit, svelte-check, biome/eslint check, lint scripts,
+# bun/vitest tests) or a JS build may take a slot on a host in ~/.config/orchestrate/hosts through mhost. Anything
+# that writes the worktree or needs this box (commit, install, generate, -u/--write/--fix, cargo build,
+# stacks/docker/e2e, paths under ~ or /tmp, redirects into files) can't. MHOST=1 sends a command these rules don't
+# recognise; MHOST=0 keeps it off the Mac.
+# Rust (2026-11-12, "load her up"): `cargo check|clippy|test|nextest` goes to a host unless the lane's
+# diff touches a .rs file with platform cfg (target_os/unix/windows/…), since a macOS build only compiles
+# its own branches of those. A cargo FAILURE on a host is re-run here before it counts: a test can fail
+# only on macOS (keychain, paths), and a host-only failure must never bounce a lane.
+hostcargo=0
+cargo_platform_safe() { # <cargo args…>: 0 = no changed .rs in the built packages has a Linux-vs-macOS cfg
+  local base f top dirs=() pk=() a=("$@") i
+  top=$(git rev-parse --show-toplevel)
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD origin/HEAD 2>/dev/null) || return 1
+  # -p/--package X → only those crates' dirs (cfg(unix), android and ios mean the same on both, so only
+  # cfgs naming linux/macos/apple count).
+  for ((i=0; i<${#a[@]}; i++)); do case "${a[i]}" in -p|--package) pk+=("${a[i+1]}") ;; -p*) pk+=("${a[i]#-p}") ;; --package=*) pk+=("${a[i]#--package=}") ;; esac; done
+  if [ ${#pk[@]} -gt 0 ]; then
+    mapfile -t dirs < <(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r --argjson n "$(printf '%s\n' "${pk[@]}" | jq -R . | jq -s .)" '.packages[] | select(.name as $x | $n | index($x)) | .manifest_path | sub("/Cargo.toml$"; "")')
+    [ ${#dirs[@]} -gt 0 ] || return 1
+  fi
+  while IFS= read -r f; do
+    f="$top/$f"; [ -f "$f" ] || continue
+    if [ ${#dirs[@]} -gt 0 ]; then local d hit=0; for d in "${dirs[@]}"; do [[ "$f" == "$d"/* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
+    grep -qE 'cfg!?\(.*"(linux|macos|apple)"' "$f" && return 1
+  done < <(cd "$top" && { git diff --name-only "$base" -- '*.rs'; git ls-files -o --exclude-standard -- '*.rs'; })
+  return 0
+}
+host_eligible() {
+  [ "${MHOST:-auto}" = 0 ] && return 1
+  [ -f "$HOME/.config/orchestrate/hosts" ] || return 1
+  git rev-parse --show-toplevel >/dev/null 2>&1 || return 1
+  [ "${MHOST:-auto}" = 1 ] && return 0
+  # Local services (search-app 2026-11-12: 'DBhost=127.0.0.1 KIT_TEST_DB=1 npx jest' ran on the Mac, found no
+  # Postgres, skipped 76 tests and exited 0): any localhost in the command or an inline assignment, or an
+  # inline DB/service-named assignment, keeps it here; exported ones keep TEST commands here.
+  local svc='^(db(host|port|user|username|pass|password|name|database|url|_[a-z0-9_]+)|pg(host|port|user|database|password|url|_[a-z0-9_]+)|[a-z0-9_]*(test_db|_test_url|pg_url|db_url|_dsn|database|postgres|mysql|redis|valkey|mongo|nats|kafka|amqp|rabbit|elastic|minio)[a-z0-9_]*)='
+  local all="$*"
+  printf '%s\n' "$all" | grep -qE '(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)' && return 1
+  printf '%s\n' "$all" | tr ' ;&|()"'"'"'' '\n' | grep -qiE "$svc" && return 1
+  if printf '%s\n' "$all" | grep -qE '(bun test|vitest|jest|mocha|playwright|cargo (test|nextest)|bun run test|npm (run )?test|test:)'; then
+    local envs; envs=$(env | grep -viE '^(ANTHROPIC|CLIPROXY|CLAUDE|OTEL|HTTP|HTTPS|NO|ALL)_|^(DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|HERDR_[A-Z_]*|SSH_[A-Z_]*)=')
+    grep -qiE "$svc" <<<"$envs" && return 1
+    # …and any exported var whose VALUE is a local address (search-app 2026-11-12: SHOPIFY_TOKEN_TEST_PG_URL=…@127.0.0.1).
+    grep -qE '^[^=]+=.*(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)' <<<"$envs" && return 1
+  fi
+  local a=("$@")
+  while [ ${#a[@]} -gt 0 ]; do case "${a[0]}" in
+    timeout) a=("${a[@]:1}"); [[ "${a[0]:-}" =~ ^[0-9]+[smh]?$ ]] && a=("${a[@]:1}") ;;
+    nice) a=("${a[@]:1}"); [ "${a[0]:-}" = -n ] && a=("${a[@]:2}") ;;
+    env) a=("${a[@]:1}") ;;
+    *) [[ "${a[0]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] && a=("${a[@]:1}") || break ;;
+  esac; done
+  # A gate script outside the repo (/tmp/x-gates.sh): judge its content, with the lane's own path and this
+  # machine's tool dirs taken out; mhost ships it with those paths rewritten for the host. Any OTHER path
+  # on this machine left in it keeps it local.
+  local top; top=$(git rev-parse --show-toplevel)
+  if [ -f "${a[0]:-}" ] && [[ "$(realpath "${a[0]}")" != "$top"/* ]] && head -c 2 "${a[0]}" | grep -q '#!'; then
+    local body; body=$(sed -E -e "s#$top#.#g" -e "s#(~|$HOME|\\\$HOME)/(\.cargo/bin|\.local/share/bun-[^/: ]+/bin|\.nvm/versions/node/[^/: ]+/bin|\.local/bin|\.bun/bin)/?##g" -e '/^#/d' -e '/^ *export PATH=/d' "${a[0]}" | tr '\n' ';')
+    a=(bash -c "$body"); export MHOST_SCRIPT=1
+  fi
+  local s; s=$(sed -E -e "s#$HOME/(\.cargo/bin|\.local/share/bun-[^/ ]+/bin|\.nvm/versions/node/[^/ ]+/bin|\.local/bin|\.bun/bin)/##g" -e 's#[0-9&]?> ?/dev/null##g' <<<"${a[*]}")
+  local deny='(/home/|/tmp/|~/|\$HOME|git (commit|push|add|stash|reset|checkout|rebase|merge|tag|apply)|install|(^| )ci( |$)|--write|--fix|(^| )-u( |$)|--update|generate|--out-?[dD]ir|--output-path|--outFile|--outfile|--output[ =]|--dist-dir|--dest[ =]|cargo build|stack|docker|compose|playwright|e2e|(^|[^0-9&>])>[^&]|(^| )(tee|rm|mv|cp|cargo) |(^| )(dev|serve|start|watch)( |$)|--watch)'
+  local allow='(^|[ ;&("'"'"'])(bun test|vitest run|(bunx |npx )?jest([ );&|]|$)|tsc .*--noEmit|tsgo .*--noEmit|svelte-check|vue-tsc|biome (check|lint|ci)|eslint|bun run (typecheck|check|lint|lint:[a-z:-]+|test|test:[a-z:-]+)([ );&|]|$)|npm (run )?(test|typecheck|lint|check)([ );&|]|$)|node lint/)'
+  if [[ "$s" =~ ^cargo\ (check|clippy|test|nextest)(\ |$) ]] && ! [[ "$s" =~ (--fix|[;&|<>]) ]]; then
+    cargo_platform_safe "${a[@]:1}" || return 1
+    hostcargo=1; return 0
+  fi
+  # JS builds (2026-11-12): run on the host, then mhost rsyncs the ignored output dirs (dist/, build/,
+  # .svelte-kit/, .output/) back into the lane, so the lane has the same files a local build would leave.
+  local builds='(^|[ ;&("'"'"'])(bun run build|npm run build|vite build|ng build|svelte-kit build|tsc (-p [^ ]+ )?(-b|--build)|tsc -p [^ ]*tsconfig\.build\.json)([ );&|]|$)'
+  # `bun install` inside a compound check (the webapp gates): judged without it. It runs on the host
+  # with the rest (the host needs its own native node_modules anyway); mrun also runs it here only when
+  # the lane changed a package.json/bun.lock since its node_modules (then bun.lock, a tracked file, and
+  # the local node_modules the commit hook uses must update here). A no-op install costs ~7 s here.
+  local s2; s2=$(sed -E 's/bun install( +--?[a-z=-]+)*//g' <<<"$s")
+  local inst='(^|[ ;&(])bun install'
+  if [ "$s2" != "$s" ] && [[ "$s" =~ $inst ]]; then s=$s2; export MHOST_LOCAL_INSTALL=1; fi
+  [[ "$s" =~ $deny ]] && return 1
+  if [[ "$s" =~ $builds ]]; then export MHOST_SYNC_BACK=1; return 0; fi
+  [[ "$s" =~ $allow ]]
+}
+ready_command() { [[ "$*" =~ (typecheck|(^|[\ /])tsc(\ |$)|tsgo|docs:check|mready-tests\.sh|mready-[a-z-]+\.sh) ]]; }
+mac_ready_ok() { ! mac_gate_busy && [ "${MMAC_READY:-1}" != 0 ] && [ -z "${ORCH_LANE_HOST:-}" ] && command -v mmac-ready >/dev/null; }
+
+# ── route_for <cmd…>: the one place a decision is made ──────────────────────────────────────────────────────────
+# Sets route (aws | aws-gpu | mac | local | refused), route_why, route_mode (normal | ready | landing | browser),
+# route_then: what happens when AWS can't take it (mac | local | fail), for aws routes, and route_variant
+# (light | heavy | docker) / route_arch (x86_64 | arm64) for aws routes (empty with MREMOTE_VARIANTS=0).
+route_for() {
+  route_variant=""; route_arch=""
+  route_for_place "$@"
+  [ "$route" = aws ] && [ "$route_mode" != browser ] && [ "$VARIANTS" != 0 ] || return 0
+  if [ -n "$force_variant" ]; then route_variant=$force_variant
+  elif heavy_command "$@"; then route_variant=heavy
+  else route_variant=light; fi
+  route_arch=$(remote_arch "$route_variant" "$@")
+}
+route_for_place() {
+  route=""; route_why=""; route_then=""; route_mode=normal; mac_ok=0
+  if [ "${MHEAVY_LANDING:-0}" = 1 ]; then route=local; route_mode=landing; route_why="landing step (MHEAVY_LANDING=1): the landing block 24-31"; return; fi
+  case "${1:-}" in mbrowser|*/mbrowser) route=aws; [ "$gpu" = 1 ] && route=aws-gpu; route_mode=browser; route_why="mbrowser drives its own AWS browser"; return ;; esac
+  if [ "${MHEAVY_READY_CHECK:-0}" = 1 ]; then
+    route_mode=ready
+    ready_command "$@" || { route=refused; route_why="MHEAVY_READY_CHECK=1 admits only typecheck, docs:check and mready's check scripts"; return; }
+    if [ "${MREMOTE:-1}" = 0 ] && [ "${MHOST:-auto}" != 1 ]; then :; elif mac_ready_ok; then mac_ok=1; fi   # MREMOTE=0: here
+    if remote_eligible "$@"; then route=aws; route_why="ready check"
+      if [ $mac_ok = 1 ]; then route_then=mac; elif [ "$LOCAL_OK" = 1 ]; then route_then=local; else route_then=fail; fi
+    else route=local; route_why="ready check; $re_why"; fi
+    return
+  fi
+  if lane_check_refused "$@"; then route=refused; route_why="lanes don't run tests, lint or typecheck (2026-11-10)"; return; fi
+  if gpu_command "$@"; then
+    route=aws-gpu; route_why="gpu"
+    [ -n "$mh_top" ] || { route=local; route_why="gpu, but not a git worktree"; return; }
+    [ "${MREMOTE:-1}" = 1 ] || { route=local; route_why="gpu, but MREMOTE=0"; return; }
+    if [ "$LOCAL_OK" = 1 ]; then route_then=local; else route_then=fail; fi
+    return
+  fi
+  # `mrun --docker` (or MRUN_VARIANT=docker): the command, stack and all, on an AWS docker box. No Mac fallback.
+  if [ "$force_variant" = docker ]; then
+    if remote_base_ok; then
+      route=aws; route_why="docker: compose stack and its tests on an AWS docker box"
+      if [ "$LOCAL_OK" = 1 ]; then route_then=local; else route_then=fail; fi
+    else route=local; route_why="docker, but $re_why"; fi
+    return
+  fi
+  # MREMOTE=0 means this machine: not AWS and not the Mac either (search-app 2026-12-07: it went to the Mac); MHOST=1
+  # still asks for the Mac explicitly.
+  if [ "${MREMOTE:-1}" = 0 ] && [ "${MHOST:-auto}" != 1 ]; then :
+  elif ! mac_gate_busy && host_eligible "$@"; then mac_ok=1; fi
+  if remote_eligible "$@"; then
+    route=aws
+    case "$re_build" in
+      js) local p=${PULL:-${MREMOTE_PULL:-$(build_pull)}}
+          route_why="build; pulls back: ${p:-nothing (no git-ignored dist/ build/ .svelte-kit/ .output/ .next/ beside a package.json)}" ;;
+      cargo) route_why="cargo build; pulls back: ${PULL:-${MREMOTE_PULL:-nothing (target/ stays on AWS; MRUN_PULL=<paths> to bring some)}}" ;;
+      gradle) route_why="gradle build; pulls back: ${PULL:-${MREMOTE_PULL:-nothing (build/ stays on AWS; MRUN_PULL=<paths> to bring some)}}" ;;
+      *) route_why=check ;;
+    esac
+    if [ $mac_ok = 1 ]; then route_then=mac; elif [ "$LOCAL_OK" = 1 ]; then route_then=local; else route_then=fail; fi
+  elif [ $mac_ok = 1 ]; then route=mac; route_why="$re_why; the Mac takes it"; route_then=""
+  else route=local; route_why=$re_why; fi
+}
+
+route_for "$@"
+if [ "$where_only" = 1 ]; then
+  case $route in aws-gpu) va=gpu ;; *) va=${route_variant:+$route_variant/$route_arch} ;; esac
+  printf '%s\t%s\t%s%s\n' "$route" "${va:--}" "$route_why" "${route_then:+	if AWS is out: $route_then}"
+  exit 0
+fi
+mh_why=$route_why
+strict=0; remote_unavail=0
+
+# ── Execute ──────────────────────────────────────────────────────────────────────────────────────────────────────
+if [ "$route_mode" = browser ]; then   # a thin client of its AWS browser: run as it is
+  [ "$gpu" = 1 ] && set -- "$@" --gpu
+  "$@"; rc=$?; mh_log "$route" "$rc"; exit "$rc"
+fi
+case $route in
+  refused)
+    if [ "$route_mode" = ready ]; then
+      echo "mrun: MHEAVY_READY_CHECK=1 admits only typecheck, docs:check and mready's check scripts (mready-typecheck.sh, mready-tests.sh); '$*' is not one" >&2
+    else
+      echo "mrun: lanes don't run tests, lint or typecheck (2026-11-10): the merge gate runs them when the orchestrator lands your branch. Commit, regenerate docs, then 'mready' and report JOB READY." >&2
+    fi
+    mh_log refused 78; exit 78 ;;
+  aws-gpu)
+    [ -n "$PULL" ] && export MREMOTE_PULL="$PULL"
+    MREMOTE_GPU=1 remote_run "$@"; rc=$?
+    [ "$rr_unavail" = 1 ] || { mh_log aws-gpu "$rc"; exit "$rc"; }
+    mh_why="gpu; aws-75: $rr_reason"
+    [ "$LOCAL_OK" = 1 ] || no_fallback "a GPU job has no Mac fallback"
+    echo "mrun: AWS GPU unavailable ($rr_reason); MRUN_LOCAL_OK=1: running here" >&2
+    mh_where=local-forced; route=local ;;
+  aws)
+    if [ -n "$PULL" ]; then export MREMOTE_PULL="$PULL"
+    elif [ "$re_build" = js ] && [ -z "${MREMOTE_PULL:-}" ]; then pull=$(build_pull); [ -n "$pull" ] && export MREMOTE_PULL="$pull"; fi
+    if [ -n "$route_variant" ]; then
+      # A --docker command given as one string ('./stack up -d && bun test'): run it through bash on the instance.
+      [ "$route_variant" = docker ] && [ $# = 1 ] && [[ "$1" =~ [[:space:]] ]] && set -- bash -c "$1"
+      MREMOTE_VARIANT=$route_variant MREMOTE_ARCH=$route_arch remote_run "$@"; rc=$?
+    else remote_run "$@"; rc=$?; fi
+    [ "$rr_unavail" = 1 ] || { mh_log "$mh_where" "$rc"; exit "$rc"; }
+    remote_unavail=1; mh_why="$route_why; aws-75: $rr_reason"; mh_where=local-forced
+    case $route_then in
+      mac) echo "mrun: AWS unavailable ($rr_reason); trying the Mac" >&2; [ "$LOCAL_OK" = 1 ] || strict=1 ;;
+      local) echo "mrun: AWS unavailable ($rr_reason); MRUN_LOCAL_OK=1: running here" >&2 ;;
+      *) no_fallback "the Mac can't take this command" ;;
+    esac ;;
+esac
+
+# Image builds (2026-11-24): dockerd's own BuildKit ignores taskset, so a build command runs through
+# mbuild-pin, which pins the capped `heavy-builder` buildx builder to whatever block this slot gets.
+if [[ "$*" =~ (^|[\ /])(stack\ (up|dev|build|create|run|watch)|docker\ (build|buildx\ (build|bake))|compose\ (up|build|create|run|watch))(\ |$) ]]; then
+  set -- "$here/mbuild-pin" "$@"
+fi
+
+if [ "$route_mode" = landing ]; then
+  exec 9>"$dir/landing"
+  # 2026-11-12: other repos' gates hold this lock for 15+ min. A atlas LANE (not mtrain's own
+  # atlas-train worktree, which must hold it) that asked for the landing block runs on its cores
+  # without the lock after 60 s rather than idling behind someone else's gate.
+  # 2026-11-12: the merge gate itself runs on the Mac (mmac-gate), so mtrain's local steps here
+  # (installs, docs:generate) are light: atlas-train waits 60 s too, then runs.
+  if [[ "${mh_top##*/}" == atlas-* ]]; then
+    flock -w 60 9 || echo "mrun: landing block busy for 60s; running on 24-31 without its lock" >&2
+  else
+    flock 9
+  fi
+  run_here "${ORCH_HEAVY_CPUS:-24-31}" 4 "$@"
+fi
+
+# Lane ready checks (2026-11-24): mready's typecheck, docs:check and check scripts run IN the lane, before JOB
+# READY, so their errors stop sinking trains; MHEAVY_READY_CHECK=1 lets exactly those through the no-tests-in-lanes
+# rule. AWS first (above); then, as before, a worker block here (MREADY_CPUS overrides) or, when neither is free, the
+# Mac (mmac-ready) — but after an AWS 75 only the Mac, unless MRUN_LOCAL_OK=1 (2026-12-06).
+if [ "$route_mode" = ready ]; then
+  [ "$remote_unavail" = 1 ] && [ "$LOCAL_OK" != 1 ] && strict=1
+  [ "$remote_unavail" = 1 ] || mh_where=local
+  # Either worker block (8-15 slot0, 16-23 slot1), whichever frees first (2026-11-24: one block queued 19 lanes).
+  w=0
+  while :; do
+    if [ "$strict" != 1 ]; then
+      exec 9>"$dir/slot0"; if flock -n 9; then run_here "${MREADY_CPUS:-8-15}" 4 "$@"; fi
+      # Dota owns 16-23 while it runs (dota.running).
+      exec 9>"$dir/slot1"; if [ ! -e "$dir/dota.running" ] && flock -n 9; then run_here "${MREADY_CPUS:-16-23}" 4 "$@"; fi
+      exec 9>&-
+    fi
+    # The Mac (2026-11-24 "yep use the mac"), at most MMAC_READY_SLOTS (3) ready checks there at once (locks
+    # mac-ready0..2 here). mmac-ready runs it on the lane's exact tree through mhost and copies its logs back; 75 =
+    # Mac unavailable: release the slot and keep queueing here, or fail when nothing here may run it. Not from a lane
+    # running ON the Mac (ORCH_LANE_HOST), never with MMAC_READY=0.
+    if [ "${mac_off:-0}" != 1 ] && mac_ready_ok; then
+      for m in $(seq 0 $(( ${MMAC_READY_SLOTS:-3} - 1 ))); do
+        exec 7>"$dir/mac-ready$m"; flock -n 7 || { exec 7>&-; continue; }
+        mmac-ready "$@" 7>&- 9>&- & mp=$!
+        trap 'kill -TERM $mp 2>/dev/null; wait $mp 2>/dev/null; mh_log mac 143; exit 143' TERM INT HUP
+        wait $mp; rc=$?
+        trap - TERM INT HUP
+        exec 7>&-
+        # 76: the Mac's result was untrusted (module resolution); this check stays local from now on.
+        if [ $rc = 76 ]; then
+          [ "$strict" = 1 ] && no_fallback "the Mac's result was untrusted (module/file resolution)"
+          mac_off=1; echo "mrun: Mac result untrusted (module/file resolution); queueing this check for a local block" >&2; break
+        fi
+        [ $rc != 75 ] && { mh_log mac "$rc"; exit "$rc"; }
+        [ "$strict" = 1 ] && no_fallback "the Mac is unavailable ($(cat "$HOME/.cache/orchestrate/hosts/lane-${mh_top##*/}.why" 2>/dev/null || echo no reason recorded))"
+        [ "${mac_said:-0}" = 1 ] || { echo "mrun: Mac unavailable for the ready check ($(cat "$HOME/.cache/orchestrate/hosts/lane-${mh_top##*/}.why" 2>/dev/null || echo no reason recorded)); queueing for a local block" >&2; mac_said=1; }
+        break
+      done
+    elif [ "$strict" = 1 ]; then
+      no_fallback "the Mac is not open to this check (MMAC_READY=0, a Mac lane, or its landing gate running)"
+    fi
+    [ $((w % 60)) = 0 ] && [ "$w" -gt 0 ] && echo "mrun: ready check queued ${w}s for $([ "$strict" = 1 ] && echo "a Mac slot" || echo "a worker block")" >&2
+    sleep 5; w=$((w + 5))
+  done
+fi
+
+# The Mac, then (for local routes, or after an AWS 75 with MRUN_LOCAL_OK=1) a local block.
+onhost=0; [ "$mac_ok" = 1 ] && onhost=1  # 2026-11-26: no lane checks on the Mac while a landing gate runs there (route_for)
+[ "$onhost" = 1 ] || unset MHOST_SCRIPT MHOST_LOCAL_INSTALL MHOST_SYNC_BACK
+if [ "$onhost" = 1 ] && [ "${MHOST_LOCAL_INSTALL:-0}" = 1 ]; then
+  ( cd "$mh_top" || exit 0
+    newest=$(git ls-files -z 'package.json' '*/package.json' 'bun.lock' 'bun.lockb' | xargs -0 stat -c %Y 2>/dev/null | sort -n | tail -1)
+    if [ ! -d node_modules ] || [ "${newest:-0}" -gt "$(stat -c %Y node_modules)" ]; then
+      echo "mrun: package files changed since node_modules: installing here too" >&2
+      nice -n 10 bun install >/dev/null 2>&1 && touch node_modules
+    fi ) || true
+fi
+host_why() { cat "$HOME/.cache/orchestrate/hosts/lane-${mh_top##*/}.why" 2>/dev/null || echo "no reason recorded"; }
+try_host() { # 0 = ran on a host (exit with its code), 1 = run here
+  [ "$onhost" = 1 ] || return 1
+  # In the background so a TERM/INT to mrun (timeout, Ctrl-C) reaches mhost, which drops the connection.
+  local out=""; [ "$hostcargo" = 1 ] && out=$(mktemp)
+  if [ -n "$out" ]; then mhost -- "$@" 2> >(tee "$out" >&2) & else mhost -- "$@" & fi
+  local mp=$!
+  trap 'kill -TERM $mp 2>/dev/null; wait $mp 2>/dev/null; mh_log mac 143; exit 143' TERM INT HUP
+  wait $mp; local rc=$?
+  trap - TERM INT HUP
+  [ $rc = 75 ] && { [ -n "$out" ] && rm -f "$out"; return 1; }
+  if [ "$hostcargo" = 1 ] && [ $rc != 0 ]; then
+    # A compile error in files with no Linux-vs-macOS cfg is the same on both machines: trust it. Test
+    # failures (a test can depend on the platform) and errors in platform files are confirmed here.
+    sleep 1; local f files=() trust=1
+    grep -qE '^error(\[E[0-9]+\])?:' "$out" && ! grep -qE 'test result: FAILED|^failures:' "$out" || trust=0
+    mapfile -t files < <(grep -oE '^ *--> [^:]+' "$out" | sed -E 's/^ *--> //' | sort -u)
+    [ ${#files[@]} -gt 0 ] || trust=0
+    for f in "${files[@]}"; do [ -f "$mh_top/$f" ] && grep -qE 'cfg!?\(.*"(linux|macos|apple)"' "$mh_top/$f" && trust=0; done
+    rm -f "$out"
+    if [ $trust = 1 ]; then echo "mrun: compile error(s) on the host in platform-neutral code: not re-running here" >&2; mh_log mac "$rc"; exit $rc; fi
+    # With AWS out and no local runs allowed, an unconfirmed host-only failure can't count: the caller gets 75.
+    [ "$strict" = 1 ] && no_fallback "cargo failed on the Mac (rc $rc) and can't be confirmed here"
+    echo "mrun: cargo failed on the host (rc $rc); confirming on this machine" >&2; onhost=0; return 1
+  fi
+  [ -n "$out" ] && rm -f "$out"
+  mh_log mac "$rc"; exit $rc
+}
+# AWS couldn't take it (75) and MRUN_LOCAL_OK isn't set: the Mac once, else fail. Nothing runs here.
+if [ "$strict" = 1 ]; then
+  try_host "$@"
+  no_fallback "the Mac is unavailable ($(host_why))"
+fi
+[ "$remote_unavail" = 1 ] || mh_where=local
+# Quick local work never queues behind a long job (acme-integration 2026-12-10: a commit waited ~2 h in a 43-deep queue
+# behind a 15-min script while only two 8-core blocks serve every repo's local work). A commit (its hooks run), a
+# merge/rebase, and a dependency install take one of MRUN_QUICK_SLOTS (6) light slots on 8-23 at low priority, without
+# an 8-core block.
+quick_local() {
+  local s=" $* "
+  [[ "$s" =~ [[:space:]]git[[:space:]]+(-[Cc][[:space:]]+[^[:space:]]+[[:space:]]+)*(commit|merge|rebase|cherry-pick|am|revert)[[:space:]] ]] && return 0
+  [[ "$s" =~ [[:space:]](bun|npm|pnpm|yarn)[[:space:]]+(install|ci|i)([[:space:]]|$) ]] && return 0
+  return 1
+}
+if [ "${MHEAVY_LANDING:-0}" != 1 ] && quick_local "$@"; then
+  mkdir -p "$dir"; qw=0
+  while :; do
+    for i in $(seq 0 $(( ${MRUN_QUICK_SLOTS:-6} - 1 ))); do
+      exec 9>"$dir/quick$i"
+      if flock -n 9; then mh_why="${mh_why:-local}; quick slot $i"; run_here "${MRUN_QUICK_CPUS:-8-23}" 2 nice -n 10 "$@"; fi
+      exec 9>&-
+    done
+    [ $((qw % 60)) = 0 ] && [ "$qw" -gt 0 ] && echo "mrun: all ${MRUN_QUICK_SLOTS:-6} quick slots busy for ${qw}s" >&2
+    sleep 2; qw=$((qw + 2))
+  done
+fi
+blocks=(8-15 16-23)
+# 2026-11-11: atlas lanes stalled 10+ min behind other repos' jobs in the two worker slots.
+# A short check from a atlas lane (a test file, one workspace's tsc, a commit hook, docs) that has
+# waited 60 s for a slot runs on the landing block's cores without its lock: seconds of sharing with a
+# gate beats a lane idling for ten minutes. Whole suites and the whole-repo typecheck still wait.
+atlas_short() {
+  case "${mh_top##*/}" in atlas-*) ;; *) return 1 ;; esac
+  local s="$*"
+  [[ "$s" =~ (bun\ run\ test|coverage-gate|e2e/run\.sh|bun\ run\ typecheck)(\ |$) ]] && return 1
+  [[ "$s" =~ (^|\ )bun\ test(\ +--[a-z=0-9-]+)*$ ]] && return 1
+  return 0
+}
+# Priority (search-app orchestrator 2026-11-12): when the Mac is out, a job that could run there gives way,
+# for up to 2 min (10 min hit lanes' own 600 s timeouts), to waiting jobs that can only run here (compose-backed tests, commits, installs).
+mkdir -p "$dir/waiting"
+is_ours() { [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" | grep -qE 'm(heavy|run)'; }
+local_waiting() { local f p; for f in "$dir"/waiting/local.*; do [ -e "$f" ] || continue; p=${f##*.}
+  if is_ours "$p"; then return 0; fi; rm -f "$f"; done; return 1; }
+[ "$onhost" = 1 ] || touch "$dir/waiting/local.$$"
+for f in "$dir"/waiting/local.*; do q=${f##*.}; [ -e "$f" ] && is_ours "$q" || rm -f "$f"; done 2>/dev/null   # drop finished jobs' markers
+waited=0
+train_idle() { # true when no mtrain holds a landing lock: the machine-wide one or a repo's own (probe without keeping it)
+  local l
+  for l in "$HOME"/.cache/orchestrate/mtrain.lock "$HOME"/.cache/orchestrate/mtrain.*.lock; do
+    [ -e "$l" ] || continue
+    ( exec 7>>"$l"; flock -n 7 ) 2>/dev/null || return 1
+  done
+  return 0
+}
+while :; do
+  try_host "$@"
+  if [ "$onhost" = 1 ] && [ "$waited" -lt 120 ] && local_waiting; then
+    [ "$waited" = 0 ] && echo "mrun: not on the Mac ($(host_why)); letting local-only jobs go first for up to 2 min, then a local slot" >&2
+    sleep 5; waited=$((waited + 5)); continue
+  fi
+  # 2026-11-08: while Dota runs it owns 0-7,16-23 (dota-game wrapper), so slot 1 (16-23) waits.
+  # 2026-11-10: a flag file, not `pgrep -x dota2` (every waiter scanned ~1800 processes every 5 s).
+  slots=(0 1); [ -e "$dir/dota.running" ] && slots=(0)
+  # 2026-11-12: callers pinned to 8-23 (the webapp lanes) run four at once on 4-core halves
+  # of the worker blocks. Each half holds a shared lock on its parent block, so an 8-core job (which
+  # takes the block's lock exclusively) never overlaps a half, and the halves never overlap each other.
+  if [ "${MHEAVY_NARROW:-0}" = 1 ] || [ "$(taskset -cp $$ 2>/dev/null | sed 's/.*: //')" = 8-23 ]; then
+    halves=(8-11 12-15 16-19 20-23)
+    for i in 0 1 2 3; do
+      parent=$((i / 2))
+      [[ " ${slots[*]} " == *" $parent "* ]] || continue
+      exec 8>"$dir/slot$parent"
+      if flock -s -n 8; then
+        exec 9>"$dir/half$i"
+        if flock -n 9; then
+          run_here "${ORCH_HEAVY_CPUS:-${halves[$i]}}" 2 "$@"
+        fi
+        exec 9>&-
+      fi
+      exec 8>&-
+    done
+    sleep 5
+    continue
+  fi
+  for i in "${slots[@]}"; do
+    exec 9>"$dir/slot$i"
+    if flock -n 9; then
+      run_here "${ORCH_HEAVY_CPUS:-${blocks[$i]}}" 4 "$@"
+    fi
+  done
+  # Borrow the landing block only while no train is running (never when MHEAVY_NO_BORROW=1:
+  # 2026-11-11 capped the webapp lanes to cores 8-23).
+  # A caller pinned away from 24-31 (taskset) is not lent the landing block either.
+  if [ "${MHEAVY_NO_BORROW:-0}" != 1 ] && taskset -cp $$ 2>/dev/null | grep -qE '(^|[ ,:-])(2[4-9]|3[01])([,-]|$)|0-31' && train_idle; then
+    exec 9>"$dir/landing"
+    if flock -n 9; then
+      if train_idle; then
+        run_here "${ORCH_HEAVY_CPUS:-24-31}" 4 "$@"
+      fi
+      exec 9>&-
+    fi
+  fi
+  # The whole-repo typecheck (which lanes now run before JOB READY) gets the same after 5 min.
+  # Never onto 24-31 while a train runs (2026-11-26: lanes there pushed gate load to 150+ and timed CPU-bound tests out).
+  if train_idle && [ "$waited" -ge 300 ] && [[ "$*" =~ bun\ run\ typecheck ]] && [[ "${mh_top##*/}" == atlas-* ]]; then
+    echo "mrun: no slot for ${waited}s; running the typecheck on 24-31" >&2
+    run_here 24-31 4 "$@"
+  fi
+  if train_idle && [ "$waited" -ge 60 ] && atlas_short "$@"; then
+    echo "mrun: no slot for ${waited}s; running this short atlas check on 24-31" >&2
+    run_here 24-31 4 "$@"
+  fi
+  # Never silent (search-app 2026-11-12: a queued build looked like a hang until the lane's timeout killed it).
+  if [ $((waited % 60)) = 0 ] && [ "$waited" -gt 0 ]; then
+    echo "mrun: queued ${waited}s for a local slot ($(n=0; for f in "$dir"/waiting/local.*; do q=${f##*.}; [ -e "$f" ] && is_ours "$q" && n=$((n+1)); done; echo $n) local-only jobs waiting)$([ "$onhost" = 1 ] && echo "; Mac: $(host_why)")" >&2
+  fi
+  sleep 5; waited=$((waited + 5))
+done

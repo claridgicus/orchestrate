@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# mopen <lane|lead:<lane>|merge:<repo>|terminal>: give a headless team terminal a tab now, to look at it (a debugging
+# escape hatch: 2026-12-07, lanes, managers and merge orchestrators run headless and only the orchestrator talks
+# to them). One that already has a pane is just focused.
+#   <lane>          the lane's doer (lane record ~/.cache/orchestrate/lanes/<lane>)
+#   lead:<lane>     its lane manager (leads/<lane>)
+#   merge:<repo>    the repo's merge orchestrator (merge/<repo>/terminal)
+#   t12 / mac/t9    any terminal
+# herdr-app's terminal.keep makes the tab in the FOCUSED space and jumps to it (fine: the user asked to see it), so the
+# repo's space ("<repo>", or "<repo>@<machine>") is selected first when it exists; otherwise it lands where the user is
+# and mopen says so. If terminal.keep won't take it, the terminal is labelled herdr.space=<repo space> (herdr's own
+# opt-in: a tab appears in that space). Prints "<who>: <terminal> … tab <id> in space <name>".
+# Closing a lane still ends the terminal and closes the tab it was given (mpanel-close reads its herdr.tab label).
+set -uo pipefail
+arg=${1:?usage: mopen <lane|lead:<lane>|merge:<repo>|terminal>}
+c="$HOME/.cache/orchestrate"
+t="" repo="" machine="" label=""
+case "$arg" in
+  lead:*) b=${arg#lead:}; [ -f "$c/leads/$b" ] || { echo "mopen: no lane manager for $b" >&2; exit 1; }
+          read -r t _ repo < "$c/leads/$b"; label="lead·$b" ;;
+  merge:*) repo=${arg#merge:}; [ -s "$c/merge/$repo/terminal" ] || { echo "mopen: no merge orchestrator for $repo" >&2; exit 1; }
+          read -r t _ < "$c/merge/$repo/terminal"; label=merge ;;
+  *) if [ -f "$c/lanes/$arg" ]; then
+       read -r t _ path _ machine < "$c/lanes/$arg"
+       [ "$t" != claimed ] || { echo "mopen: lane $arg is still being launched" >&2; exit 1; }
+       repo=$(basename "$path"); repo=${repo%-"$arg"}; label=$arg
+     else t=$arg; fi ;;
+esac
+[ -n "$t" ] || { echo "mopen: no terminal for $arg" >&2; exit 1; }
+[ -n "$machine" ] || { [[ "$t" == */* ]] && machine=${t%%/*}; }
+j=$(hc get "$t" 2>/dev/null)
+[ "$(jq -r '.state // empty' <<<"$j" 2>/dev/null)" = live ] || { echo "mopen: $t ($arg) is not a live terminal" >&2; exit 1; }
+[ -n "$repo" ] || repo=$(jq -r '.labels["orchestrate.repo"] // empty' <<<"$j")
+[ -n "$label" ] || label=$(jq -r '.labels["orchestrate.role"] // .name // empty' <<<"$j")
+who=$arg; [ "$who" = "$t" ] || who="$arg ($t)"
+app=$(herdr-app ls 2>/dev/null) || { echo "mopen: herdr-app isn't running (no window to open a tab in)" >&2; exit 1; }
+where_is() { # <ls json>: "<tab id>\t<space name>" of the tab holding $t
+  jq -r --arg t "$t" '.spaces[]? as $s | $s.tabs[]? | select(any(.terminals[]?; .terminal == $t and .pane != null)) | "\(.id)\t\($s.name)"' <<<"$1" | head -1
+}
+have=$(where_is "$app")
+if [ -n "$have" ]; then
+  herdr-app do agent.focus --terminal "$t" >/dev/null 2>&1 || herdr-app do pane.focus --terminal "$t" >/dev/null 2>&1
+  echo "$who: already has a pane; focused (tab ${have%%$'\t'*} in space ${have#*$'\t'})"; exit 0
+fi
+sname=$repo; [ -z "$machine" ] || sname="$repo@$machine"
+space=""
+[ -n "$repo" ] && space=$(jq -r --arg n "$sname" --arg m "$machine" \
+  '.spaces[]? | select(.name == $n and (if $m == "" then .machine == null else .machine != null end)) | .id' <<<"$app" | head -1)
+[ -n "$space" ] && herdr-app do space.select --id "$space" >/dev/null 2>&1
+tab=""
+# A terminal started a moment ago isn't in the window's model yet ("no running terminal"): ask again briefly.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  r=$(herdr-app do terminal.keep --terminal "$t" --place tab 2>/dev/null)
+  tab=$(jq -r '.tab // empty' <<<"$r" 2>/dev/null); [ -n "$tab" ] && break
+  sleep 0.5
+done
+if [ -z "$tab" ] && [ -n "$space" ]; then
+  hc label "$t" "herdr.space=$space" >/dev/null 2>&1
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    tab=$(where_is "$(herdr-app ls 2>/dev/null)"); tab=${tab%%$'\t'*}; [ -n "$tab" ] && break
+    sleep 0.5
+  done
+fi
+[ -n "$tab" ] || { echo "mopen: herdr-app would not give $t a tab: ${r:-no reply}" >&2; exit 1; }
+[ -n "$label" ] && herdr-app do tab.rename --id "$tab" --name "$label" >/dev/null 2>&1
+herdr-app do agent.focus --terminal "$t" >/dev/null 2>&1 || herdr-app do pane.focus --terminal "$t" >/dev/null 2>&1
+landed=$(where_is "$(herdr-app ls 2>/dev/null)"); landed=${landed#*$'\t'}
+if [ -n "$space" ]; then echo "$who: opened as tab $tab in space ${landed:-$sname}"
+else echo "$who: opened as tab $tab in space ${landed:-?} (the focused one: no '${sname:-repo}' space to put it in)"; fi

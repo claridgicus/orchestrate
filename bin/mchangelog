@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""mchangelog: keep a repo's website changelog from its Conventional Commits (2026-12-07: "merge orchestrators
+should maintain the changelog on the website by default").
+
+Every commit here is conventional (mcommit-msg) and each lane lands on the default branch as one squashed commit
+titled like its PR (mtrain), so the first-parent history of the landing branch is the list of what shipped.
+
+Config, per repo: ~/.config/orchestrate/<repo>/changelog, `key: value` lines (# comments):
+  file: <path in the repo>     the changelog the website renders (file mode: mchangelog writes it)
+  cmd: <command>               instead of file (cmd mode, webapp): the repo drafts its own changelog with this
+                               command; publish asks orch for ONE docs lane per landed train whose range has a feat
+                               commit (mevent NOTE CHANGELOG-DUE <from> <to> …), never twice for the same range
+                               (~/.cache/orchestrate/changelog/<repo>.last); a `bun run <script>` not yet in
+                               package.json at the landing ref: skipped
+  format: md | json            md (default): `## <date>` sections with `### Added/Fixed/Improved` lists and a
+                               `<!-- mchangelog: <sha> -->` marker; json: {"title", "mchangelog": <sha>, "days": [...]}
+  title: <text>                the title of a new file (default Changelog)
+  skip-ci: yes | no            yes (default, 2026-12-07): the changelog commit carries [skip ci], so it
+                               starts no second deploy run; no: it deploys like any push
+No config: mchangelog does nothing and says so (exit 0).
+
+  mchangelog entries <repo-dir> <from> <to>   the user-facing commits on <to>'s first-parent line after <from>
+                                              (`root` or '' = from the first commit), grouped
+  mchangelog update <repo-dir>                in that (clean) checkout: add marker..HEAD's entries to the file as
+                                              today's section (merged into it when it is already on top) and move
+                                              the marker to HEAD; no marker: from 30 days back (or the root)
+  mchangelog publish <repo-dir> [--from <sha>] [--to <sha>]
+                                              cmd mode: the landed range (mtrain passes origin/main before and after
+                                              its push; --to defaults to the landing ref, --from to the last range's
+                                              end). File mode (the range comes from the marker):
+                                              for a repo landing by push to origin (mlandref): update a temporary
+                                              worktree at the landing ref, commit `docs(changelog): …` and push it
+                                              with ORCHESTRATE_LAND=1 (one retry on a non-fast-forward). Refuses a
+                                              landing remote other than origin (GitLab MRs: search-app)
+
+Kept: feat → Added, fix → Fixed, perf → Improved; `!` or a `BREAKING CHANGE:` footer marks any entry Breaking (a
+breaking commit of another type is listed under Changed). Skipped: docs test ci chore build style refactor revert,
+merges, non-conventional subjects. Entry text: the subject without type/scope, capitalised, no trailing period, with
+the PR number when the subject `(#123)` or body `PR: #123` names one.
+Env: MCHANGELOG_DATE (YYYY-MM-DD, tests), MCHANGELOG_TASKSET (cpu block for commit/push, default 24-31; '' = none).
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+TYPES = 'feat|fix|docs|chore|refactor|test|ci|perf|build|style|revert'
+CONV = re.compile(rf'^({TYPES})(\([A-Za-z0-9._/-]+\))?(!)?: +(\S.*)$')
+GROUPS = [('added', 'Added'), ('fixed', 'Fixed'), ('improved', 'Improved'), ('changed', 'Changed')]
+KIND = {'feat': 'added', 'fix': 'fixed', 'perf': 'improved'}
+MARK = re.compile(r'<!-- mchangelog: ([0-9a-f]{7,40}) -->')
+
+
+def die(msg, code=1):
+    print(f'mchangelog: {msg}', file=sys.stderr)
+    sys.exit(code)
+
+
+def git(d, *args, check=True, env=None):
+    p = subprocess.run(['git', '-C', str(d), *args], capture_output=True, text=True,
+                       env={**os.environ, **(env or {})})
+    if check and p.returncode != 0:
+        die(f'git {" ".join(args)}: {p.stderr.strip() or p.stdout.strip()}')
+    return p
+
+
+def repo_name(d):
+    common = git(d, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+    return Path(common).parent.name if common.endswith('/.git') else Path(common).name.removesuffix('.git')
+
+
+def repo_root(d):
+    common = git(d, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+    return Path(common).parent if common.endswith('/.git') else Path(common)
+
+
+def config(d):
+    f = Path.home() / '.config/orchestrate' / repo_name(d) / 'changelog'
+    if not f.is_file():
+        return None, f
+    conf = {}
+    for line in f.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        conf[k.strip().lower()] = v.strip()
+    if not conf.get('file') and not conf.get('cmd'):
+        die(f'{f} has neither a `file:` nor a `cmd:` line')
+    conf.setdefault('format', 'md')
+    if conf['format'] not in ('md', 'json'):
+        die(f'{f}: format must be md or json, not {conf["format"]}')
+    conf.setdefault('title', 'Changelog')
+    return conf, f
+
+
+# ---- entries ---------------------------------------------------------------------------------------------------
+
+def entry_of(subject, body):
+    """(group, item) for a user-facing commit, else None."""
+    m = CONV.match(subject.strip())
+    if not m:
+        return None
+    typ, scope, bang, text = m.groups()
+    breaking = bool(bang) or bool(re.search(r'^BREAKING[ -]CHANGE: ', body, re.M))
+    if typ == 'docs' and scope == '(changelog)':
+        return None
+    group = KIND.get(typ) or ('changed' if breaking and typ != 'revert' else None)
+    if not group:
+        return None
+    pr = None
+    pm = re.search(r'\s*\(#(\d+)\)\s*$', text)
+    if pm:
+        pr, text = int(pm.group(1)), text[:pm.start()]
+    else:
+        bm = re.search(r'^PR: *#(\d+)\s*$', body, re.M) or re.search(r'\(#(\d+)\)', body)
+        if bm:
+            pr = int(bm.group(1))
+    text = text.strip().rstrip('.').strip()
+    if not text:
+        return None
+    text = text[0].upper() + text[1:]
+    return group, {'text': text, 'pr': pr, 'breaking': breaking}
+
+
+def entries(d, frm, to):
+    rng = [to] if frm in ('', 'root', None) else [f'{frm}..{to}']
+    out = git(d, 'log', '--first-parent', '--format=%H%x00%P%x00%s%x00%b%x1e', *rng).stdout
+    groups = {k: [] for k, _ in GROUPS}
+    for rec in out.split('\x1e'):
+        rec = rec.strip('\n')
+        if not rec:
+            continue
+        sha, parents, subject, body = (rec.split('\x00') + ['', '', ''])[:4]
+        if len(parents.split()) > 1:
+            continue   # a merge commit
+        e = entry_of(subject, body)
+        if e:
+            e[1]['sha'] = sha
+            groups[e[0]].append(e[1])
+    return groups   # newest first within each group
+
+
+def count(groups):
+    return sum(len(v) for v in groups.values())
+
+
+def item_text(it):
+    return ('Breaking: ' if it['breaking'] else '') + it['text'] + (f' (#{it["pr"]})' if it['pr'] else '')
+
+
+def md_escape(s):
+    """< { } outside code spans: an mdsvex page would read them as markup."""
+    parts = re.split(r'(`[^`]*`)', s)
+    return ''.join(p if p.startswith('`') else p.replace('<', '&lt;').replace('{', '&#123;').replace('}', '&#125;')
+                   for p in parts)
+
+
+def md_item(it):
+    return '- ' + ('**Breaking:** ' if it['breaking'] else '') + md_escape(it['text']) + (f' (#{it["pr"]})' if it['pr'] else '')
+
+
+# ---- update ----------------------------------------------------------------------------------------------------
+
+def start_point(d):
+    """No marker: the last first-parent commit more than 30 days old, else the root ('')."""
+    return git(d, 'rev-list', '-1', '--first-parent', '--before=30 days ago', 'HEAD', check=False).stdout.strip()
+
+
+def known(d, sha):
+    return git(d, 'cat-file', '-e', f'{sha}^{{commit}}', check=False).returncode == 0
+
+
+def render_md_section(day, groups, existing=None):
+    """`## day` with the groups; `existing` (the lines of today's section below its heading) is merged in."""
+    old = {}      # heading -> item lines (an item may carry continuation lines)
+    order = []
+    other = []    # anything before the first ### (kept as is)
+    cur = None
+    for line in existing or []:
+        h = re.match(r'^### +(.+?)\s*$', line)
+        if h:
+            cur = h.group(1)
+            if cur not in old:
+                old[cur] = []
+                order.append(cur)
+        elif cur is None:
+            other.append(line)
+        elif line.startswith('- '):
+            old[cur].append(line)
+        elif line.strip() and old[cur]:
+            old[cur][-1] += '\n' + line
+    lines = [f'## {day}', '']
+    body = [ln for ln in other if ln.strip()]
+    if body:
+        lines += body + ['']
+    titles = [t for _, t in GROUPS]
+    for key, title in GROUPS:
+        new = [md_item(it) for it in groups.get(key, [])]
+        items = new + [x for x in old.get(title, []) if x not in new]
+        if items:
+            lines += [f'### {title}', ''] + items + ['']
+    for t in order:
+        if t not in titles and old[t]:
+            lines += [f'### {t}', ''] + old[t] + ['']
+    return lines
+
+
+def update_md(path, conf, head, groups, day):
+    text = path.read_text() if path.exists() else f'# {conf["title"]}\n'
+    lines = text.splitlines()
+    mark = f'<!-- mchangelog: {head} -->'
+    mi = next((i for i, ln in enumerate(lines) if MARK.search(ln)), None)
+    if mi is not None:
+        lines[mi] = MARK.sub(mark, lines[mi])
+        at = mi + 1
+    else:
+        fence = False
+        at = len(lines)
+        for i, ln in enumerate(lines):
+            if ln.startswith('```'):
+                fence = not fence
+            if not fence and re.match(r'^## ', ln):
+                at = i
+                break
+        ins = [mark, '']
+        if at > 0 and lines[at - 1].strip():
+            ins = [''] + ins
+        lines[at:at] = ins
+        at += len(ins)
+    if count(groups):
+        # the first `## ` section after the marker: today's? merge into it
+        j = at
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and lines[j].strip() == f'## {day}':
+            k = j + 1
+            while k < len(lines) and not re.match(r'^## ', lines[k]):
+                k += 1
+            sec = render_md_section(day, groups, lines[j + 1:k])
+            lines[j:k] = sec
+        else:
+            sec = render_md_section(day, groups)
+            # one blank line between the marker and the section
+            while at < len(lines) and not lines[at].strip():
+                del lines[at]
+            lines[at:at] = [''] + sec
+    out = '\n'.join(lines).rstrip('\n') + '\n'
+    out = re.sub(r'\n{3,}', '\n\n', out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(out)
+
+
+def update_json(path, conf, head, groups, day):
+    data = json.loads(path.read_text()) if path.exists() else {'title': conf['title'], 'mchangelog': None, 'days': []}
+    if not isinstance(data, dict):
+        die(f'{path} is not a JSON object')
+    data['mchangelog'] = head
+    days = data.setdefault('days', [])
+    if count(groups):
+        if days and days[0].get('date') == day:
+            top = days[0]
+        else:
+            top = {'date': day}
+            days.insert(0, top)
+        for key, _ in GROUPS:
+            new = [{k: it[k] for k in ('text', 'pr', 'breaking', 'sha')} for it in groups.get(key, [])]
+            old = top.get(key, [])
+            top[key] = new + [o for o in old if o.get('sha') not in {n['sha'] for n in new}]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+
+
+def read_marker(path, fmt):
+    if not path.exists():
+        return None
+    if fmt == 'json':
+        try:
+            return json.loads(path.read_text()).get('mchangelog')
+        except (ValueError, AttributeError):
+            die(f'{path} is not valid JSON')
+    m = MARK.search(path.read_text())
+    return m.group(1) if m else None
+
+
+def update(d, quiet=False):
+    """Returns (status, n): status is none|nothing|updated."""
+    conf, cf = config(d)
+    if not conf:
+        print(f'mchangelog: no changelog configured for {repo_name(d)} ({cf}); nothing to do')
+        return 'none', 0
+    if conf.get('cmd'):
+        print(f'mchangelog: {repo_name(d)} keeps its changelog with its own command ({conf["cmd"]}); '
+              'publish asks orch for a changelog lane instead')
+        return 'none', 0
+    if git(d, 'status', '--porcelain', '--untracked-files=normal').stdout.strip():
+        die(f'{d} has uncommitted changes; update runs in a clean checkout')
+    top = Path(git(d, 'rev-parse', '--show-toplevel').stdout.strip())
+    path = top / conf['file']
+    head = git(d, 'rev-parse', 'HEAD').stdout.strip()
+    marker = read_marker(path, conf['format'])
+    if marker and not known(d, marker):
+        print(f'mchangelog: the marker {marker[:12]} is not a commit here; starting 30 days back')
+        marker = None
+    frm = marker if marker else start_point(d)
+    if marker and git(d, 'rev-parse', marker).stdout.strip() == head:
+        print(f'mchangelog: {conf["file"]} is up to date ({head[:12]})')
+        return 'nothing', 0
+    groups = entries(d, frm, 'HEAD')
+    day = os.environ.get('MCHANGELOG_DATE') or datetime.date.today().isoformat()
+    if conf['format'] == 'json':
+        update_json(path, conf, head, groups, day)
+    else:
+        update_md(path, conf, head, groups, day)
+    n = count(groups)
+    if n:
+        print(f'mchangelog: {conf["file"]}: {n} change(s) under {day}, marker at {head[:12]}')
+        return 'updated', n
+    print(f'mchangelog: nothing user-facing since {(frm or "the root")[:12]}; marker moved to {head[:12]}')
+    return 'nothing', 0
+
+
+# ---- publish ---------------------------------------------------------------------------------------------------
+
+def run_pinned(cmd, cwd, env=None):
+    cpus = os.environ.get('MCHANGELOG_TASKSET', '24-31')
+    if cpus and shutil.which('taskset'):
+        cmd = ['taskset', '-c', cpus, *cmd]
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env={**os.environ, **(env or {})})
+
+
+def script_present(root, ref, cmd):
+    """A `bun|npm|pnpm|yarn run <script>` command: is <script> in package.json at the landing ref? Other commands:
+    assumed present."""
+    m = re.match(r'^(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?([^\s]+)', cmd)
+    if not m:
+        return True
+    p = git(root, 'show', f'{ref}:package.json', check=False)
+    try:
+        return m.group(1) in (json.loads(p.stdout).get('scripts') or {}) if p.returncode == 0 else False
+    except ValueError:
+        return False
+
+
+def request_lane(root, conf, ref, frm, to):
+    """cmd mode (webapp, 2026-12-07): the repo drafts its own changelog with `cmd`. After a train lands,
+    a range with a feat commit asks orch for ONE changelog lane for the whole train (orch owns lane launches)."""
+    remote, branch = ref.split('/', 1)
+    name = root.name
+    git(root, 'fetch', '-q', remote, branch, check=False)
+    record = Path.home() / '.cache/orchestrate/changelog' / f'{name}.last'
+    last = record.read_text().split() if record.is_file() else []
+    to = git(root, 'rev-parse', '--verify', f'{to or ref}^{{commit}}').stdout.strip()
+    if not frm:
+        if len(last) != 2:
+            die(f'{name} drafts its changelog with a command: publish needs --from <pre-landing sha> '
+                '(mtrain passes it) the first time', 2)
+        frm = last[1]
+    frm = git(root, 'rev-parse', '--verify', f'{frm}^{{commit}}').stdout.strip()
+    if last == [frm, to] or (len(last) == 2 and last[1] == to):
+        print(f'mchangelog: changelog lane for {frm[:12]}..{to[:12]} already requested; nothing to do')
+        return 0
+    if frm == to:
+        print('mchangelog: empty range; nothing to do')
+        return 0
+    if not script_present(root, ref, conf['cmd']):
+        print(f'mchangelog: changelog command missing: skipped ({conf["cmd"]!r} is not in {ref}:package.json yet)')
+        return 0
+    subjects = [s for s in git(root, 'log', '--no-merges', '--format=%s', f'{frm}..{to}').stdout.splitlines()
+                if re.match(r'^feat(\([A-Za-z0-9._/-]+\))?!?: ', s)]
+    if not subjects:
+        print(f'mchangelog: no feat commits in {frm[:12]}..{to[:12]}; no changelog lane')
+        return 0
+    short = '; '.join(s if len(s) <= 70 else s[:67] + '...' for s in subjects[:5]) + ('; …' if len(subjects) > 5 else '')
+    text = (f'CHANGELOG-DUE {frm} {to}: {len(subjects)} feat commit(s) ({short}). Launch a docs lane '
+            f'(mjob --type docs --size 1, base {ref}) that runs \'{conf["cmd"]} --from {frm} --to {to}\', humanises '
+            'the drafts and opens a PR; it lands like any lane (the user approves).')
+    mevent = shutil.which('mevent') or str(BIN / 'mevent')
+    p = subprocess.run([mevent, 'send', name, 'merge', 'orch', 'NOTE', text], capture_output=True, text=True)
+    if p.returncode != 0:
+        die(f'mevent send failed: {p.stderr.strip()}')
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(f'{frm} {to}\n')
+    print(f'mchangelog: asked orch for a changelog lane: {frm[:12]}..{to[:12]}, {len(subjects)} feat commit(s)')
+    return 0
+
+
+def publish(d, frm=None, to=None):
+    conf, cf = config(d)
+    if not conf:
+        print(f'mchangelog: no changelog configured for {repo_name(d)} ({cf}); nothing to publish')
+        return 0
+    root = repo_root(d)
+    p = subprocess.run([str(BIN / 'mlandref'), str(root)], capture_output=True, text=True)
+    if p.returncode != 0:
+        die(f'mlandref: {p.stderr.strip()}')
+    ref = p.stdout.strip()
+    if conf.get('cmd'):
+        return request_lane(root, conf, ref, frm, to)
+    remote, branch = ref.split('/', 1)
+    if remote != 'origin':
+        print(f'mchangelog: {repo_name(d)} lands on {ref}, not origin: its lanes land through merge requests there, '
+              'never a push from here. Put the changelog update in the next MR (mchangelog update in that lane) '
+              'or tell orch.', file=sys.stderr)
+        return 3
+    tmp = Path(tempfile.mkdtemp(prefix=f'{root.name}-changelog-', dir=root.parent))
+    try:
+        for attempt in (1, 2):
+            git(root, 'fetch', '-q', 'origin', branch)
+            if attempt == 1:
+                git(root, 'worktree', 'add', '-q', '--detach', str(tmp), f'origin/{branch}')
+            else:
+                git(tmp, 'reset', '-q', '--hard', f'origin/{branch}')
+                git(tmp, 'clean', '-qfd')
+            status, n = update(tmp)
+            if status != 'updated':
+                if status == 'nothing':
+                    print('mchangelog: nothing user-facing to publish (the marker move is left for the next change)')
+                return 0
+            day = os.environ.get('MCHANGELOG_DATE') or datetime.date.today().isoformat()
+            msg = f'docs(changelog): {day} {n} change(s)'
+            if conf.get('skip-ci', 'yes').lower() in ('yes', 'true', '1'):   # default yes (2026-12-07)
+                msg += '\n\n[skip ci]'
+            git(tmp, 'add', '--', conf['file'])
+            c = run_pinned(['git', 'commit', '-q', '-m', msg], tmp)
+            if c.returncode != 0:
+                die(f'commit failed: {c.stderr.strip() or c.stdout.strip()}')
+            push = run_pinned(['git', 'push', '-q', 'origin', f'HEAD:refs/heads/{branch}'], tmp,
+                              env={'ORCHESTRATE_LAND': '1'})
+            if push.returncode == 0:
+                sha = git(tmp, 'rev-parse', 'HEAD').stdout.strip()
+                print(f'mchangelog: pushed {sha} to {ref}: {msg.splitlines()[0]}')
+                return 0
+            err = push.stderr.strip()
+            if attempt == 1 and re.search(r'non-fast-forward|fetch first|rejected', err):
+                print(f'mchangelog: {ref} moved while updating; refetching and redoing once')
+                continue
+            die(f'push to {ref} failed: {err}')
+        return 1
+    finally:
+        r = git(root, 'worktree', 'remove', '--force', str(tmp), check=False)
+        if r.returncode != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            git(root, 'worktree', 'prune', check=False)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ('-h', '--help'):
+        print(__doc__)
+        return 2
+    cmd = argv[1]
+    if cmd == 'entries':
+        if len(argv) != 5:
+            die('usage: mchangelog entries <repo-dir> <from> <to>', 2)
+        groups = entries(argv[2], argv[3], argv[4])
+        for key, title in GROUPS:
+            if groups[key]:
+                print(title)
+                for it in groups[key]:
+                    print(f'- {item_text(it)}')
+        if not count(groups):
+            print('nothing user-facing')
+        return 0
+    if cmd == 'update':
+        if len(argv) != 3:
+            die('usage: mchangelog update <repo-dir>', 2)
+        update(argv[2])
+        return 0
+    if cmd == 'publish':
+        rest, opts = argv[2:], {}
+        while len(rest) >= 2 and rest[-2] in ('--from', '--to'):
+            opts[rest[-2][2:]] = rest[-1]
+            rest = rest[:-2]
+        if len(rest) != 1:
+            die('usage: mchangelog publish <repo-dir> [--from <sha>] [--to <sha>]', 2)
+        return publish(rest[0], opts.get('from'), opts.get('to'))
+    die(f'unknown command {cmd} (entries | update | publish)', 2)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

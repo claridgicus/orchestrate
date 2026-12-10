@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""mapprovals: every approval request still waiting on the user, across repos (2026-12-02: "the only real
+reason I leave tasks for multiple hours unapproved is it didn't bubble up to the orchestrator").
+
+A request is a lane manager's APPROVE-ME on the repo's event bus. It is answered by a later QUEUED for the lane
+(the user's yes, queued by orch), an APPROVED, a DROPPED or an ANSWER to it, or replaced by the lane's next
+APPROVE-ME. Only lanes that still exist count (a lane record or a lane manager): a lane cleaned up since has
+nothing waiting.
+
+  mapprovals [repo…]                the waiting requests, oldest first: age, lane, what it asks, its report
+  mapprovals --older <min> [repo…]  only those waiting longer than <min> minutes
+  mapprovals --tsv …                age-seconds, repo, branch, text: for mwatchdog
+"""
+import glob
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+CACHE = Path.home() / '.cache/orchestrate'
+LINE = re.compile(r'(\S+) from=(\S+) to=(\S+) (\S+) ?(.*)')
+
+
+def epoch(ts):
+    try:
+        return time.mktime(time.strptime(ts[:19], '%Y-%m-%dT%H:%M:%S'))
+    except ValueError:
+        return None
+
+
+def pending(repo):
+    evs = []
+    try:
+        text = (CACHE / 'events' / f'{repo}.log').read_text(errors='replace')
+    except OSError:
+        return []
+    for line in text.splitlines():
+        m = LINE.match(line)
+        if m and epoch(m.group(1)) is not None:
+            evs.append((epoch(m.group(1)), *m.groups()[1:]))
+    open_ = {}
+    for t, fr, to, kind, body in evs:
+        if kind == 'APPROVE-ME' and fr.startswith('lead:'):
+            open_[fr[5:]] = (t, body)
+            continue
+        lane = None
+        if kind == 'QUEUED':
+            lane = body.split(' ', 1)[0]
+        elif kind in ('APPROVED', 'DROPPED', 'ANSWER') and to.startswith('lead:'):
+            lane = to[5:]
+        if lane in open_ and t >= open_[lane][0]:
+            del open_[lane]
+    alive = lambda b: (CACHE / 'lanes' / b).is_file() or (CACHE / 'leads' / b).is_file()
+    return [(t, repo, b, body) for b, (t, body) in open_.items() if alive(b)]
+
+
+def main(argv):
+    tsv = '--tsv' in argv
+    argv = [a for a in argv if a != '--tsv']
+    older = 0.0
+    if '--older' in argv:
+        i = argv.index('--older')
+        older = float(argv[i + 1]) * 60
+        del argv[i:i + 2]
+    if argv and argv[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0
+    repos = argv or sorted(Path(f).stem for f in glob.glob(str(CACHE / 'events' / '*.log')))
+    now = time.time()
+    rows = sorted((r for repo in repos for r in pending(repo) if now - r[0] >= older), key=lambda r: r[0])
+    for t, repo, branch, body in rows:
+        age = now - t
+        if tsv:
+            print(f'{int(age)}\t{repo}\t{branch}\t{body}')
+        else:
+            h = f'{age / 3600:.1f}h' if age >= 3600 else f'{age / 60:.0f}m'
+            print(f'{h:>7}  {repo}/{branch}: {body[:200]}')
+    if not rows and not tsv:
+        print('nothing waiting on the user')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

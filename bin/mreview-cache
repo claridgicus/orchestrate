@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# mreview-cache <cmd> <worktree>: the one place a lane's Codex review is looked up (2026-11-24:
+# "review in the lane before JOB READY; verdicts stick").
+#   id <wt>       the lane's review identity: the patch-id (--verbatim) of its whole diff against origin/main
+#                 (merge-base..HEAD). A rebase that leaves the diff alone, or a new commit sha for the same
+#                 change, keeps it; any change to what the lane changes moves it. An empty diff is "empty".
+#   verdict <wt>  the verdict of the cached review for THIS identity (or this exact HEAD): CLEAN, P2ONLY,
+#                 P1, ERROR, or NONE when no finished review covers it. P2ONLY writes the findings to
+#                 ~/.cache/orchestrate/followups/<branch>-<id8>.md for the orchestrator to file in Brainz.
+#   ensure <wt>   verdict; runs mreview only when that is NONE or ERROR, then answers again. A CLEAN, P2ONLY
+#                 or P1 verdict for an unchanged diff is never asked of Codex again (verdicts flipped on
+#                 unchanged code; asking again only finds new nits).
+# Stopping rule (Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P0/P1 blocks, P2 and lower ship.
+set -uo pipefail
+cmd=${1:-}; wt=${2:-}
+[ -n "$cmd" ] && [ -n "$wt" ] || { echo "usage: mreview-cache id|verdict|ensure <worktree>" >&2; exit 2; }
+here="$(dirname "$(readlink -f "$0")")"
+
+# The repo's default branch (2026-12-03: search-app, marketing-site and recommendations are on master).
+# MREVIEW_BASE (a lane's --onto, from mready) overrides it, for both the key and the review itself.
+default_base() { [ -n "${MREVIEW_BASE:-}" ] && { echo "$MREVIEW_BASE"; return; }; "$(dirname "$(readlink -f "$0")")/mlandref" "$1" 2>/dev/null || echo origin/main; }
+
+review_id() { # <wt> [base-ref]
+  local base mb
+  base=${2:-$(default_base "$1")}
+  mb=$(git -C "$1" merge-base HEAD "$base" 2>/dev/null) || { echo "mreview-cache: no merge-base with $base" >&2; return 1; }
+  local p; p=$(git -C "$1" diff --binary "$mb" HEAD | git patch-id --verbatim | awk '{print $1}') || { echo "mreview-cache: could not take the diff's patch-id" >&2; return 1; }
+  echo "${p:-empty}"
+}
+
+review_file() { local br; br=$("$(dirname "$(readlink -f "$0")")/mslug" -C "$1"); echo "$HOME/.cache/orchestrate/review-$br.md"; }
+
+# The review's answer: the text after Codex's last "codex" line, in one awk pass (no tac, no here-string, no temp
+# file: on 2026-12-04 /tmp hit ENOSPC, tac failed, the answer came out empty and a review with three [P1]s
+# classified P2ONLY). Reads the review on stdin.
+answer() {
+  LC_ALL=C awk '/^codex$/{n=0; next} {a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}'
+}
+
+# The severity of the review's answer: findings are tagged [P0]..[P3] by the prompt; an older review without
+# tags falls back to any bare P0/P1 mention. Only the final answer counts: its own VERDICT line (one in earlier tool
+# output does not carry over), and a leading [P0]/[P1] there beats VERDICT: CLEAN. Fails closed: any read or parse
+# failure, or an answer that is not one of the four, is ERROR, never P2ONLY or CLEAN. (A run that died mid-tool-call is
+# ERROR too, by mreview: it appends VERDICT: ERROR for any non-zero codex exit and publishes only finished reviews.)
+classify() { # review on stdin → CLEAN|P1|P2ONLY|ERROR
+  local v rc
+  v=$(LC_ALL=C awk '
+    /^VERDICT: [A-Z]+/ { split($0, w, " "); verdict = w[2] }
+    /^codex$/ { verdict = ""; tagged = 0; p1tag = 0; bare = 0; next }   # only the final answer counts
+    {
+      # Every space [[:space:]] matched in a UTF-8 locale counts as one here (this awk runs in C): CR, VT, FF and the
+      # whole Unicode White_Space set: U+0085, U+00A0, U+1680, U+2000-200A, U+2028/9, U+202F, U+205F, U+3000 (a
+      # superset of what glibc counts; more spaces only finds more tags). "•<en space>[P1]" is a finding.
+      gsub(/\015|\013|\014|\302[\205\240]|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200/, " ")
+      if ($0 ~ /\[P[0-3]\]/) tagged = 1
+      # A finding tag leads its line ("- [P1] …", "1. **[P1]** …"); prose like "no [P0] or [P1] problems" is not one (2026-11-25).
+      if ($0 ~ /^[ \t]*(-|\*|•|[0-9]+[.)])?[ \t]*(\*\*)?\[P[01]\]/) p1tag = 1
+      if ($0 ~ /(^|[^A-Za-z0-9_])P[01]([^A-Za-z0-9_]|$)/) bare = 1
+    }
+    END {
+      if (verdict != "CLEAN" && verdict != "FINDINGS") print "ERROR"
+      else if (verdict == "CLEAN" && !p1tag) print "CLEAN"   # a leading [P1] beats a CLEAN line
+      else if (tagged ? p1tag : bare) print "P1"
+      else print "P2ONLY"
+    }' 2>/dev/null); rc=$?
+  [ $rc = 0 ] && [[ "$v" =~ ^(CLEAN|P1|P2ONLY|ERROR)$ ]] || v=ERROR
+  echo "$v"
+}
+
+# The follow-ups file for a P2ONLY verdict, written whole or not at all (a partial one would stick: it is only
+# written when missing). A failure here is reported, never turned into a different verdict.
+write_followups() { # <out> <branch> <id> <sha>, the review on stdin
+  local out=$1 tmp
+  tmp=$(mktemp "$out.XXXXXX" 2>/dev/null) || { echo "mreview-cache: could not write follow-ups $out" >&2; return 1; }
+  if { echo "# Follow-ups from the Codex review of $2 (diff $3, $4): P2 or lower, landed per the stopping rule"; echo
+       answer | sed '/^VERDICT/,$d'; } > "$tmp" && mv -f "$tmp" "$out"; then return 0; fi
+  rm -f "$tmp"; echo "mreview-cache: could not write follow-ups $out" >&2; return 1
+}
+
+verdict() { # <wt>
+  local wt=$1 f id sha br v snap
+  f=$(review_file "$wt"); [ -f "$f" ] || { echo NONE; return; }
+  # One read of the file: the footer, the identity and the verdict all come from this snapshot, never from a file a
+  # concurrent review (another lane with this slug, another base) rewrote in between. In memory, through pipes only.
+  { snap=$(cat -- "$f"); } 2>/dev/null || { echo NONE; return; }
+  # mreview writes REVIEW-DONE last, after REVIEWED-SHA/-DIFF: a file without it at the end is a review still
+  # running, or one cut short (a full disk) between those lines, and covers nothing.
+  # The footer mreview appends after the reviewer has ended (REVIEWED-SHA, REVIEWED-DIFF, maybe a VERDICT: ERROR,
+  # REVIEW-DONE) is the only place the identity is read: the transcript above it can quote other reviews' lines.
+  local foot; foot=$(printf '%s\n' "$snap" | tail -n 4) || { echo NONE; return; }
+  printf '%s\n' "$foot" | tail -n 1 | grep -qE '^REVIEW-DONE( |$)' || { echo NONE; return; }
+  id=$(review_id "$wt") || { echo NONE; return; }; sha=$(git -C "$wt" rev-parse HEAD)
+  # Cover by identity. A review that records one covers that diff only (the same HEAD against another base is
+  # another diff); a review from before identities were recorded still covers its exact commit.
+  local r; printf '%s\n' "$foot" | grep -aq '^REVIEWED-DIFF '; r=$?
+  if [ $r = 0 ]; then printf '%s\n' "$foot" | grep -aqx "REVIEWED-DIFF $id" || { echo NONE; return; }
+  elif [ $r != 1 ]; then echo NONE; return   # a failed read is not "no identity recorded"
+  elif ! printf '%s\n' "$foot" | grep -aqx "REVIEWED-SHA $sha"; then echo NONE; return; fi
+  v=$(printf '%s\n' "$snap" | classify) || v=ERROR   # the whole pipe: a short write to the classifier is ERROR
+  if [ "$v" = P2ONLY ]; then
+    br=$("$here/mslug" -C "$wt")
+    local out="$HOME/.cache/orchestrate/followups/$br-${id:0:8}.md"
+    mkdir -p "$HOME/.cache/orchestrate/followups" && { [ -f "$out" ] || printf '%s\n' "$snap" | write_followups "$out" "$br" "$id" "$sha"; }
+  fi
+  echo "$v"
+}
+
+# Every answer is one of the known words; anything else (a crash, an empty line) is ERROR, which blocks.
+known() { local v; read -r v || v=""; [[ "$v" =~ ^(CLEAN|P1|P2ONLY|ERROR|NONE)$ ]] || v=ERROR; echo "$v"; }
+
+case "$cmd" in
+  id) review_id "$wt" "${3:-$(default_base "$wt")}" ;;
+  verdict) verdict "$wt" | known ;;
+  ensure)
+    v=$(verdict "$wt" | known)
+    if [ "$v" = NONE ] || [ "$v" = ERROR ]; then
+      # mreview from PATH (~/.local/bin, or a test's fake), else the one beside this script (a Mac lane's PATH has none).
+      rb=${MREVIEW_BIN:-$(command -v mreview || echo "$here/mreview")}
+      # MREVIEW_IF_UNCOVERED: a review that waited on the lane's lock behind another one stops if that one covered the diff.
+      MREVIEW_IF_UNCOVERED=1 "$rb" "$wt" >/dev/null 2>&1; v=$(verdict "$wt"); [ "$v" = NONE ] && v=ERROR
+    fi
+    echo "$v" | known ;;
+  file) review_file "$wt" ;;
+  *) echo "mreview-cache: unknown command $cmd" >&2; exit 2 ;;
+esac

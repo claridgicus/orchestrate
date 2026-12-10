@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""msweep: close finished lanes and clean up after gone ones (2026-12-02).
+
+The orchestrators left lanes open: mdone ran once, right after a push, and a refusal (the doer still running, a
+stray file) was never retried; a lane landed outside mtrain had no receipt, so mdone refused it for good; a
+worktree removed by hand left its record, terminal, tab and manager behind. msweep reconciles every lane record
+of a repo, every time it runs, until nothing is left to close:
+
+  gone       the worktree no longer exists: stop its doer when the turn is over, close its tab and lane manager,
+             drop the record and the ready marker, prune the parent's worktree list. The branch ref is kept.
+  landed     a landing receipt: mdone (a doer `working` only on its own watches counts as idle).
+  adopted    no receipt, no manager, not queued, clean, its own commits, and every patch on the land branch
+             (`git cherry`): `mhygiene adopt` writes the receipt, then mdone as above.
+  held       anything mdone or adopt refuses (dirty files, HEAD moved after landing, a busy doer): reported.
+  panels     every close takes its herdr panel with it (mpanel-close: the tab, not just the program), and panels
+             left by lanes closed some other way are closed: a lane manager's with no record, a replaced merge
+             orchestrator's, one in a worktree that is gone; only while nothing runs there.
+  abandoned  not landed, no manager, not queued, no ready marker, nothing for 7 days: reported to orch as
+             ABANDONED? (orch asks the user: resume, or `msweep archive <branch>`). Never removed by the sweep.
+
+Usage:
+  msweep <repo>…            sweep those repos (the merge orchestrator: after every train and on each wake-up)
+  msweep --all              every repo with a lane record (the watchdog, hourly)
+  msweep … --dry-run        say what would happen; change nothing, send nothing
+  msweep archive <branch>   the user said close an unlanded lane: commit any leftovers, push the branch to
+                            origin as archive/<branch>, verify it, then remove the lane like mdone
+
+Reports go to orch on the repo's event bus (mevent NOTE), each lane at most once a day.
+"""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = HOME / '.cache/orchestrate'
+LANES, LEADS, QUEUE, READY = CACHE / 'lanes', CACHE / 'leads', CACHE / 'merge-queue', CACHE / 'ready'
+STATE = CACHE / 'sweep'
+CONF = HOME / '.config/orchestrate'
+HERE = Path(__file__).resolve().parent
+ABANDON_DAYS = float(os.environ.get('MSWEEP_ABANDON_DAYS', '7'))
+MIN_AGE_DAYS = float(os.environ.get('MSWEEP_MIN_AGE_DAYS', '1'))   # never adopt a lane younger than this
+REPORT_EVERY = 24 * 3600
+LEAD_QUIET_H = float(os.environ.get('MSWEEP_LEAD_QUIET_H', '6'))   # a manager heard on the bus lately is kept
+
+
+LANE_TYPES = ('feat', 'fix', 'docs', 'chore', 'refactor', 'test', 'ci', 'perf', 'build', 'style', 'revert')
+
+
+def lane_slug(branch):
+    """The lane key for a git branch (mslug): <type>/<slug> → <slug>; any other slash flattened."""
+    head, _, rest = branch.partition('/')
+    if rest and head in LANE_TYPES:
+        branch = rest
+    return branch.replace('/', '-')
+
+
+def run(*cmd, env=None, timeout=300):
+    try:
+        p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout,
+                           env={**os.environ, **(env or {})})
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, '', str(e)
+
+
+def git(path, *args):
+    rc, out, _ = run('git', '-C', path, *args)
+    return out if rc == 0 else None
+
+
+def last_line(text):
+    lines = [l for l in text.splitlines() if l.strip()]
+    return lines[-1] if lines else ''
+
+
+class Lane:
+    def __init__(self, f):
+        self.branch = f.name
+        self.file = f
+        parts = f.read_text().split()
+        self.term, self.tab, self.path = (parts + ['-', '-', ''])[:3]
+        self.machine = parts[4] if len(parts) > 4 else ''
+        self.wt = Path(self.path)
+        base = self.wt.name
+        if base.endswith('-' + self.branch):
+            self.repo = base[:-len(self.branch) - 1]
+        else:
+            c = git(self.wt, 'rev-parse', '--path-format=absolute', '--git-common-dir') if self.wt.is_dir() else None
+            self.repo = (Path(c).parent.name if c and c.endswith('/.git') else Path(c).stem) if c else base
+        self.parent = self.wt.parent / self.repo
+        self.age_days = (time.time() - f.stat().st_mtime) / 86400
+
+
+def agents():
+    rc, out, _ = run('mpane', 'agents', timeout=60)
+    if rc:
+        return None
+    rows = {}
+    for line in out.splitlines():
+        f = line.split('\t', 2)
+        if len(f) == 3:
+            rows[f[0]] = (f[1], f[2])
+    return rows
+
+
+def turn_over(term):
+    return run('mpane', 'ready', term, timeout=60)[0] == 0
+
+
+def land_target(parent, repo):
+    f = CONF / repo / 'land-branch'
+    if f.is_file() and f.read_text().strip():
+        return 'origin/' + f.read_text().split()[0]
+    r = subprocess.run([str(HERE / 'mlandref'), str(parent)], capture_output=True, text=True)   # the landing ref
+    return (r.stdout.strip() if r.returncode == 0 else '') or 'origin/main'
+
+
+def receipt_exists(wt, branch):
+    c = git(wt, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    if not c:
+        return False
+    key = hashlib.sha256(branch.encode()).hexdigest()
+    return (Path(c) / 'orchestrate' / 'landings' / f'{key}.json').is_file()
+
+
+def own_commits(wt, branch):
+    """Did anyone commit on this branch (not just create it, rebase or pull it)? None when its reflog is gone."""
+    subjects = git(wt, 'log', '-g', '--format=%gs', f'refs/heads/{branch}')
+    if subjects is None or not subjects.strip():
+        return None
+    return any(re.match(r'(commit|cherry-pick|merge|am)\b', s) for s in subjects.splitlines())
+
+
+def bus_active(repo, name, window):
+    """Anything to or from <name> on the repo's event bus within <window> seconds."""
+    log = CACHE / 'events' / f'{repo}.log'
+    try:
+        lines = log.read_text(errors='replace').splitlines()[-4000:]
+    except OSError:
+        return False
+    cutoff = time.time() - window
+    for line in reversed(lines):
+        try:
+            when = time.mktime(time.strptime(line[:19], '%Y-%m-%dT%H:%M:%S'))
+        except ValueError:
+            continue
+        if when < cutoff:
+            return False
+        if f'from={name} ' in line or f'to={name} ' in line:
+            return True
+    return False
+
+
+def lead_alive(branch, rows):
+    f = LEADS / branch
+    if not f.is_file():
+        return False
+    parts = f.read_text().split()
+    return bool(parts) and rows is not None and parts[0] in rows
+
+
+class Sweep:
+    def __init__(self, dry):
+        self.dry = dry
+        self.notes = {}      # repo -> [(key, line)]
+        self.fetched = set()
+
+    def say(self, verb, lane, why=''):
+        print(f'{verb:9} {lane.repo}/{lane.branch}' + (f': {why}' if why else ''))
+
+    def note(self, lane, key, line):
+        self.notes.setdefault(lane.repo, []).append((f'{lane.branch}:{key}', line))
+
+    def act(self, *cmd, env=None):
+        if self.dry:
+            return 0, '', ''
+        return run(*cmd, env=env)
+
+    def close_terminal_and_tab(self, lane, rows):
+        """For a lane whose worktree is gone. False: its doer is mid-turn or blocked; keep the record and retry."""
+        if rows is None:
+            return False
+        if lane.term in rows:
+            state = rows[lane.term][0]
+            if not (state in ('idle', 'done') or (state == 'working' and turn_over(lane.term))):
+                self.say('held', lane, f'worktree gone, but its doer {lane.term} is {state}')
+                self.note(lane, 'gone-busy', f'{lane.branch}: worktree gone but doer {lane.term} is {state}; '
+                          f'msweep closes it once its turn is over')
+                return False
+        self.close_panel(lane.term, lane.tab)
+        return True
+
+    def close_panel(self, term, tab='-'):
+        """Close a herdr panel for good through mpanel-close (the tab, not just the program; keep would leave a
+        shell behind). True when it is gone."""
+        rc, out, err = self.act(HERE / 'mpanel-close', term, tab or '-')
+        if rc:
+            print(f'warning   panel {term} still open: {last_line(err)}', file=sys.stderr)
+        return rc == 0
+
+    def gone(self, lane, rows):
+        if not self.close_terminal_and_tab(lane, rows):
+            return
+        # its lane manager goes with the record, via stale_leads, once it is quiet (it may still be waiting for LIVE)
+        if (QUEUE / lane.repo / lane.branch).exists():
+            self.note(lane, 'gone-queued', f'{lane.branch}: queued for merge but its worktree is gone; '
+                      f'the merge orchestrator should drop it (mqueue rm)')
+        if not self.dry:
+            lane.file.unlink(missing_ok=True)
+            (READY / lane.branch).unlink(missing_ok=True)
+            if lane.parent.is_dir():
+                run('git', '-C', lane.parent, 'worktree', 'prune')
+        self.say('would' if self.dry else 'closed', lane, 'worktree was already gone (record, terminal, tab and manager cleaned up)')
+
+    def mdone(self, lane, why):
+        if self.dry:
+            self.say('would', lane, f'{why} → mdone')
+            return
+        rc, out, err = run(HERE / 'mdone', lane.branch, env={'MHYGIENE_TURN_OVER_OK': '1'})
+        if rc == 0 and 'cleaned' in out:
+            self.say('closed', lane, why)
+        else:
+            reason = last_line(err) or last_line(out) or f'mdone exited {rc}'
+            reason = reason.replace('mhygiene BLOCKED: ', '')
+            self.say('held', lane, f'{why}, but mdone refused: {reason}')
+            self.note(lane, 'held', f'{lane.branch}: landed but not closed: {reason}')
+
+    def fetch(self, lane):
+        if lane.parent not in self.fetched:
+            self.fetched.add(lane.parent)
+            run('git', '-C', lane.parent, 'fetch', '-q', land_target(lane.parent, lane.repo).split('/', 1)[0], timeout=120)
+
+    def present(self, lane, rows):
+        branch = git(lane.wt, 'symbolic-ref', '--short', '-q', 'HEAD')
+        if branch is None:
+            self.say('held', lane, 'detached HEAD or not a git worktree')
+            return
+        if receipt_exists(lane.wt, branch):
+            self.mdone(lane, 'landed (receipt)')
+            return
+        queued = (QUEUE / lane.repo / lane.branch).exists()
+        if lead_alive(lane.branch, rows) or queued:
+            return                                   # in flight: its manager or the merge queue owns it
+        self.fetch(lane)
+        target = land_target(lane.parent, lane.repo)
+        cherry = git(lane.wt, 'cherry', target, 'HEAD')
+        if cherry is None:
+            self.say('held', lane, f'cannot compare with {target}')
+            return
+        # GitHub flow: a lane squash-merged through its PR has no patch-equal commit on main; the merged PR is the proof.
+        rc, merge_oid, _ = run(HERE / 'mgitflow', 'merged', lane.wt, timeout=120)
+        if rc == 0 and merge_oid and not (git(lane.wt, 'status', '--porcelain', '--untracked-files=all') or ''):
+            if self.dry:
+                self.say('would', lane, f'its PR is merged ({merge_oid[:12]}) → receipt + mdone')
+                return
+            rc2, _, err2 = run(HERE / 'mhygiene', 'record', lane.wt, '--source', 'HEAD', '--landed', merge_oid, '--target', target)
+            if rc2 == 0:
+                self.mdone(lane, f'its PR merged as {merge_oid[:12]}')
+            else:
+                self.say('held', lane, f'PR merged but no receipt: {last_line(err2).replace("mhygiene BLOCKED: ", "")}')
+            return
+        unlanded = sum(1 for l in cherry.splitlines() if l.startswith('+'))
+        dirty = git(lane.wt, 'status', '--porcelain', '--untracked-files=all') or ''
+        own = own_commits(lane.wt, branch)
+        if unlanded == 0 and own and lane.age_days >= MIN_AGE_DAYS:
+            if dirty:
+                files = [l[3:] for l in dirty.splitlines()][:5]
+                self.say('held', lane, f'landed, but has uncommitted files: {", ".join(files)}')
+                self.note(lane, 'dirty', f'{lane.branch}: landed on {target} but has uncommitted files '
+                          f'({", ".join(files)}); look, then commit/discard so msweep can close it')
+                return
+            if self.dry:
+                self.say('would', lane, f'every patch on {target}, no receipt → adopt + mdone')
+                return
+            rc, out, err = run(HERE / 'mhygiene', 'adopt', lane.wt, '--target', target)
+            if rc:
+                self.say('held', lane, f'adopt refused: {last_line(err).replace("mhygiene BLOCKED: ", "")}')
+                return
+            self.mdone(lane, f'landed outside the train (every patch on {target})')
+            return
+        # Not landed (or nothing ever committed): only a report, and only once it has sat idle for a week.
+        stamp = git(lane.wt, 'log', '-1', '--format=%ct', 'HEAD') if own else None
+        idle_days = min(lane.age_days, (time.time() - int(stamp)) / 86400) if stamp else lane.age_days
+        if idle_days < ABANDON_DAYS or (READY / lane.branch).exists():
+            return
+        if rows is not None and lane.term in rows and rows[lane.term][0] in ('working', 'blocked') \
+                and not turn_over(lane.term):
+            return                                   # someone is still at it
+        what = (f'{unlanded} unlanded commit(s)' if own else 'no commits of its own') + \
+            (f', {len(dirty.splitlines())} uncommitted file(s)' if dirty else '')
+        self.say('abandoned', lane, f'{what}, idle {idle_days:.0f}d')
+        self.note(lane, 'abandoned', f'ABANDONED? {lane.branch} ({what}, idle {idle_days:.0f} days, no manager, '
+                  f'not queued): ask the user to resume it or close it with `msweep archive {lane.branch}`')
+
+    def lane(self, lane, rows):
+        if lane.machine:
+            return                                   # a Mac lane: mlanehome + mdone handle it
+        if not lane.wt.is_dir():
+            self.gone(lane, rows)
+        else:
+            self.present(lane, rows)
+
+    def stale_leads(self, repos, rows):
+        """A lane manager whose lane record is gone has nothing left to manage, once it is quiet: mdone runs right
+        after the push, while the manager still waits for LIVE, so one heard on the bus lately is left alone."""
+        if not LEADS.is_dir() or rows is None:
+            return
+        for f in LEADS.iterdir():
+            if not f.is_file() or (LANES / f.name).exists():
+                continue
+            parts = f.read_text().split()
+            if len(parts) < 3 or (repos is not None and parts[2] not in repos):
+                continue
+            term, repo = parts[0], parts[2]
+            if term in rows and not (rows[term][0] in ('idle', 'done') or turn_over(term)):
+                continue                                 # mid-turn or blocked: not now
+            if bus_active(repo, f'lead:{f.name}', LEAD_QUIET_H * 3600):
+                continue                                 # still reporting (e.g. waiting for LIVE)
+            print(f'{"would" if self.dry else "closed":9} {repo}/{f.name}: lane manager of a lane that no longer exists')
+            self.act(HERE / 'mlead', 'close', f.name)
+
+    def orphan_panels(self, repos, rows):
+        """Panels left open by lanes closed some other way (2026-12-03): a lane manager's panel with no lane
+        or manager record, a replaced merge orchestrator's panel, a lane panel whose worktree is gone. Closed only
+        when nothing runs there: a bare shell (its Claude exited) or a Claude idle/done."""
+        rc, out, _ = run('hc', 'ls', '--json', timeout=60)
+        if rc or rows is None:
+            return
+        try:
+            terms = json.loads(out).get('terminals', [])
+        except ValueError:
+            return
+        code, leads, merge = HOME / 'code', CACHE / 'leads', CACHE / 'merge'
+        for t in terms:
+            addr, cwd = t.get('address', ''), Path(t.get('cwd') or '/')
+            if t.get('state') != 'live' or '/' in addr:
+                continue                                     # finished, or on another machine
+            quiet = t.get('agent') in ('zsh', 'bash', 'sh', 'fish') or \
+                (t.get('agent') == 'claude-code' and t.get('status') in ('idle', 'done'))
+            why = repo = None
+            if cwd.parent.parent == leads:                   # ~/.cache/orchestrate/leads/<repo>/<branch>
+                repo, b = cwd.parent.name, cwd.name
+                if not (LEADS / b).exists() and not (LANES / b).exists():
+                    why = f'lane manager of {b}, whose lane is closed'
+            elif cwd.parent == merge:                        # ~/.cache/orchestrate/merge/<repo>
+                repo = cwd.name
+                reg = merge / repo / 'terminal'
+                cur = reg.read_text().split()[0] if reg.is_file() and reg.read_text().split() else ''
+                if cur and cur != addr:
+                    why = f'replaced merge orchestrator panel (the current one is {cur})'
+            elif cwd.parent == code and not cwd.exists():    # a lane worktree that is gone
+                names = [d.name for d in code.iterdir() if d.is_dir() and cwd.name.startswith(d.name + '-')]
+                repo = max(names, key=len) if names else cwd.name.split('-', 1)[0]
+                if not any(f.is_file() and f' {cwd} ' in f.read_text() for f in LANES.iterdir()):
+                    why = f'lane panel whose worktree {cwd.name} is gone'
+            if not why or not quiet or (repos is not None and repo not in repos):
+                continue
+            print(f'{"would" if self.dry else "closed":9} panel {addr} ({t.get("where", "")}): {why}')
+            self.close_panel(addr)
+
+    def report(self):
+        if self.dry:
+            return
+        STATE.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        for repo, items in self.notes.items():
+            sf = STATE / f'{repo}.json'
+            try:
+                seen = json.loads(sf.read_text())
+            except (OSError, ValueError):
+                seen = {}
+            fresh = [(k, line) for k, line in items if now - seen.get(k, 0) > REPORT_EVERY]
+            if not fresh:
+                continue
+            text = 'msweep: lanes that need a decision or a look: ' + ' | '.join(line for _, line in fresh)
+            if run(HERE / 'mevent', 'send', repo, 'msweep', 'orch', 'NOTE', text)[0] == 0:
+                for k, _ in fresh:
+                    seen[k] = now
+                sf.write_text(json.dumps(seen))
+
+
+def remote_branch_exists(wt, gitbranch):
+    rc, out, _ = run('git', '-C', wt, 'ls-remote', '--heads', 'origin', gitbranch, timeout=60)
+    return rc == 0 and bool(out.strip())
+
+
+def archive(branch):
+    f = LANES / branch
+    if not f.is_file():
+        sys.exit(f'msweep: no lane record for {branch}')
+    lane = Lane(f)
+    if lane.machine:
+        sys.exit('msweep: a Mac lane: bring it home (mlanehome) first')
+    if (QUEUE / lane.repo / branch).exists():
+        sys.exit(f'msweep: {branch} is in the merge queue; the merge orchestrator drops it first')
+    rows = agents()
+    if rows is None:
+        sys.exit('msweep: cannot see the panes (mpane agents); nothing done')
+    if lane.wt.is_dir():
+        if lane.term in rows:
+            state = rows[lane.term][0]
+            if not (state in ('idle', 'done') or (state == 'working' and turn_over(lane.term))):
+                sys.exit(f'msweep: the doer {lane.term} is {state}; stop it first')
+        gitbranch = git(lane.wt, 'symbolic-ref', '--short', '-q', 'HEAD') or ''
+        if lane_slug(gitbranch) != branch:
+            sys.exit(f'msweep: {lane.wt} is not on {branch}')
+        if git(lane.wt, 'status', '--porcelain', '--untracked-files=all'):
+            for cmd in (['add', '-A'], ['commit', '-q', '--no-verify', '-m', f'archive: uncommitted work when {branch} was closed']):
+                rc, _, err = run('git', '-C', lane.wt, *cmd)
+                if rc:
+                    sys.exit(f'msweep: could not commit the leftovers: {err}')
+        head = git(lane.wt, 'rev-parse', 'HEAD')
+        ref = f'refs/heads/archive/{branch}'
+        rc, _, err = run('git', '-C', lane.wt, 'push', '-q', 'origin', f'HEAD:{ref}', timeout=180)
+        remote = git(lane.wt, 'ls-remote', 'origin', ref)
+        if rc or not remote or remote.split()[0] != head:
+            sys.exit(f'msweep: archive push not verified; lane kept: {err}')
+        print(f'archived  {lane.repo}/{branch} → origin archive/{branch} ({head[:12]})')
+        rc, _, err = run('git', '-C', lane.wt, 'worktree', 'remove', lane.wt)
+        if rc:
+            sys.exit(f'msweep: archived, but the worktree was not removed: {err}')
+        run('git', '-C', lane.parent, 'update-ref', '-d', f'refs/heads/{gitbranch}', head)
+        if remote_branch_exists(lane.parent, gitbranch):
+            # its own pushed branch (GitHub flow) is now archive/<slug> on origin: the working branch goes
+            run('git', '-C', lane.parent, 'push', '-q', 'origin', f':refs/heads/{gitbranch}')
+    Sweep(False).gone(lane, rows)
+
+
+def main(argv):
+    dry = '--dry-run' in argv
+    args = [a for a in argv if a != '--dry-run']
+    if not args or args[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0 if args else 2
+    if args[0] == 'archive':
+        if len(args) != 2:
+            print('usage: msweep archive <branch>', file=sys.stderr)
+            return 2
+        archive(args[1])
+        return 0
+    repos = None if args == ['--all'] else set(args)
+    lanes = [Lane(f) for f in sorted(LANES.iterdir()) if f.is_file()] if LANES.is_dir() else []
+    lanes = [l for l in lanes if repos is None or l.repo in repos]
+    rows = agents()
+    if rows is None:
+        print('msweep: cannot see the panes (mpane agents); only reporting', file=sys.stderr)
+    sweep = Sweep(dry)
+    for lane in lanes:
+        try:
+            sweep.lane(lane, rows)
+        except Exception as e:                       # one odd lane must not stop the sweep
+            print(f'error     {lane.repo}/{lane.branch}: {e}', file=sys.stderr)
+    sweep.stale_leads(repos, rows)
+    sweep.orphan_panels(repos, rows)
+    sweep.report()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,1006 @@
+#!/usr/bin/env bash
+# mremote -- <cmd…>   run a heavy, read-only check (tests, typecheck, lint, coverage) for the current
+# atlas worktree on an EC2 instance in the TEST AWS account, so heavy jobs leave the user's machine
+# (2026-11-07: "my computer can't be the limiting factor").
+#
+# - A warm POOL (2026-11-07): up to MREMOTE_POOL_SIZE on-demand instances (40 GB) that STOP,
+#   never terminate, when idle: a stopped instance keeps its disk (toolchain, node_modules, docker
+#   images and caches) for only the EBS cost, and restarts in ~30 s. A lane claims a stopped pool
+#   instance; when every pool instance is busy, an overflow spot instance (terminates) is launched.
+# - Every boot (systemd unit): shutdown -h +MREMOTE_HARD_MIN as a hard cap; an idle watchdog prunes old
+#   docker data and shuts down after MREMOTE_IDLE_MIN idle minutes (pool: stop; overflow: terminate).
+# - Code: two synthetic commits (origin/main's tree, then HEAD's tree), so `git diff origin/main...HEAD`
+#   works with no history to ship, plus the uncommitted diff and untracked files as an overlay.
+# - Runs via SSM (no inbound ports), returns the command's exit code, prints stdout/stderr after.
+# - Any repo (2026-12-03: every lane's verification leaves this machine): the base is the repo's default branch,
+#   the install follows its lockfiles (bun/npm/pnpm/yarn, rustup for Cargo; ~/.config/orchestrate/<repo>/remote-install
+#   overrides), and a ready-check script outside the worktree (mready's) is shipped with its paths rewritten and its
+#   logs brought back. A script that uses other paths of this machine runs locally (75).
+# - MREMOTE_GPU=1: a GPU instance with Chrome on the GPU (BROWSER_PATH=/usr/local/bin/chrome-gpu), for WebGL captures.
+# - MREMOTE_PULL="<path>…" (build outputs: dist/, build/, target/release/<bin>, a capture's output dir): space-separated
+#   paths RELATIVE TO THE WORKTREE ROOT (not the cwd; no globs, no absolute or ../ paths, exit 2 otherwise) are brought
+#   back after the command, whatever its exit code. Each path that came back REPLACES the local one (a stale dist/ is not
+#   merged into); a path the command did not make is left alone locally. Refused, with a message, when they total over
+#   MREMOTE_PULL_MAX_MB (default 500) on the instance.
+# - Pool reuse (2026-12-06: builds leave this machine by default, faster should be cheaper): a lane takes its own
+#   instance first, then a stopped pool instance (preferring the one that last held this lane's code, then unassigned or
+#   orphaned ones, then one its lane has not used for MREMOTE_RECLAIM_MIN, default 20, minutes — the Used tag), then
+#   launches. An instance keeps several lanes' /work/<lane> (warm node_modules, target/), evicting the least recently used
+#   only while free disk is under MREMOTE_WORK_FREE_GB (default 10). Pool instances get MREMOTE_POOL_DISK_GB (80) for that.
+# - Incremental shipping: the head each lane last shipped to its instance is kept (refs/mremote/<lane>/shipped and
+#   ~/.cache/orchestrate/remote/<lane>.shipped); the next run to that instance ships only a thin bundle (<prev>..<new>),
+#   or nothing when the head is unchanged. An instance that no longer has <prev> says so and the full bundle follows.
+#   The checkout is verified to be exactly the revision's tree (MREMOTE_REV or HEAD) before anything runs.
+# - MREMOTE_AMI (mremote-bake): booted when it is available (describe-images), else stock AL2023 (which installs gcc/make).
+# - No local fallback for capacity (2026-12-06: "use on demand"): when the pool and spot cannot give an instance,
+#   or the instance dies under the run, an on-demand instance (terminates when idle; MREMOTE_ALT_TYPES when TYPE has no
+#   capacity) runs it, once. At MREMOTE_MAX_INSTANCES (the hard cap) it waits up to MREMOTE_CAP_WAIT_MIN (20) for room.
+# - Exit 75 = run it locally: AWS itself unusable (stderr "mremote: AWS unavailable: <reason>"), or a command this cannot
+#   ship (a script using this machine's paths, history with merges).
+#   mremote --gc   tidy stale/orphaned instances.   mremote --release   give back this worktree's.
+# - MREMOTE_FLEET=us (2026-11-26, Brainz decision-ci-runs-on-spot-in-a-us-region-…): the CI gate fleet in the
+#   test account's us-west-2 instead — 16 vCPU Graviton spot (on-demand fallback), the warm pool, the budget's hard
+#   stop and an idempotent launch, all in atlas's infra/alchemy/ops/ci-gate.ts (MREMOTE_GATE_CLI), which this asks
+#   for an instance (acquire/release) and for its sizes (env). Built by atlas's ci stage (bun run ci:deploy).
+# - ATLAS_DEPLOYED_SHA (2026-12-01, migration-rollout-safety Q5/Q2 option 1): the merge gate's N-1 step
+#   (scripts/migration-n1.ts) needs the releases production may run, which it reads from GitHub — and the instance has
+#   no token, nor those commits. A gate run (MREMOTE_HISTORY=1) of a revision that has the N-1 step resolves them here
+#   (mdeployed-sha: the revision's own reader) unless the caller already did (mtrain exports it); each commit's objects
+#   are shipped beside the bundle (grafted shallow on the instance, so its real id resolves) and the variable is
+#   exported into the remote command. A revision with the step whose releases cannot be resolved or shipped exits 1.
+# - Variants (2026-12-09, the mremote variants plan: "you pick, rush this change out"): MREMOTE_VARIANT=light
+#   (default; c7i.2xlarge, warm pool 12, max 24, 40 GB) | heavy (c7i.4xlarge, 3/8, 80 GB) | docker (m7i.2xlarge, 1/4,
+#   100 GB, x86_64 only, its docker images and volumes are never pruned when idle), MREMOTE_ARCH=x86_64 (default) |
+#   arm64 (c8g.2xlarge / c8g.4xlarge, stock arm64 AL2023 or MREMOTE_AMI_ARM64). Each overridable in mremote.env:
+#   MREMOTE_<LIGHT|HEAVY|DOCKER>_{TYPE,TYPE_ARM64,POOL,MAX,DISK_GB,ALT_TYPES,ALT_TYPES_ARM64,FALLBACK_POOL}.
+#   Every instance is persistent spot that STOPS (on interruption, and when idle for MREMOTE_IDLE_MIN, default 3) and
+#   is started again on the next use: this lane's own (per variant/arch), then an idle stopped one of the variant/arch,
+#   then a new persistent spot one (up to the variant's max), then on-demand (Fallback=ondemand: a stopped one, then a
+#   new one, at most MREMOTE_ONDEMAND_MAX=8 running fleet-wide) when spot has no capacity. Tags: Purpose=orchestrate-heavy,
+#   Variant, Arch (Variant=legacy: the pre-variant pool, never picked; --gc retires stopped ones beyond each warm pool
+#   after MREMOTE_EXTRA_STOPPED_H=24 h, cancelling a spot instance's request first). MREMOTE_MAX_INSTANCES, when set,
+#   caps running instances overall. Every run ends with one stderr line (mrun's decision log reads it):
+#   "mremote: usage peak-mem <GB>/<GB> cpu-p95 <n>% variant <v> arch <a> type <t>", sampled on the instance every 5 s.
+#   MREMOTE_VARIANTS=0 is the rollback: the single c7i.4xlarge pool as before.
+set -uo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+FLEET=${MREMOTE_FLEET:-}
+if [ "$FLEET" = us ]; then
+  GATE_CLI=${MREMOTE_GATE_CLI:-$HOME/code/atlas/infra/alchemy/ops/ci-gate.ts}
+  [ -f "$GATE_CLI" ] || { echo "mremote: no $GATE_CLI (the gate fleet's launch path)" >&2; exit 75; }
+  gate() { AWS_PROFILE=test bun "$GATE_CLI" "$@"; }
+  gate_env=$(gate env) || { echo "mremote: $GATE_CLI env failed" >&2; exit 75; }
+  eval "$gate_env"
+  P=(--profile test --region "$MREMOTE_REGION")
+else
+  conf="$HOME/.config/orchestrate/mremote.env"
+  [ -f "$conf" ] || { echo "mremote: run mremote-setup first" >&2; exit 75; }
+  # shellcheck disable=SC1090
+  source "$conf"
+  P=(--profile test --region us-east-1)
+fi
+TYPE=${MREMOTE_TYPE:-c7i.4xlarge}
+MAX=${MREMOTE_MAX_INSTANCES:-8}
+POOL=${MREMOTE_POOL_SIZE:-8}
+DISK=${MREMOTE_DISK_GB:-80}             # overflow (terminates when idle); 80 since 2026-12-07: a headless cargo test filled 40
+POOL_DISK=${MREMOTE_POOL_DISK_GB:-80}   # pool: several lanes' /work dirs stay warm on it (2026-12-06; ~$4/month each)
+HARD=${MREMOTE_HARD_MIN:-60}   # 2026-11-07: 1-hour hard cap unless a job is expected to run longer
+IDLE=${MREMOTE_IDLE_MIN:-5}
+JOBTO=${MREMOTE_JOB_TIMEOUT:-3600}
+RECLAIM=${MREMOTE_RECLAIM_MIN:-20}
+WORK_FREE=${MREMOTE_WORK_FREE_GB:-10}
+PULL_MAX=${MREMOTE_PULL_MAX_MB:-500}
+CAP_WAIT=${MREMOTE_CAP_WAIT_MIN:-20}
+ALT_TYPES=${MREMOTE_ALT_TYPES:-c6i.4xlarge m7i.4xlarge c6a.4xlarge}
+BUN_V=$(bun --version 2>/dev/null || echo 1.3.9)   # this machine's Bun: what the lanes run locally (only a fallback; see bunv)
+NODE_V=$(node --version 2>/dev/null || echo v24.19.0)
+AMI="resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+# MREMOTE_GPU=1 (2026-12-03: browser checks and viz-app's WebGL captures leave this machine): a GPU instance
+# (g4dn.xlarge, NVIDIA T4; the NVIDIA-driver AL2023 image) with Chrome, whose WebGL renders on the GPU through
+# /usr/local/bin/chrome-gpu (ANGLE on EGL; swiftshader flags dropped) and BROWSER_PATH points there. Its own pool
+# (Purpose tag orchestrate-heavy-gpu, MREMOTE_GPU_POOL on-demand that stop when idle, spot overflow to MREMOTE_GPU_MAX).
+GPU=${MREMOTE_GPU:-0}
+PURPOSE=orchestrate-heavy; sfx=""
+if [ "$GPU" = 1 ]; then
+  TYPE=${MREMOTE_GPU_TYPE:-g4dn.xlarge}; MAX=${MREMOTE_GPU_MAX:-6}; POOL=${MREMOTE_GPU_POOL:-2}; DISK=${MREMOTE_GPU_DISK_GB:-100}
+  POOL_DISK=$DISK; ALT_TYPES=${MREMOTE_GPU_ALT_TYPES:-g5.xlarge}
+  AMI="resolve:ssm:/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-amazon-linux-2023/latest/ami-id"
+  PURPOSE=orchestrate-heavy-gpu; sfx=.gpu
+fi
+lsfx=$sfx; rsfx=""   # the machine-wide claim lock: one for the GPU pool, one for every other variant
+log() { echo "mremote: $*" >&2; }
+# vconf <variant> <arch>: TYPE ALT_TYPES POOL (warm, kept stopped) VMAX DISK FBPOOL (stopped on-demand fallbacks kept)
+# for it; mremote.env overrides each. 2: no such variant or arch; 3: the docker variant on arm64.
+vconf() {
+  local v=$1 a=$2 t p m d alt fb=0 V s=""
+  case "$v/$a" in
+    light/x86_64)  t=c7i.2xlarge p=12 m=24 d=40 alt="c6i.2xlarge m7i.2xlarge c6a.2xlarge" ;;
+    light/arm64)   t=c8g.2xlarge p=0 m=24 d=40 alt="c7g.2xlarge m8g.2xlarge" ;;
+    heavy/x86_64)  t=c7i.4xlarge p=3 m=8 d=80 alt="c6i.4xlarge m7i.4xlarge c6a.4xlarge" fb=2 ;;
+    heavy/arm64)   t=c8g.4xlarge p=0 m=8 d=80 alt="c7g.4xlarge m8g.4xlarge" ;;
+    docker/x86_64) t=m7i.2xlarge p=1 m=4 d=100 alt="m6i.2xlarge m6a.2xlarge" ;;
+    docker/arm64)  return 3 ;;
+    *) return 2 ;;
+  esac
+  V=${v^^}; [ "$a" = arm64 ] && s=_ARM64
+  eval "TYPE=\${MREMOTE_${V}_TYPE$s:-\$t} ALT_TYPES=\${MREMOTE_${V}_ALT_TYPES$s-\$alt} POOL=\${MREMOTE_${V}_POOL$s:-\$p}"   # arm64 pools 0 until a repo passes its arm pilot
+  eval "VMAX=\${MREMOTE_${V}_MAX:-\$m} DISK=\${MREMOTE_${V}_DISK_GB:-\$d} FBPOOL=\${MREMOTE_${V}_FALLBACK_POOL:-\$fb}"
+}
+VARIANT=""; ARCH=x86_64; PRUNE=1
+if [ "$GPU" != 1 ] && [ "$FLEET" != us ] && [ "${MREMOTE_VARIANTS:-1}" != 0 ]; then
+  VARIANT=${MREMOTE_VARIANT:-light}
+  case "${MREMOTE_ARCH:-x86_64}" in x86_64|amd64) ARCH=x86_64 ;; arm64|aarch64) ARCH=arm64 ;;
+    *) echo "mremote: MREMOTE_ARCH must be x86_64 or arm64 (not ${MREMOTE_ARCH})" >&2; exit 2 ;; esac
+  vconf "$VARIANT" "$ARCH"; case $? in
+    2) echo "mremote: MREMOTE_VARIANT must be light, heavy or docker (not $VARIANT)" >&2; exit 2 ;;
+    3) echo "mremote: the docker variant is x86_64 only (amd64-only images): run it with MREMOTE_ARCH=x86_64" >&2; exit 2 ;; esac
+  MAX=${MREMOTE_MAX_INSTANCES:-0}        # an overall ceiling on running instances, when set
+  ODMAX=${MREMOTE_ONDEMAND_MAX:-8}       # on-demand instances running at once, fleet-wide
+  # Beyond the warm pool, a stopped instance goes after MREMOTE_EXTRA_STOPPED_MIN (60) (2026-12-10: overflow kept for 24 h,
+  # never collected, piled up 2.8 TB of EBS, ~$270/mo); MREMOTE_EXTRA_STOPPED_H still honoured if set.
+  if [ -n "${MREMOTE_EXTRA_STOPPED_H:-}" ]; then EXTRA_S=$(( MREMOTE_EXTRA_STOPPED_H * 3600 ))
+  else EXTRA_S=$(( ${MREMOTE_EXTRA_STOPPED_MIN:-60} * 60 )); fi
+  IDLE=${MREMOTE_IDLE_MIN:-3}
+  POOL_DISK=$DISK; [ "$VARIANT" = docker ] && PRUNE=0   # docker keeps its images and volumes warm
+  [ "$ARCH" = arm64 ] && AMI="resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+  sfx=".$VARIANT-$ARCH"; rsfx=$sfx   # lane affinity (its .id, .shipped, shipped ref) per variant/arch
+fi
+state="$HOME/.cache/orchestrate/remote"; mkdir -p "$state"
+# A lane's folder still exists: ~/code/<lane>, or an msecscan scan tree (~/.cache/orchestrate/secscan/<repo>/<lane>).
+lane_alive() { local r; for r in $("$(dirname "$(readlink -f "$0")")/mlanedir" --all); do [ -d "$r/$1" ] && return 0; done
+  compgen -G "$HOME/.cache/orchestrate/secscan/*/$1" >/dev/null; }
+
+# All tagged instances: id, state, pool(0/1), lane, launch time, last used (epoch s; None before 2026-12-06),
+# variant (None before 2026-12-09; legacy), arch, lifecycle (spot, or None: on-demand), fallback (ondemand), type.
+list() { aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values=$PURPOSE Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].[InstanceId,State.Name,Tags[?Key==`Pool`]|[0].Value,Tags[?Key==`Lane` && Value!=`""`]|[0].Value,LaunchTime,Tags[?Key==`Used`]|[0].Value,Tags[?Key==`Variant`]|[0].Value,Tags[?Key==`Arch`]|[0].Value,InstanceLifecycle,Tags[?Key==`Fallback`]|[0].Value,InstanceType]' --output text 2>/dev/null; }
+set_lane() { aws ec2 create-tags "${P[@]}" --resources "$1" --tags Key=Lane,Value="$2" Key=Name,Value="heavy$sfx-${2:-pool}" Key=Used,Value="$(date +%s)" >/dev/null 2>&1; }
+set_used() { aws ec2 create-tags "${P[@]}" --resources "$1" --tags Key=Used,Value="$(date +%s)" >/dev/null 2>&1; }
+# terminate <id>: a spot instance's request is cancelled first; a persistent one would otherwise launch it again.
+terminate() {
+  local sir; sir=$(aws ec2 describe-instances "${P[@]}" --instance-ids "$1" --query 'Reservations[0].Instances[0].SpotInstanceRequestId' --output text 2>/dev/null)
+  if [[ "$sir" = sir-* ]] && ! aws ec2 cancel-spot-instance-requests "${P[@]}" --spot-instance-request-ids "$sir" >/dev/null 2>&1 \
+    && [ "$(aws ec2 describe-spot-instance-requests "${P[@]}" --spot-instance-request-ids "$sir" --query 'SpotInstanceRequests[0].Type' --output text 2>/dev/null)" != one-time ]; then
+    log "could not cancel $1's spot request $sir: not terminating it (it would come back)"; return 1
+  fi
+  aws ec2 terminate-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1
+}
+give_back() { # <id> <pool>
+  if [ "$2" = 1 ]; then aws ec2 stop-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1; set_lane "$1" ""
+  else terminate "$1"; fi
+}
+# Variants on: stopped instances of each variant/arch beyond its warm pool (the most recently used kept), and stopped
+# on-demand fallbacks beyond FBPOOL, go once stopped (last used) over MREMOTE_EXTRA_STOPPED_H; untagged ones (launched
+# by an mremote from before variants) become legacy.
+gc_variants() {
+  local now L v a u i kind keep; now=$(date +%s); L=$(list)
+  for i in $(awk '$7=="None"{print $1}' <<<"$L"); do aws ec2 create-tags "${P[@]}" --resources "$i" --tags Key=Variant,Value=legacy >/dev/null 2>&1; done
+  for v in light heavy docker; do for a in x86_64 arm64; do
+    vconf "$v" "$a" || continue
+    for kind in warm fallback; do
+      keep=$POOL; [ "$kind" = fallback ] && keep=$FBPOOL
+      awk -v v="$v" -v a="$a" -v k="$kind" '$7==v && $8==a && $2=="stopped" && ((k=="fallback") == ($10=="ondemand")) {u=$6; if (u !~ /^[0-9]+$/) u=0; print u, $1}' <<<"$L" \
+        | sort -rn | tail -n +$((keep + 1)) | while read -r u i; do
+          [ $((now - u)) -gt "$EXTRA_S" ] || continue
+          terminate "$i" && log "terminated $i ($v/$a $kind, beyond its $keep kept, stopped $(( (now - u) / 60 ))m)"
+        done
+    done
+  done; done
+  # The pre-variant pool (Variant=legacy), retired 2026-12-10 (t35): terminated once stopped (spot request first).
+  for i in $(awk '$7=="legacy" && $2=="stopped" {print $1}' <<<"$L"); do
+    terminate "$i" && log "terminated legacy $i"
+  done
+}
+
+if [ "${1:-}" = --costs ]; then
+  # Instances and their EBS by variant (2026-12-10: t35 asked for EBS GB and $/mo alongside the measured numbers).
+  # gp3 us-east-1 $0.096/GB-month (MREMOTE_EBS_GB_MONTH).
+  L=$(aws ec2 describe-instances "${P[@]}" --filters Name=tag:Purpose,Values=orchestrate-heavy,orchestrate-heavy-gpu \
+      Name=instance-state-name,Values=running,stopped,stopping,pending \
+      --query 'Reservations[].Instances[].[Tags[?Key==`Variant`]|[0].Value||`gpu`,InstanceType,State.Name,BlockDeviceMappings[0].Ebs.VolumeId]' --output text) \
+    || aws_unavailable "describe-instances failed"
+  vols=$(awk '{print $4}' <<<"$L" | xargs -r aws ec2 describe-volumes "${P[@]}" --query 'Volumes[].[VolumeId,Size]' --output text --volume-ids)
+  awk -v price="${MREMOTE_EBS_GB_MONTH:-0.096}" 'NR==FNR {s[$1]=$2; next}
+    {k=$1" "$2; n[k]++; if ($3=="running") r[k]++; g[k]+=s[$4]; T+=s[$4]}
+    END {printf "%-26s %8s %8s %8s %9s\n", "variant type", "inst", "running", "EBS GB", "EBS $/mo";
+         for (k in n) printf "%-26s %8d %8d %8d %9.0f\n", k, n[k], r[k]+0, g[k], g[k]*price;
+         printf "%-26s %8s %8s %8d %9.0f\n", "total", "", "", T, T*price}' <(printf '%s\n' "$vols") <(printf '%s\n' "$L")
+  exit 0
+fi
+
+if [ "${1:-}" = --gc ] && [ "$FLEET" = us ]; then exit 0; fi  # the gate fleet's idle watchdog and holds tidy themselves
+if [ "${1:-}" = --gc ]; then
+  now=$(date +%s)
+  list | while read -r id st pool lane launched _used; do
+    [ "$lane" = None ] && lane=""
+    age=$(( (now - $(date -d "$launched" +%s)) / 60 ))
+    gone=0; [ -n "$lane" ] && ! lane_alive "$lane" && gone=1
+    if [ "$pool" = 1 ]; then
+      [ "$gone" = 1 ] && { give_back "$id" 1; log "pool $id unassigned from $lane"; }
+    elif [ "$st" != stopped ] && { [ "$age" -gt "$HARD" ] || [ "$gone" = 1 ]; }; then
+      give_back "$id" 0; log "terminated overflow $id ($lane, ${age}m)"
+    fi
+  done
+  [ -n "$VARIANT" ] && gc_variants
+  [ "$GPU" = 1 ] || MREMOTE_GPU=1 "$0" --gc
+  exit 0
+fi
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { log "not in a git worktree"; exit 75; }
+key=$(basename "$root"); rel=$(realpath --relative-to="$root" "$PWD")
+# The repo's default branch is the base (2026-12-03: every repo's checks, not just atlas's; search-app is on
+# master). The instance sees it as origin/main and as origin/<that branch>.
+dbase=$("$(dirname "$(readlink -f "$0")")/mlandref" "$root" 2>/dev/null || echo origin/main)   # the landing ref (mlandref; search-app: gitlab/master)
+repo_name=$(basename "$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")")
+branch=$(git -C "$root" symbolic-ref --short -q HEAD || echo lane)
+idf="$state/$key$sfx.id"
+shipped="$state/$key$sfx.shipped"   # "<instance> <head>": the head this lane last shipped, and where to
+
+if [ "${1:-}" = --release ] && [ "$FLEET" = us ]; then gate release "$key"; exit 0; fi
+if [ "${1:-}" = --release ]; then
+  if [ -f "$idf" ]; then
+    id=$(cat "$idf"); pool=$(list | awk -v i="$id" '$1==i{print $3}')
+    give_back "$id" "${pool:-0}"; rm -f "$idf"; log "released $key ($id)"
+  fi; exit 0
+fi
+[ "${1:-}" = -- ] && shift
+[ $# -ge 1 ] || { echo "usage: mremote -- <cmd…>" >&2; exit 2; }
+# A command that declares its own `timeout N` (seconds) is expected to run that long: give it N + 5 min.
+if [ "$1" = timeout ] && [[ "${2:-}" =~ ^[0-9]+$ ]] && [ "$2" -gt $((JOBTO - 300)) ]; then JOBTO=$(( $2 + 300 )); fi
+# MREMOTE_PULL: worktree-relative paths only (they are replaced locally when they come back).
+read -ra pulls <<<"${MREMOTE_PULL:-}"
+for p in "${pulls[@]}"; do
+  case "/$p/" in //*|*/../*|*/./*|*'*'*|*'?'*|*'['*) echo "mremote: MREMOTE_PULL path '$p' must be relative to the worktree root, without .., . or globs" >&2; exit 2 ;; esac
+done
+
+# AWS itself (credentials, the API, the bucket): the one reason, with the capacity fallbacks below, to run locally.
+aws_unavailable() { echo "mremote: AWS unavailable: $*" >&2; exit 75; }
+preflight() {
+  local ok="$state/aws-ok${FLEET:+-$FLEET}" e
+  [ -n "$(find "$ok" -mmin -10 2>/dev/null)" ] && return 0   # checked in the last 10 minutes
+  [ -n "${MREMOTE_BUCKET:-}" ] || aws_unavailable "MREMOTE_BUCKET is not set (run mremote-setup)"
+  e=$(aws sts get-caller-identity "${P[@]}" --query Account --output text 2>&1) \
+    || aws_unavailable "no working credentials or the API is unreachable (profile test): $(printf '%s' "$e" | tr '\n' ' ' | cut -c1-200)"
+  e=$(aws s3api head-bucket "${P[@]}" --bucket "$MREMOTE_BUCKET" 2>&1) \
+    || aws_unavailable "bucket $MREMOTE_BUCKET is missing or unreachable: $(printf '%s' "$e" | tr '\n' ' ' | cut -c1-200)"
+  touch "$ok"
+}
+
+# The revision to ship (MREMOTE_REV, else HEAD), and what the gate needs beside it — read before any instance is taken.
+rev=$(git -C "$root" rev-parse "${MREMOTE_REV:-HEAD}^{commit}") || { log "no such revision ${MREMOTE_REV:-HEAD}"; exit 1; }
+# The releases production may run, for the merge gate's N-1 step: resolved for a gate run of a revision that has the
+# step, or as the caller gave them; their objects ride beside the bundle. Fails closed: no gate runs without them.
+deployed=""
+if [ -n "${ATLAS_DEPLOYED_SHA:-}" ] || [ "${MREMOTE_HISTORY:-0}" = 1 ]; then
+  deployed=$("$here/mdeployed-sha" "$root" "$rev"); drc=$?
+  case $drc in
+    0) ;;
+    3) deployed="" ;;
+    *) log "the revision has the merge gate's N-1 step and the deployed commit cannot be resolved (above): not running it"; exit 1 ;;
+  esac
+fi
+
+preflight
+# One remote command per worktree at a time.
+exec 8>"$state/$key.lock"; flock 8
+
+online() { [ "$(aws ssm describe-instance-information "${P[@]}" --filters Key=InstanceIds,Values="$1" --query 'InstanceInformationList[0].PingStatus' --output text 2>/dev/null)" = Online ]; }
+state_of() { aws ec2 describe-instances "${P[@]}" --instance-ids "$1" --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null; }
+wait_ready() { # <id>: running, SSM online and the boot unit done
+  aws ec2 wait instance-running "${P[@]}" --instance-ids "$1" || return 1
+  local i; for i in $(seq 1 90); do online "$1" && break; sleep 4; done
+  online "$1"
+}
+start_stopped() { # <id>
+  local s; s=$(state_of "$1")
+  [ "$s" = stopping ] && aws ec2 wait instance-stopped "${P[@]}" --instance-ids "$1"
+  [ "$(state_of "$1")" = running ] || aws ec2 start-instances "${P[@]}" --instance-ids "$1" >/dev/null 2>&1 || return 1
+  wait_ready "$1"
+}
+
+# The per-boot unit's script: the hard cap, then shutdown (a stop: every pool instance) after IDLE_MIN idle minutes, with
+# old docker data pruned first unless PRUNE=0 (the docker variant). Each run rewrites /etc/mremote.env, which it reads,
+# and installs this over an older watchdog (one with its values baked in: 5 idle minutes, always pruning).
+watchdog() {
+  cat <<B
+#!/bin/bash
+# mremote-watchdog v2
+IDLE_MIN=$IDLE HARD_MIN=$HARD PRUNE=$PRUNE
+[ -f /etc/mremote.env ] && . /etc/mremote.env
+shutdown -h +\$HARD_MIN
+systemctl start docker
+touch /run/mremote.last /run/mremote.ready
+while sleep 30; do
+  [ -f /etc/mremote.env ] && . /etc/mremote.env
+  [ -e /run/mremote.busy ] && continue
+  if [ \$(( \$(date +%s) - \$(stat -c %Y /run/mremote.last) )) -gt \$((IDLE_MIN * 60)) ]; then
+    [ "\$PRUNE" = 1 ] && docker system prune -af --filter until=72h >/dev/null 2>&1
+    shutdown -h now
+  fi
+done
+B
+}
+boot_ud() { # user-data: install once; a systemd unit does the per-boot work (cap, docker, watchdog)
+  cat <<EOF
+#!/bin/bash
+# A baked image (mremote-bake) already has the toolchain; stock AL2023 installs it, with a C toolchain for Rust (cc/ld).
+if [ ! -f /root/.mremote-baked ]; then
+dnf install -y -q docker git tar gzip zstd unzip jq procps-ng gcc gcc-c++ make pkgconf-pkg-config openssl-devel dbus-devel python3.11 >/var/log/mremote-boot.log 2>&1
+ln -sf /usr/bin/python3.11 /usr/local/bin/python3   # AL2023's python3 is 3.9 (no fromisoformat "Z"); dnf keeps /usr/bin/python3
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-\$(uname -m) -o /usr/local/lib/docker/cli-plugins/docker-compose && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$BUN_V" >>/var/log/mremote-boot.log 2>&1
+fi
+systemctl enable docker
+$([ "$GPU" = 1 ] && cat <<'G'
+printf '[google-chrome]\nname=google-chrome\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\nenabled=1\ngpgcheck=1\ngpgkey=https://dl.google.com/linux/linux_signing_key.pub\n' > /etc/yum.repos.d/google-chrome.repo
+dnf install -y -q google-chrome-stable >>/var/log/mremote-boot.log 2>&1
+cat > /usr/local/bin/chrome-gpu <<'W'
+#!/bin/bash
+# Chrome with WebGL on the instance's NVIDIA GPU (ANGLE on EGL; Vulkan gives no WebGL here). Software-GL flags the
+# caller passes (swiftshader, --disable-gpu) are dropped so the GPU is used.
+a=(); for x in "$@"; do case "$x" in --use-angle=swiftshader|--enable-unsafe-swiftshader|--use-gl=swiftshader|--disable-gpu|--use-angle=swiftshader-webgl) ;; *) a+=("$x") ;; esac; done
+exec /opt/google/chrome/chrome --use-gl=angle --use-angle=gl-egl --ignore-gpu-blocklist --enable-gpu "${a[@]}"
+W
+chmod 755 /usr/local/bin/chrome-gpu
+G
+)
+cat > /usr/local/bin/mremote-boot <<'B'
+$(watchdog)
+B
+chmod +x /usr/local/bin/mremote-boot
+cat > /etc/systemd/system/mremote-boot.service <<'U'
+[Unit]
+Description=mremote per-boot cap and idle watchdog
+After=network-online.target docker.service
+[Service]
+ExecStart=/usr/local/bin/mremote-boot
+Restart=always
+[Install]
+WantedBy=multi-user.target
+U
+systemctl daemon-reload
+systemctl enable --now mremote-boot.service
+EOF
+}
+
+# The image: MREMOTE_AMI (mremote-bake) when it is available, else stock AL2023. A baked image's root volume sets the
+# least disk an instance launched from it can have.
+img_disk=0
+resolve_ami() { # MREMOTE_AMI (x86_64), MREMOTE_AMI_ARM64 (arm64): mremote-bake --arch writes the one it baked
+  local want=${MREMOTE_AMI:-} k=MREMOTE_AMI; [ "$ARCH" = arm64 ] && { want=${MREMOTE_AMI_ARM64:-}; k=MREMOTE_AMI_ARM64; }
+  { [ "$GPU" = 1 ] || [ -z "$want" ]; } && return 0
+  local s sz
+  read -r s sz < <(aws ec2 describe-images "${P[@]}" --image-ids "$want" --query 'Images[0].[State,BlockDeviceMappings[0].Ebs.VolumeSize]' --output text 2>/dev/null)
+  if [ "${s:-}" = available ]; then AMI=$want; [[ "${sz:-}" =~ ^[0-9]+$ ]] && img_disk=$sz
+  else log "$k $want is not available (${s:-not found}): booting stock AL2023"; fi
+  return 0
+}
+
+launch() { # <pool 0|1> [spot|ondemand] → a new instance's id once EC2 accepted it (not yet ready); 2 = at the cap
+  local pool=$1 market=${2:-spot} n; n=$(list | awk '$2!="stopped"' | wc -l)
+  [ "$n" -lt "$MAX" ] || { log "cap of $MAX running instances (MREMOTE_MAX_INSTANCES) reached"; return 2; }
+  resolve_ami
+  local disk=$DISK shut=terminate; [ "$pool" = 1 ] && { disk=$POOL_DISK; shut=stop; }
+  [ "$img_disk" -gt "$disk" ] && disk=$img_disk
+  local ud; ud=$(mktemp); boot_ud > "$ud"
+  local id="" t kind="" common
+  # TYPE first, then MREMOTE_ALT_TYPES when it has no capacity; overflow tries spot, then on-demand, for each.
+  for t in $TYPE $ALT_TYPES; do
+    common=(--image-id "$AMI" --instance-type "$t" --instance-initiated-shutdown-behavior "$shut"
+      --iam-instance-profile Name="$MREMOTE_PROFILE_NAME" --security-group-ids "$MREMOTE_SG"
+      --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":$disk,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]"
+      --metadata-options HttpTokens=required --user-data "file://$ud"
+      --tag-specifications "ResourceType=instance,Tags=[{Key=Purpose,Value=$PURPOSE},{Key=Pool,Value=$pool},{Key=Lane,Value=$key},{Key=Name,Value=heavy$sfx-$key},{Key=Used,Value=$(date +%s)}]"
+      --query 'Instances[0].InstanceId' --output text)
+    if [ "$pool" = 0 ] && [ "$market" = spot ]; then
+      id=$(aws ec2 run-instances "${P[@]}" --instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}' \
+        "${common[@]}" 2>>"$ud.err") && [ -n "$id" ] && { kind="spot overflow"; break; }
+    fi
+    id=$(aws ec2 run-instances "${P[@]}" "${common[@]}" 2>>"$ud.err") && [ -n "$id" ] && { kind=$([ "$pool" = 1 ] && echo pool || echo "on-demand overflow"); break; }
+    id=""
+  done
+  local err; err=$(grep -v '^[[:space:]]*$' "$ud.err" 2>/dev/null | tail -1); rm -f "$ud" "$ud.err"
+  [ -n "$id" ] || { log "run-instances failed: ${err:-no instance id}"; return 1; }
+  log "launched $kind $id ($t) for $key"
+  echo "$id"
+}
+ready_or_drop() { # <id>: online, or terminated (an instance that never came online is not kept)
+  wait_ready "$1" && return 0
+  log "$1 never came online; terminating it"; give_back "$1" 0; return 1
+}
+
+# --- variants (MREMOTE_VARIANTS != 0) ---------------------------------------------------------
+# launch_v <spot|ondemand> → a new instance of this variant/arch that stops (never terminates) when idle: persistent
+# spot that stops on interruption, or on-demand (tagged Fallback=ondemand). TYPE, then ALT_TYPES. 1 = EC2 gave none.
+launch_v() {
+  local market=$1 disk ud id="" t mo=() fbt=""; resolve_ami
+  disk=$DISK; [ "$img_disk" -gt "$disk" ] && disk=$img_disk
+  ud=$(mktemp); boot_ud > "$ud"
+  [ "$market" = spot ] && mo=(--instance-market-options '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"persistent","InstanceInterruptionBehavior":"stop"}}')
+  [ "$market" = ondemand ] && fbt=",{Key=Fallback,Value=ondemand}"
+  for t in $TYPE $ALT_TYPES; do
+    id=$(aws ec2 run-instances "${P[@]}" "${mo[@]}" --image-id "$AMI" --instance-type "$t" --instance-initiated-shutdown-behavior stop \
+      --iam-instance-profile Name="$MREMOTE_PROFILE_NAME" --security-group-ids "$MREMOTE_SG" \
+      --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":$disk,\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
+      --metadata-options HttpTokens=required --user-data "file://$ud" \
+      --tag-specifications "ResourceType=instance,Tags=[{Key=Purpose,Value=$PURPOSE},{Key=Pool,Value=1},{Key=Variant,Value=$VARIANT},{Key=Arch,Value=$ARCH},{Key=Lane,Value=$key},{Key=Name,Value=heavy-$VARIANT-$key},{Key=Used,Value=$(date +%s)}$fbt]" \
+      --query 'Instances[0].InstanceId' --output text 2>>"$ud.err") && [ -n "$id" ] && break
+    id=""
+  done
+  local err; err=$(grep -v '^[[:space:]]*$' "$ud.err" 2>/dev/null | tail -1); rm -f "$ud" "$ud.err"
+  [ -n "$id" ] || { log "$market run-instances ($TYPE $ALT_TYPES) failed: ${err:-no instance id}"; return 1; }
+  log "launched $market $VARIANT/$ARCH $id ($t) for $key"
+  echo "$id"
+}
+# pick_stopped <warm|fallback> <any 0|1> (list on stdin) → "<rank> <used> <id> <lane>": a stopped instance of this
+# variant/arch: the one holding this lane's code, unassigned or orphaned ones, then one its lane has not used for
+# MREMOTE_RECLAIM_MIN, then (any=1: at the variant's max, or the on-demand fallbacks) the least recently used.
+pick_stopped() {
+  local kind=$1 any=$2 now i l u free idle; now=$(date +%s)
+  awk -v v="$VARIANT" -v a="$ARCH" -v k="$kind" '$7==v && $8==a && ($2=="stopped"||$2=="stopping") && ((k=="fallback") == ($10=="ondemand")) {print $1, $4, $6}' \
+    | while read -r i l u; do
+      [[ "$skip" = *" $i "* ]] && continue
+      [ "$l" = None ] && l=""; [[ "$u" =~ ^[0-9]+$ ]] || u=0
+      free=0; { [ -z "$l" ] || [ "$l" = "$key" ] || ! lane_alive "$l"; } && free=1
+      idle=0; [ $((now - u)) -ge $((RECLAIM * 60)) ] && idle=1
+      if [ "$i" = "$warm" ] && { [ "$free" = 1 ] || [ "$idle" = 1 ]; }; then echo "0 0 $i $l"
+      elif [ "$free" = 1 ]; then echo "1 $u $i $l"
+      elif [ "$idle" = 1 ]; then echo "2 $u $i $l"
+      elif [ "$any" = 1 ]; then echo "3 $u $i $l"; fi
+    done | sort -k1,1n -k2,2n | head -1
+}
+# claim <cand> (under lock 7, which it releases) → 0 and the id once started; 1 when it would not start.
+claim() {
+  local id lane=""; read -r _ _ id lane <<<"$1"
+  set_lane "$id" "$key"; echo "$id" > "$idf"; flock -u 7
+  log "claimed $VARIANT/$ARCH $id for $key$([ -n "$lane" ] && [ "$lane" != "$key" ] && echo " (from $lane)")"
+  start_stopped "$id" && { echo "$id"; return 0; }
+  log "$id did not start ($(state_of "$id")): trying another"
+  set_lane "$id" ""; rm -f "$idf"; skip+="$id "; return 1
+}
+# acquire_v [ondemand] → an instance of this variant/arch for this worktree. Order: this lane's own; an idle stopped one
+# (started); a new persistent spot one below the variant's max; when spot gives none (or every warm one failed to
+# start at the max), on-demand: a stopped Fallback=ondemand one, then a new one, at most MREMOTE_ONDEMAND_MAX running.
+# Variant=legacy (and untagged) instances are never taken. 1: EC2 gave none; 3: the caps stayed full CAP_WAIT minutes.
+acquire_v() {
+  local mode=${1:-} mine="" warm="" st lane v a fb id rc skip=" " waited=0 tries=0 L nv atmax startfail=0 spotfail=0 cand
+  [ -f "$idf" ] && mine=$(cat "$idf")
+  [ -f "$shipped" ] && read -r warm _ < "$shipped"
+  [ -n "$warm" ] || warm=$mine
+  [ "$mode" = ondemand ] && spotfail=1
+  exec 7>"$state/pool$lsfx.lock"   # one claim or launch at a time machine-wide
+  while :; do
+    flock 7; L=$(list)
+    if [ -n "$mine" ] && [ "$spotfail" = 0 ]; then
+      st=""; read -r st lane v a fb < <(awk -v i="$mine" '$1==i{print $2, $4, $7, $8, $10}' <<<"$L")
+      # Its own, of this variant/arch: a stopped on-demand fallback is not restarted for it while spot may have room.
+      if [ -n "${st:-}" ] && [ "$lane" = "$key" ] && [ "$v" = "$VARIANT" ] && [ "$a" = "$ARCH" ] && { [ "$fb" != ondemand ] || [ "$st" != stopped ]; }; then
+        set_used "$mine"; flock -u 7
+        case "$st" in running|pending) wait_ready "$mine" && { echo "$mine"; return 0; } ;;
+          *) start_stopped "$mine" && { echo "$mine"; return 0; }; startfail=1 ;; esac
+        log "$mine (this lane's) did not come back ($(state_of "$mine")); taking another"
+        skip+="$mine "; flock 7; L=$(list)
+      fi
+      rm -f "$idf"; mine=""
+    fi
+    nv=$(awk -v v="$VARIANT" '$7==v && $10!="ondemand"' <<<"$L" | wc -l); atmax=0; [ "$nv" -ge "$VMAX" ] && atmax=1
+    if [ "$spotfail" = 0 ]; then
+      cand=$(pick_stopped warm "$atmax" <<<"$L")
+      if [ -n "$cand" ]; then claim "$cand" && return 0; startfail=1; continue; fi
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -le 3 ] || { flock -u 7; return 1; }
+    id=""; rc=1
+    ceiling() { [ "$MAX" -gt 0 ] && [ "$(awk '$2!="stopped"' <<<"$L" | wc -l)" -ge "$MAX" ] && { log "cap of $MAX running instances (MREMOTE_MAX_INSTANCES) reached"; return 0; }; return 1; }
+    if [ "$spotfail" = 0 ]; then
+      if [ "$atmax" = 1 ]; then
+        if [ "$startfail" = 1 ]; then spotfail=1; else rc=2; log "$VARIANT is at its max of $VMAX instances, all busy"; fi
+      elif ceiling; then rc=2
+      else id=$(launch_v spot) || spotfail=1
+      fi
+    fi
+    if [ -z "$id" ] && [ "$spotfail" = 1 ]; then
+      if [ "$(awk '$2!="stopped" && $9!="spot"' <<<"$L" | wc -l)" -ge "$ODMAX" ]; then rc=2; log "on-demand cap of $ODMAX running (MREMOTE_ONDEMAND_MAX) reached"
+      elif ceiling; then rc=2
+      else
+        cand=$(pick_stopped fallback 1 <<<"$L")
+        if [ -n "$cand" ]; then claim "$cand" && return 0; tries=$((tries - 1)); continue; fi
+        id=$(launch_v ondemand); rc=1
+      fi
+    fi
+    if [ -n "$id" ]; then
+      echo "$id" > "$idf"; flock -u 7
+      ready_or_drop "$id" && { echo "$id"; return 0; }
+      rm -f "$idf"; continue
+    fi
+    flock -u 7
+    if [ "$rc" = 2 ]; then   # at a cap: wait for room (a run ending, an instance stopping), then look again
+      [ "$waited" -lt $((CAP_WAIT * 60)) ] || return 3
+      [ "$waited" = 0 ] && log "waiting up to ${CAP_WAIT}m for room"
+      sleep 30; waited=$((waited + 30)); tries=$((tries - 1))
+    fi
+  done
+}
+
+# acquire [ondemand] → an instance id for this worktree (also written to its .id file). Returns 1 when EC2 gave none
+# (pool, spot and on-demand all failed), 3 when the cap stayed full for MREMOTE_CAP_WAIT_MIN.
+# Order: this lane's own instance; a stopped pool instance (the one holding this lane's code, then unassigned or
+# orphaned, then the longest unused for MREMOTE_RECLAIM_MIN); a new pool instance below MREMOTE_POOL_SIZE; overflow
+# (spot, then on-demand). `ondemand` (a retry after an instance died) goes straight to an on-demand overflow instance.
+acquire() {
+  local mode=${1:-} mine="" st pool lane id rc skip=" " waited=0 tries=0 warm="" now cand
+  [ -f "$idf" ] && mine=$(cat "$idf")
+  [ -f "$shipped" ] && read -r warm _ < "$shipped"
+  [ -n "$warm" ] || warm=$mine   # no shipped record yet (before 2026-12-06): the instance its .id names holds its dir
+  exec 7>"$state/pool$lsfx.lock"   # one claim or launch at a time machine-wide
+  while :; do
+    flock 7
+    if [ -n "$mine" ] && [ "$mode" != ondemand ]; then
+      st=""; read -r st pool lane < <(list | awk -v i="$mine" '$1==i{print $2, $3, $4}')
+      if [ -n "${st:-}" ] && [ "$lane" = "$key" ]; then
+        set_used "$mine"; flock -u 7     # marked used under the lock: no other lane reclaims it now
+        case "$st" in running|pending) wait_ready "$mine" && { echo "$mine"; return 0; } ;;
+          *) start_stopped "$mine" && { echo "$mine"; return 0; } ;; esac
+        log "$mine (this lane's) did not come back ($(state_of "$mine")); taking another"
+        skip+="$mine "; flock 7
+      fi
+      rm -f "$idf"; mine=""
+    fi
+    if [ "$mode" != ondemand ]; then
+      now=$(date +%s)
+      cand=$(list | awk '$3=="1" && ($2=="stopped"||$2=="stopping") && ($7=="None"||$7=="legacy"||($7=="heavy"&&$8!="arm64")) {print $1, $4, $6}' | while read -r i l u; do
+          [[ "$skip" = *" $i "* ]] && continue
+          [ "$l" = None ] && l=""; [[ "$u" =~ ^[0-9]+$ ]] || u=0
+          free=0; { [ -z "$l" ] || [ "$l" = "$key" ] || ! lane_alive "$l"; } && free=1
+          idle=0; [ $((now - u)) -ge $((RECLAIM * 60)) ] && idle=1
+          if [ "$i" = "$warm" ] && { [ "$free" = 1 ] || [ "$idle" = 1 ]; }; then echo "0 0 $i $l"
+          elif [ "$free" = 1 ]; then echo "1 $u $i $l"
+          elif [ "$idle" = 1 ]; then echo "2 $u $i $l"; fi
+        done | sort -k1,1n -k2,2n | head -1)
+      if [ -n "$cand" ]; then
+        lane=""; read -r _ _ id lane <<<"$cand"
+        set_lane "$id" "$key"; echo "$id" > "$idf"; flock -u 7
+        log "claimed pool $id for $key$([ -n "$lane" ] && [ "$lane" != "$key" ] && echo " (from $lane)")"
+        start_stopped "$id" && { echo "$id"; return 0; }
+        log "pool $id did not start ($(state_of "$id")); trying another"
+        set_lane "$id" ""; rm -f "$idf"; skip+="$id "; continue
+      fi
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -le 3 ] || { flock -u 7; return 1; }
+    id=""; rc=1
+    if [ "$mode" != ondemand ] && [ "$(list | awk '$3=="1"' | wc -l)" -lt "$POOL" ]; then id=$(launch 1); rc=$?; fi
+    [ -n "$id" ] || { id=$(launch 0 "$([ "$mode" = ondemand ] && echo ondemand || echo spot)"); rc=$?; }
+    if [ -n "$id" ]; then
+      echo "$id" > "$idf"; flock -u 7
+      ready_or_drop "$id" && { echo "$id"; return 0; }
+      rm -f "$idf"; continue
+    fi
+    flock -u 7
+    if [ "$rc" = 2 ]; then   # at the cap: wait for room (a run ending, an instance stopping), then look again
+      [ "$waited" -lt $((CAP_WAIT * 60)) ] || return 3
+      [ "$waited" = 0 ] && log "waiting up to ${CAP_WAIT}m for room under the cap"
+      sleep 30; waited=$((waited + 30)); tries=$((tries - 1))
+    fi
+  done
+}
+
+acquire_us() { # a fresh gate instance from the fleet's launch path; one acquire at a time machine-wide
+  exec 7>"$state/pool-us.lock"; flock 7
+  local id; id=$(gate acquire "$key") || { flock -u 7; return 1; }
+  flock -u 7
+  wait_ready "$id" || { log "$id never came online"; gate release "$key" "$id" >/dev/null 2>&1; return 1; }
+  echo "$id"
+}
+
+# --- ship the code ------------------------------------------------------------------------
+export GIT_AUTHOR_NAME=mremote GIT_AUTHOR_EMAIL=mremote@local GIT_COMMITTER_NAME=mremote GIT_COMMITTER_EMAIL=mremote@local
+export GIT_AUTHOR_DATE="2000-01-01T00:00:00Z" GIT_COMMITTER_DATE="2000-01-01T00:00:00Z"
+# MREMOTE_REV=<sha> ships exactly that commit and nothing uncommitted (a merge gate vouching for a SHA must run that
+# SHA). MREMOTE_HISTORY=1 replays the real commits from the merge base (each message, trailers and author kept), so a
+# gate that reads history (lint:limits' Limits-Approved-By, per-commit checks) sees it; otherwise one synthetic commit.
+if [ "${MREMOTE_HISTORY:-0}" = 1 ] && [ "$(git -C "$root" rev-list --merges "$dbase..$rev" | wc -l)" = 0 ]; then
+  mb=$(git -C "$root" merge-base "$dbase" "$rev")
+  B=$(git -C "$root" commit-tree "$mb^{tree}" -m base </dev/null)
+  H=$B
+  for c in $(git -C "$root" rev-list --reverse "$mb..$rev"); do
+    H=$(GIT_AUTHOR_NAME="$(git -C "$root" log -1 --format=%an "$c")" GIT_AUTHOR_EMAIL="$(git -C "$root" log -1 --format=%ae "$c")" \
+      GIT_AUTHOR_DATE="$(git -C "$root" log -1 --format=%aI "$c")" \
+      git -C "$root" commit-tree "$c^{tree}" -p "$H" -m "$(git -C "$root" log -1 --format=%B "$c")" </dev/null)
+  done
+else
+  # A gate that reads history must get it: merge commits cannot be replayed, so it runs where the history is.
+  [ "${MREMOTE_HISTORY:-0}" = 1 ] && { log "$dbase..$rev holds merge commits, which mremote cannot ship as history: run it locally"; exit 75; }
+  B=$(git -C "$root" commit-tree "$(git -C "$root" rev-parse "$dbase^{tree}")" -m base </dev/null)
+  H=$(git -C "$root" commit-tree "$rev^{tree}" -p "$B" -m head </dev/null)
+fi
+git -C "$root" update-ref "refs/mremote/$key/base" "$B"; git -C "$root" update-ref "refs/mremote/$key/head" "$H"
+dkey=""
+if [ -n "$deployed" ]; then
+  # Each release's commit and whole tree, less what the bundle's two trees already carry (usually a few dozen objects).
+  dkey="bundles/$key-$H-deployed-$(printf '%s' "$deployed" | sha1sum | cut -c1-12).pack"
+  if ! aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$dkey" >/dev/null 2>&1; then
+    tmpd=$(mktemp -d)
+    git -C "$root" rev-list --objects --no-walk "$B" "$H" | cut -d' ' -f1 | sort -u > "$tmpd/have"
+    git -C "$root" rev-list --objects --no-walk ${deployed//,/ } > "$tmpd/want" \
+      && sort -u -k1,1 "$tmpd/want" | join -v1 - "$tmpd/have" | git -C "$root" pack-objects -q --stdout > "$tmpd/deployed.pack" \
+      && [ -s "$tmpd/deployed.pack" ] || { rm -rf "$tmpd"; log "the deployed commit's objects could not be packed: not running the gate"; exit 1; }
+    aws s3 cp --quiet "${P[@]}" "$tmpd/deployed.pack" "s3://$MREMOTE_BUCKET/$dkey" || { rm -rf "$tmpd"; log "the deployed commit's objects could not be uploaded: not running the gate"; exit 1; }
+    rm -rf "$tmpd"
+  fi
+  log "production may run ${deployed//,/, } (ATLAS_DEPLOYED_SHA): its objects ship with the code"
+fi
+# Incremental shipping (2026-12-06: a full bundle per head was 61 MB for atlas, 3.5-3.9 GB for landing-sites, and
+# its upload often outlasted the command). When this lane's instance already has the head it last shipped there
+# (<prev>), only <prev>..<new> goes up (a thin bundle), or nothing when the head is unchanged; the instance checks it
+# has <prev> and, when it does not (evicted, replaced), says so and the full bundle follows (ship full).
+prev=""
+if [ -f "$shipped" ] && [ -f "$idf" ]; then
+  read -r sid sh _ < "$shipped"
+  [ "${sid:-}" = "$(cat "$idf")" ] && [ -n "${sh:-}" ] \
+    && [ "$(git -C "$root" rev-parse -q --verify "refs/mremote/$key/shipped$rsfx" 2>/dev/null)" = "$sh" ] && prev=$sh
+fi
+ship() { # [full] → bkey (empty: nothing to fetch), thin (1: the instance needs <prev>)
+  thin=0
+  if [ -n "$prev" ] && [ "${1:-}" != full ] && [ "$prev" = "$H" ]; then bkey=""; thin=1; log "head unchanged since the last run there: nothing to ship"; return 0; fi
+  local range=()
+  if [ -n "$prev" ] && [ "${1:-}" != full ]; then
+    bkey="bundles/$key-${prev:0:12}-$H.thin.bundle"; range=("^$prev"); thin=1
+  else bkey="bundles/$key-$H.bundle"; fi   # refs inside are named per worktree, so the bundle is too
+  aws s3api head-object "${P[@]}" --bucket "$MREMOTE_BUCKET" --key "$bkey" >/dev/null 2>&1 && return 0
+  # In a subshell with its own trap, so the bundle (tens of MB) is removed however this step ends; 2026-12-04: a
+  # run killed mid-upload left 3.5 GB of /tmp/tmp.*.bundle and /tmp hit ENOSPC. A bundle that failed to write (a
+  # full disk) is never uploaded.
+  local t0=$SECONDS
+  ( tmpb=""; trap 'rm -f "$tmpb"' EXIT; trap 'exit 143' TERM INT HUP
+    tmpb=$(mktemp --suffix=.bundle) || exit 1
+    git -C "$root" bundle create -q "$tmpb" "refs/mremote/$key/head" "refs/mremote/$key/base" "${range[@]}" 2>/dev/null || exit 3
+    log "uploading $([ "$thin" = 1 ] && echo thin || echo full) bundle ($(du -h "$tmpb" | cut -f1))"
+    aws s3 cp --quiet "${P[@]}" "$tmpb" "s3://$MREMOTE_BUCKET/$bkey" )
+  case $? in 0) log "shipped $([ "$thin" = 1 ] && echo "thin bundle ${prev:0:12}..${H:0:12}" || echo "full bundle") in $((SECONDS - t0))s" ;;
+    3) [ "$thin" = 1 ] && { prev=""; ship full; return; }
+       log "bundle create failed (local disk?)"; exit 75 ;;
+    *) aws_unavailable "uploading the bundle to s3://$MREMOTE_BUCKET failed" ;; esac
+}
+ov=$(mktemp -d)
+# A ready-check script outside the worktree (mready writes its typecheck/tests scripts into its own tmp dir, and they
+# write per-workspace logs beside themselves; 2026-12-03: every verification leaves this machine): ship a copy
+# with the worktree's path and its own dir rewritten for the instance; its logs come back into that dir after.
+script_dir=""
+args=("$@"); j=0
+while [ "${args[$j]:-}" = timeout ] || [[ "${args[$j]:-}" =~ ^[0-9]+[smh]?$ ]] || [ "${args[$j]:-}" = env ] || [[ "${args[$j]:-}" =~ ^[A-Z_][A-Z0-9_]*= ]]; do j=$((j+1)); done
+sc=${args[$j]:-}
+if [[ "$sc" = /* ]] && [ -f "$sc" ] && [[ "$(realpath "$sc")" != "$root"/* ]]; then
+  script_dir=$(dirname "$(realpath "$sc")")
+  sed -e "s#$root#/work/$key#g" -e "s#$script_dir#/tmp/$key-logs#g" "$sc" > "$ov/script.sh"
+  # Anything else of this machine's in it (another tool's path): it can't run there.
+  if grep -q "$HOME/" "$ov/script.sh"; then rm -rf "$ov"; log "$(basename "$sc") uses this machine's paths: run it locally"; exit 75; fi
+  args[$j]="/tmp/$key-script.sh"; set -- "${args[@]}"
+fi
+if [ -n "${MREMOTE_REV:-}" ]; then : > "$ov/changes.patch"; tar -czf "$ov/untracked.tgz" -T /dev/null
+else
+  git -C "$root" diff --binary HEAD > "$ov/changes.patch"
+  git -C "$root" ls-files -o --exclude-standard -z | tar --null -C "$root" -T - -czf "$ov/untracked.tgz" 2>/dev/null || tar -czf "$ov/untracked.tgz" -T /dev/null
+fi
+okey="overlays/$key-$(date +%s%N).tgz"; tar -C "$ov" -czf "$ov.tgz" changes.patch untracked.tgz $([ -n "$script_dir" ] && echo script.sh)
+lkey="logs/$key-$(date +%s%N).tgz"
+pkey="pull/$key-$(date +%s%N).tgz"   # MREMOTE_PULL="<paths…>" (relative to the worktree): what the command made comes back
+
+# --- the remote script ----------------------------------------------------------------------
+# Two parts: root readies the instance (markers, timers, the toolchain's versions); the work (fetch, install, the
+# command) runs as `gate` on the CI gate fleet (MREMOTE_FLEET=us), so a lane's install cannot change the toolchain
+# the next lane runs, and as root on the Sydney pool as before.
+cmd=$(printf '%q ' "$@")
+# The install, by the repo's lockfiles (2026-12-03: every repo, not only bun ones), in every folder that has one;
+# ~/.config/orchestrate/<repo>/remote-install (shell) overrides it.
+install_for() { # <dir relative to the root>: install lines for the lockfiles the revision has there
+  local d=$1 p; p=${d:+$d/}
+  local files; files=$(git -C "$root" ls-tree --name-only "$rev" -- "${p}bun.lock" "${p}bun.lockb" "${p}package-lock.json" "${p}pnpm-lock.yaml" "${p}yarn.lock" "${p}Cargo.toml" 2>/dev/null)
+  local c="cd \$w/${d:-.}"
+  case "$files" in *bun.lock*) echo "($c && { bun install --silent >>/tmp/$key-install.log 2>&1 || bun install --silent >>/tmp/$key-install.log 2>&1; }) || { echo 'mremote: bun install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *package-lock.json*) echo "($c && npm ci --no-audit --no-fund --loglevel=error >>/tmp/$key-install.log 2>&1) || { echo 'mremote: npm ci failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *pnpm-lock.yaml*) echo "($c && corepack enable >/dev/null 2>&1; pnpm install --frozen-lockfile --silent >>/tmp/$key-install.log 2>&1) || { echo 'mremote: pnpm install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+    *yarn.lock*) echo "($c && corepack enable >/dev/null 2>&1; yarn install --immutable >>/tmp/$key-install.log 2>&1) || { echo 'mremote: yarn install failed'; tail -20 /tmp/$key-install.log; exit 1; }" ;;
+  esac
+  # Rust links with the system cc: instances booted before 2026-12-06 (and not from a baked image) lack it.
+  # The system libraries common crates link (openssl-sys, libdbus-sys: mail-app 2026-12-07) and wasm32 for Workers
+  # crates (cargo check --target wasm32-unknown-unknown), installed once per instance.
+  case "$files" in *Cargo.toml*) echo "{ command -v cc && pkg-config --exists openssl dbus-1; } >/dev/null 2>&1 || dnf install -y -q gcc gcc-c++ make pkgconf-pkg-config openssl-devel dbus-devel >>/tmp/$key-install.log 2>&1"
+    echo "[ -x \$HOME/.cargo/bin/cargo ] || curl --proto =https -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >>/tmp/$key-install.log 2>&1; . \$HOME/.cargo/env"
+    echo "rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown >>/tmp/$key-install.log 2>&1" ;; esac
+}
+if [ "${MREMOTE_NO_INSTALL:-0}" = 1 ]; then install_block="true"   # a scan (msecscan) needs no dependencies
+elif [ -s "$HOME/.config/orchestrate/$repo_name/remote-install" ]; then install_block=$(cat "$HOME/.config/orchestrate/$repo_name/remote-install")
+else
+  # Every folder of the revision with a lockfile (a monorepo's packages install on their own; one package's tests can
+  # start another's app), the root first, at most 12; node_modules and vendored trees never count.
+  install_block=""
+  # Folders a root workspace already installs (package.json "workspaces", pnpm-workspace.yaml) are skipped, as are
+  # hidden tool folders (.opencode, .github): webapp 2026-12-04, a stray package-lock.json in a bun workspace
+  # member made mremote run npm ci there.
+  ws_globs=$(git -C "$root" show "$rev:package.json" 2>/dev/null | jq -r '(.workspaces | if type=="object" then .packages else . end) // [] | .[]' 2>/dev/null)
+  ws_globs+=$'\n'$(git -C "$root" show "$rev:pnpm-workspace.yaml" 2>/dev/null | sed -nE "s/^[[:space:]]*-[[:space:]]*['\"]?([^'\"]+)['\"]?[[:space:]]*$/\\1/p")
+  in_ws() { local d=$1 g; [ -n "$d" ] || return 1; while read -r g; do [ -n "$g" ] && [[ "$d" == $g ]] && return 0; done <<<"$ws_globs"; return 1; }
+  n_inst=0
+  while read -r dir; do
+    case "/$dir/" in */.*/*) continue ;; esac
+    in_ws "$dir" && continue
+    [ "$n_inst" -lt 12 ] || break                     # the cap counts real installs, after the skips
+    install_block+=$(install_for "$dir")$'\n'; n_inst=$((n_inst + 1))
+  done < <(
+    git -C "$root" ls-tree -r --name-only "$rev" | grep -E '(^|/)(bun\.lockb?|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.toml)$' \
+      | grep -vE '(^|/)(node_modules|vendor|third_party)/' | xargs -r -n1 dirname | sed 's#^\.$##' | sort -u)
+  install_block+=$'\n''[ -d infra/alchemy ] && (cd infra/alchemy && bun install --silent >/dev/null 2>&1)'
+fi
+# The Bun this repo runs (search-app 2026-12-07: with no .bun-version it got atlas's 1.4.4, on which two admin-ui
+# Angular JIT tests hang; its CI and lanes use 1.3.9): MREMOTE_BUN, the revision's .bun-version, a bun@<v> in its
+# package.json (packageManager / engines), ~/.config/orchestrate/<repo>/bun-version, else this machine's own Bun.
+bunv=${MREMOTE_BUN:-}
+[ -n "$bunv" ] || bunv=$(git -C "$root" show "$rev:.bun-version" 2>/dev/null | tr -d '[:space:]')
+[ -n "$bunv" ] || bunv=$(git -C "$root" show "$rev:package.json" 2>/dev/null | jq -r '(.packageManager // "" | capture("^bun@(?<v>[0-9][0-9.]*)").v) // (.engines.bun // "" | capture("(?<v>[0-9]+\\.[0-9]+\\.[0-9]+)").v) // empty' 2>/dev/null)
+[ -n "$bunv" ] || bunv=$({ tr -d "[:space:]" < "$HOME/.config/orchestrate/$repo_name/bun-version"; } 2>/dev/null)
+bunv=${bunv:-$BUN_V}
+# The deployed commits' objects, indexed, grafted shallow (their real ids resolve, their parents are not needed) and
+# checked whole; then ATLAS_DEPLOYED_SHA for the command. Only when there is something to ship.
+deployed_ship=""
+[ -n "$dkey" ] && deployed_ship=$(cat <<EOF
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/$dkey /tmp/$key-deployed.pack && git index-pack --stdin </tmp/$key-deployed.pack >/dev/null \
+  || { echo "mremote: the deployed commit's objects did not arrive"; exit 1; }
+rm -f /tmp/$key-deployed.pack
+for s in ${deployed//,/ }; do
+  touch .git/shallow; grep -qx \$s .git/shallow || echo \$s >> .git/shallow
+  git update-ref refs/mremote/deployed/\$s \$s
+  # Every object of its tree present: rev-list stops on a missing tree, cat-file reports a missing blob.
+  git rev-list --objects --no-walk \$s > /tmp/$key-deployed.objs 2>/dev/null \
+    && [ "\$(cut -d' ' -f1 /tmp/$key-deployed.objs | git cat-file --batch-check | awk '/ missing\$/ { n++ } END { print n + 0 }')" = 0 ] \
+    || { echo "mremote: the deployed commit \$s arrived incomplete"; exit 1; }
+  rm -f /tmp/$key-deployed.objs
+done
+export ATLAS_DEPLOYED_SHA=$deployed
+EOF
+)
+# MREMOTE_PULL on the instance: the listed paths (worktree-relative), unless they total over MREMOTE_PULL_MAX_MB.
+pull_block=""
+if [ "${#pulls[@]}" -gt 0 ]; then
+  pq=$(printf '%q ' "${pulls[@]}")
+  pull_block=$(cat <<EOF
+if cd /work/$key; then
+  pm=0; for p in $pq; do [ -e "\$p" ] && pm=\$((pm + \$(du -sm "\$p" | cut -f1))); done
+  if [ "\$pm" -gt $PULL_MAX ]; then echo "mremote: not pulling back MREMOTE_PULL: \${pm} MB is over MREMOTE_PULL_MAX_MB=$PULL_MAX (raise it, or pull less)" >&2
+  else tar -czf /tmp/$key-pull.tgz --ignore-failed-read $pq 2>/dev/null; aws s3 cp --quiet /tmp/$key-pull.tgz s3://$MREMOTE_BUCKET/$pkey; fi
+  rm -f /tmp/$key-pull.tgz
+fi
+EOF
+)
+fi
+nonce=$(date +%s%N)
+# Usage (variants plan 2026-12-09: sizes are tuned from it): the instance's memory in use (MemTotal - MemAvailable)
+# and CPU busy % (/proc/stat deltas) every 5 s while the command runs; one marker line on stderr after, which this
+# turns into the "mremote: usage …" line.
+ustart=$(cat <<'U'
+__us=/tmp/@K@-usage; rm -f $__us
+__sample() { awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^cpu /{b=$2+$3+$4+$7+$8+$9; i=$5+$6} END{print t-a, t, b, i}' /proc/meminfo /proc/stat >>$__us 2>/dev/null; }
+__sample; ( while sleep 5; do __sample; done ) </dev/null >/dev/null 2>&1 & __usp=$!
+U
+)
+uend=$(cat <<'U'
+kill $__usp 2>/dev/null; wait $__usp 2>/dev/null; __sample
+awk 'NR > 1 { db = $3 - pb; di = $4 - pi; if (db + di > 0) { x = 100 * db / (db + di); j = n++; while (j > 0 && c[j-1] > x) { c[j] = c[j-1]; j-- } c[j] = x } }
+  { if ($1 > pm) pm = $1; t = $2; pb = $3; pi = $4 }
+  END { if (NR) { k = 0.95 * n; k = (k == int(k)) ? k : int(k) + 1; if (k < 1) k = 1; printf "MREMOTE-USAGE-@N@ %d %d %.0f %s\n", pm, t, (n ? c[k-1] : 0), m } }' m="$(uname -m)" $__us >&2
+rm -f $__us
+U
+)
+ustart=${ustart//@K@/$key}; uend=${uend//@N@/$nonce}
+# The instance's settings, rewritten each run (the watchdog reads them); with variants on, a watchdog from before them
+# (5 idle minutes and a prune baked in) is replaced, and a root volume grown since boot (modify-volume) is used.
+inst_block=""
+if [ "$FLEET" != us ]; then
+  inst_block="printf 'IDLE_MIN=%s\nHARD_MIN=%s\nPRUNE=%s\n' $IDLE $HARD $PRUNE > /etc/mremote.env"
+  if [ -n "$VARIANT" ]; then
+    inst_block+=$'\n'$(cat <<'U'
+grep -q 'mremote-watchdog v2' /usr/local/bin/mremote-boot 2>/dev/null || { echo @WD@ | base64 -d > /usr/local/bin/mremote-boot && chmod +x /usr/local/bin/mremote-boot && systemctl restart mremote-boot && sleep 2; }
+[ -e /run/mremote.grown ] || { rd=$(findmnt -no SOURCE /); growpart /dev/$(lsblk -no PKNAME $rd) $(cat /sys/class/block/${rd##*/}/partition) >/dev/null 2>&1 && xfs_growfs -d / >/dev/null 2>&1; touch /run/mremote.grown; }
+U
+)
+    inst_block=${inst_block//@WD@/$(watchdog | base64 -w0)}
+  fi
+fi
+revtree=$(git -C "$root" rev-parse "$rev^{tree}")
+make_run() { # the scripts for this attempt (they depend on the bundle shipped: bkey, thin)
+  local miss="exit 1" fetch=""
+  [ "$thin" = 1 ] && miss="{ echo MREMOTE-NEED-FULL-$nonce; exit 86; }"   # the instance lacks <prev>: ship full
+  [ -n "$bkey" ] && fetch="aws s3 cp --quiet s3://$MREMOTE_BUCKET/$bkey /tmp/$key.bundle && git fetch -q /tmp/$key.bundle \"+refs/mremote/$key/*:refs/mremote/in/*\" || $miss"   # every ref the bundle has (a thin one omits a base it does not change)
+  work=$(cat <<EOF
+set -o pipefail
+w=/work/$key; mkdir -p \$w; touch \$w; cd \$w
+# Other lanes' dirs stay (warm node_modules, target/) until free disk is under MREMOTE_WORK_FREE_GB: least recently used go.
+for d in \$(ls -1tr /work); do
+  f=\$(df -BG --output=avail /work 2>/dev/null | tail -1 | tr -dc 0-9); [ -n "\$f" ] && [ "\$f" -lt $WORK_FREE ] || break
+  [ "\$d" = "$key" ] && continue
+  rm -rf "/work/\$d" && echo "mremote: evicted /work/\$d (\${f} GB free)" >&2
+done
+# Still short (this lane alone, or docker's images and caches): old docker data and the shared build dirs go too.
+f=\$(df -BG --output=avail /work 2>/dev/null | tail -1 | tr -dc 0-9)
+if [ -n "\$f" ] && [ "\$f" -lt $WORK_FREE ]; then
+  docker system prune -af --filter until=24h >/dev/null 2>&1; rm -rf /work/.*-target 2>/dev/null
+  echo "mremote: low disk (\${f} GB free): pruned docker data and shared build dirs (now \$(df -BG --output=avail /work | tail -1 | tr -dc 0-9) GB)" >&2
+fi
+# Python >= 3.11 first on PATH (search-app 2026-12-07: AL2023's 3.9 can't fromisoformat a trailing Z); /usr/bin/python3
+# stays the system's for dnf.
+export PATH=/usr/local/bin:\$PATH
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null \
+  || { dnf install -y -q python3.11 >>/tmp/$key-install.log 2>&1 && ln -sf /usr/bin/python3.11 /usr/local/bin/python3; }
+[ -d .git ] || { git init -q; git config user.email r@l; git config user.name r; }
+$fetch
+rm -f /tmp/$key.bundle
+git cat-file -e $H^{commit} 2>/dev/null && git cat-file -e $B^{commit} 2>/dev/null || $miss
+git update-ref refs/mremote/head $H && git update-ref refs/remotes/origin/main $B $([ "$dbase" = origin/main ] || echo "&& git update-ref refs/remotes/$dbase $B") || exit 1
+git checkout -q -f -B $branch $H || exit 1
+# Exactly the revision shipped (MREMOTE_REV, else HEAD): its tree, before the overlay.
+[ "\$(git rev-parse HEAD^{tree})" = $revtree ] || { echo "mremote: the checkout is not ${rev:0:12}'s tree"; exit 1; }
+git clean -qfdx -e node_modules -e '**/node_modules' -e .bun -e target
+aws s3 cp --quiet s3://$MREMOTE_BUCKET/$okey /tmp/$key-ov.tgz && mkdir -p /tmp/$key-ov && tar -xzf /tmp/$key-ov.tgz -C /tmp/$key-ov
+[ -s /tmp/$key-ov/changes.patch ] && git apply --binary --whitespace=nowarn /tmp/$key-ov/changes.patch
+tar -xzf /tmp/$key-ov/untracked.tgz -C \$w
+[ -f /tmp/$key-ov/script.sh ] && { install -m 755 /tmp/$key-ov/script.sh /tmp/$key-script.sh; rm -rf /tmp/$key-logs; mkdir -p /tmp/$key-logs; }
+rm -rf /tmp/$key-ov /tmp/$key-ov.tgz
+$deployed_ship
+# mremote: install
+$install_block
+$ustart
+cd \$w/$rel && $cmd; rc=\$?
+$uend
+touch /work/$key
+$pull_block
+if [ -d /tmp/$key-logs ]; then tar -czf /tmp/$key-logs.tgz -C /tmp/$key-logs . && aws s3 cp --quiet /tmp/$key-logs.tgz s3://$MREMOTE_BUCKET/$lkey; rm -rf /tmp/$key-logs /tmp/$key-logs.tgz /tmp/$key-script.sh; fi
+exit \$rc
+EOF
+)
+  local work64; work64=$(printf '%s' "$work" | base64 -w0)
+  run=$(cat <<EOF
+set -o pipefail
+# A fresh instance may still be installing its toolchain: wait for the boot unit's ready marker.
+for i in \$(seq 1 120); do [ -f /run/mremote.ready ] && break; sleep 5; done
+[ -f /run/mremote.ready ] || { echo "mremote: instance never became ready"; exit 1; }
+touch /run/mremote.busy /run/mremote.last /run/mremote.used
+$inst_block
+shutdown -c 2>/dev/null; shutdown -h +$(( JOBTO / 60 + 5 )) 2>/dev/null
+trap 'rm -f /run/mremote.busy; touch /run/mremote.last; shutdown -c 2>/dev/null; shutdown -h +$HARD 2>/dev/null' EXIT
+export AWS_DEFAULT_REGION=${MREMOTE_REGION:-us-east-1} PATH=/usr/local/bin:\$PATH ATLAS_TEST_SHARDS=\${ATLAS_TEST_SHARDS:-8} CI=1
+$([ "$GPU" = 1 ] && echo 'export BROWSER_PATH=/usr/local/bin/chrome-gpu')
+# Same Node as the orchestrator's machine (Angular's CLI needs a recent one): installed once, kept on disk.
+na=\$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')
+[ "\$(node --version 2>/dev/null)" = "v24.19.0" ] || { curl -fsSL https://nodejs.org/dist/v24.19.0/node-v24.19.0-linux-\$na.tar.xz -o /tmp/node.txz && tar -xJf /tmp/node.txz -C /usr/local --strip-components=1 && rm -f /tmp/node.txz; }
+# The revision's Bun (.bun-version), whatever the image baked.
+[ "\$(bun --version 2>/dev/null)" = "$bunv" ] || curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v$bunv" >/dev/null 2>&1
+echo $work64 | base64 -d > /tmp/mremote-work.sh && chmod 755 /tmp/mremote-work.sh
+if id gate >/dev/null 2>&1 && [ "$FLEET" = us ]; then
+  mkdir -p /work && chown gate:gate /work
+  sudo -u gate -H env AWS_DEFAULT_REGION=\$AWS_DEFAULT_REGION PATH=\$PATH ATLAS_TEST_SHARDS=\$ATLAS_TEST_SHARDS CI=1 bash /tmp/mremote-work.sh
+else
+  HOME=/root bash /tmp/mremote-work.sh
+fi
+EOF
+)
+}
+
+# --- the instance, the run ------------------------------------------------------------------
+# The instance is acquired only once the code is shipped (webapp 2026-12-06: acquired first, a fresh overflow
+# instance's idle watchdog (MREMOTE_IDLE_MIN after boot) terminated it while a large bundle uploaded, and SendCommand
+# then failed with InvalidInstanceId "not in a valid state"; every webapp gate fell back to local).
+alive() { [ "$(state_of "$1")" = running ] && online "$1"; }
+get_instance() { # [ondemand] → id
+  if [ "$FLEET" = us ]; then
+    id=$(acquire_us) || aws_unavailable "the gate fleet gave no instance"
+    trap 'gate release "$key" "$id" >/dev/null 2>&1' EXIT   # a fresh instance a run (2026-11-26), released however it ends
+    return 0
+  fi
+  local arc acq=acquire; [ -n "$VARIANT" ] && acq=acquire_v
+  id=$($acq "${1:-}"); arc=$?
+  case $arc in 0) [ -n "$id" ] || aws_unavailable "no instance id" ;;
+    3) aws_unavailable "$([ -n "$VARIANT" ] && echo "the $VARIANT/$ARCH instances (max $VMAX, on-demand $ODMAX)" || echo "all $MAX instances (MREMOTE_MAX_INSTANCES)") stayed busy for ${CAP_WAIT}m" ;;
+    *) aws_unavailable "EC2 gave no instance (pool, spot and on-demand launches all failed)" ;; esac
+  # Gone while it was readied (the idle watchdog, a spot reclaim): this lane's own again (a stopped pool instance
+  # restarts in ~30 s), then on-demand.
+  if ! alive "$id"; then
+    log "$id is no longer running and online ($(state_of "$id")); acquiring another"
+    id=$($acq "${1:-}") && [ -n "$id" ] && alive "$id" && return 0
+    id=$($acq ondemand) && [ -n "$id" ] || aws_unavailable "no instance stayed up for the run"
+  fi
+}
+release_failed() { [ "$FLEET" = us ] && gate release "$key" "$id" >/dev/null 2>&1; trap - EXIT; return 0; }
+
+full=""; mode=""; retried=0
+aws s3 cp --quiet "${P[@]}" "$ov.tgz" "s3://$MREMOTE_BUCKET/$okey" || { rm -rf "$ov" "$ov.tgz"; aws_unavailable "the overlay upload to s3://$MREMOTE_BUCKET failed"; }
+rm -rf "$ov" "$ov.tgz"
+while :; do
+  ship $full
+  get_instance $mode
+  # Shipped thin for an instance this lane did not get: the full bundle instead, then the instance again.
+  if [ "$thin" = 1 ] && [ "$id" != "${sid:-}" ]; then log "got $id, not ${sid:-the last one}: shipping the full bundle"; prev=""; full=full; continue; fi
+  make_run
+  # Where SSM writes this run's output: on the gate fleet, the instance's own session prefix (`<role id>:<instance id>`,
+  # its aws:userid), the only place its role may write, so no other guest can replace it.
+  outp="out/$key"
+  if [ "$FLEET" = us ]; then
+    roleid=$(cat "$state/ci-gate-role-id" 2>/dev/null) || roleid=""
+    [ -n "$roleid" ] || { roleid=$(aws iam get-role --profile test --role-name atlas-ci-gate --query Role.RoleId --output text) && echo "$roleid" > "$state/ci-gate-role-id"; } || aws_unavailable "cannot read the gate role's id"
+    outp="out/$roleid:$id"
+  fi
+  b64=$(printf '%s' "$run" | base64 -w0)
+  params=$(jq -nc --arg c "echo $b64 | base64 -d > /tmp/mremote-run.sh && bash /tmp/mremote-run.sh" --arg t "$JOBTO" '{commands:[$c],executionTimeout:[$t]}')
+  st=""; rc=""; out=""
+  if cid=$(aws ssm send-command "${P[@]}" --instance-ids "$id" --document-name AWS-RunShellScript --parameters "$params" \
+      --timeout-seconds 600 --output-s3-bucket-name "$MREMOTE_BUCKET" --output-s3-key-prefix "$outp" --query Command.CommandId --output text) && [ -n "$cid" ]; then
+    log "running on $id ($TYPE): $*"
+    n=0
+    while :; do
+      st=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id "$id" --query Status --output text 2>/dev/null)
+      case "$st" in Pending|InProgress|Delayed|"") ;; *) break ;; esac
+      # An instance that stopped or was reclaimed under the run leaves the command InProgress until its timeout.
+      n=$((n + 1)); if [ $((n % 6)) = 0 ]; then s=$(state_of "$id"); [ -n "$s" ] && [ "$s" != running ] && { st=InstanceGone; break; }; fi
+      sleep $([ "$n" -lt 15 ] && echo 2 || echo 10)   # short commands return in seconds: poll fast at first
+    done
+    [ "$st" = InstanceGone ] || rc=$(aws ssm get-command-invocation "${P[@]}" --command-id "$cid" --instance-id "$id" --query ResponseCode --output text 2>/dev/null)
+    pre="$outp/$cid/$id/awsrunShellScript/0.awsrunShellScript"
+    out=$(aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stdout" - 2>/dev/null)
+  else
+    log "send-command to $id failed"; st=Undeliverable
+  fi
+  if [[ "$out" = *MREMOTE-NEED-FULL-$nonce* ]] && [ -z "$full" ]; then
+    log "$id no longer has ${prev:0:12} for this lane: shipping the full bundle"; prev=""; full=full; continue
+  fi
+  # The instance died before or under the run (not the command failing): once more, on a fresh on-demand instance.
+  if [ "$st" != Success ] && { [ "$st" = InstanceGone ] || [ "$st" = Undeliverable ] || [ "$st" = DeliveryTimedOut ] || [ -z "$rc" ] || [ "$rc" = -1 ]; } && ! alive "$id"; then
+    if [ "$retried" = 0 ]; then
+      log "$id died under the run ($st, $(state_of "$id")): running it again on an on-demand instance"
+      release_failed; retried=1; mode=ondemand; prev=""; full=full; continue
+    fi
+    printf '%s' "$out"
+    aws_unavailable "the run's instance died twice (last $id: $st)"
+  fi
+  break
+done
+printf '%s' "$out"; [ -n "$out" ] && [ "${out: -1}" != $'\n' ] && echo
+uline=""
+if [ -n "${pre:-}" ]; then
+  rerr=$(aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pre/stderr" - 2>/dev/null)
+  uline=$(grep -m1 "^MREMOTE-USAGE-$nonce " <<<"$rerr"); rerr=$(grep -v "^MREMOTE-USAGE-$nonce " <<<"$rerr")
+  [ -n "$rerr" ] && printf '%s\n' "$rerr" >&2
+fi
+if [ "$FLEET" != us ]; then
+  set_used "$id"
+  # What this instance now has for this lane: the next run there ships only what changed since.
+  case "$rc" in ''|-1) ;; *) git -C "$root" update-ref "refs/mremote/$key/shipped$rsfx" "$H" && echo "$id $H" > "$shipped" ;; esac
+fi
+if [ "${#pulls[@]}" -gt 0 ]; then
+  # Each listed path that came back replaces the local one (a stale dist/ is not merged into).
+  tp=$(mktemp)
+  if aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$pkey" "$tp" 2>/dev/null && ents=$(tar -tzf "$tp" 2>/dev/null); then
+    got=()
+    for p in "${pulls[@]}"; do
+      p=${p%/}
+      awk -v p="$p" '$0==p || $0==p"/" || index($0, p"/")==1 {f=1} END {exit !f}' <<<"$ents" || continue
+      rm -rf -- "${root:?}/$p"; got+=("$p")
+    done
+    if tar -xzf "$tp" -C "$root" && [ "${#got[@]}" -gt 0 ]; then log "pulled back: ${got[*]}"; else log "nothing pulled back for: ${MREMOTE_PULL}"; fi
+  else log "nothing pulled back for: ${MREMOTE_PULL} (see above)"; fi
+  rm -f "$tp"
+fi
+if [ -n "$script_dir" ]; then
+  tl=$(mktemp) && aws s3 cp --quiet "${P[@]}" "s3://$MREMOTE_BUCKET/$lkey" "$tl" 2>/dev/null && tar -xzf "$tl" -C "$script_dir" \
+    && find "$script_dir" -type f -newer "$tl" -o -type f -name '*.log' | while read -r f; do sed -i -e "s#/work/$key#$root#g" -e "s#/tmp/$key-logs#$script_dir#g" "$f" 2>/dev/null; done
+  rm -f "$tl"
+fi
+[ "$st" = Success ] || log "status $st"
+# The run's usage, last (mrun reads it into its decision log).
+if [ -n "$uline" ]; then
+  read -r _ upk utot ucpu uarch <<<"$uline"
+  [ "$uarch" = aarch64 ] && uarch=arm64
+  uv=$VARIANT; [ -n "$uv" ] || uv=$([ "$GPU" = 1 ] && echo gpu || { [ "$FLEET" = us ] && echo us || echo legacy; })
+  itype=$(aws ec2 describe-instances "${P[@]}" --instance-ids "$id" --query 'Reservations[0].Instances[0].InstanceType' --output text 2>/dev/null)
+  log "usage peak-mem $(awk -v p="$upk" -v t="$utot" 'BEGIN { printf "%.1f/%.1f", p / 1048576, t / 1048576 }') cpu-p95 ${ucpu}% variant $uv arch ${uarch:-$ARCH} type ${itype:-$TYPE}"
+fi
+case "$rc" in ''|-1) [ "$st" = Success ] && exit 0; exit 1 ;; *) exit "$rc" ;; esac

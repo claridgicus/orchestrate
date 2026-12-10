@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# mpane <verb> …: one way to talk to a lane's terminal, whichever host runs it.
+#   New lanes (2026-11-10): herdr-app + herdr-core, addressed by core terminal (`t12`).
+#   Old lanes, until they finish: the old herdr 0.9, addressed `w8J:p1`.
+#
+#   mpane read <addr> [lines]      the screen plus [lines] of history (default 0)
+#   mpane send <addr> <text>       paste the text and press enter (hc: --force, so a blocked agent gets it too)
+#   mpane keys <addr> <key>…       press keys: enter, esc, up, down, tab, ctrl+c (old herdr names mapped)
+#   mpane agents                   every agent terminal: <addr>\t<status>\t<cwd>  (status: working|blocked|idle|done)
+#                                  (with a pane, and the team's headless ones: lanes, managers, merge; 2026-12-07)
+#   mpane ready <addr>             exit 0 when the terminal can take a typed line right now: its turn is over (idle/done,
+#                                  or `working` only on background shells/monitors with a finished turn on screen) and
+#                                  its prompt box is empty. Otherwise exit 1 and print why (blocked, a turn in progress,
+#                                  a draft in the prompt box). The screen checks are anchored on the prompt box; a herdr
+#                                  0.9 pane is never ready (its box can't be checked). `send` is `hc send --force`: text plus Enter whatever the
+#                                  state, so ask this immediately before every unattended send (merge-watchdog relay,
+#                                  2026-11-28: a merge session with its watches armed reads `working` for good, and its
+#                                  prompt box held a draft a send would have submitted)
+#   mpane tab <addr>               the herdr-app tab id holding a core terminal (nothing for a headless one: mopen)
+#   mpane state <addr>             what runs in the terminal, one word: agent (a session with a status), shell (the
+#                                  agent exited: a plain shell is in the foreground), gone (no such terminal, or it
+#                                  finished), unknown (anything else, herdr unreachable, an old herdr 0.9 pane).
+#                                  mdone takes shell/gone as a finished doer (mail-app 2026-12-07: 9+ landed lanes sat
+#                                  unclosed because their doers had exited to a shell)
+set -uo pipefail
+verb=${1:?usage: mpane read|send|keys|agents|tab …}; shift
+old() { [[ "$1" == *:p* ]]; }
+# Who a terminal is, from the registries the tools keep: "<repo> <role>" (orch, merge, lead:<lane>, doer:<lane>), or
+# nothing for a terminal that isn't a registered team member (2026-12-05: search-app's orch typed `aws login` into
+# marketing-site's orchestrator, taking it for an idle shell).
+role_of() {
+  local t=$1 c f r rt rp n
+  [ -n "$t" ] || return 1
+  c="$HOME/.cache/orchestrate"
+  for f in "$c"/orch/*/terminal; do [ -f "$f" ] && [ "$(awk '{print $1}' "$f")" = "$t" ] && { echo "$(basename "$(dirname "$f")") orch"; return 0; }; done
+  for f in "$c"/merge/*/terminal; do [ -f "$f" ] && [ "$(awk '{print $1}' "$f")" = "$t" ] && { echo "$(basename "$(dirname "$f")") merge"; return 0; }; done
+  for f in "$c"/leads/*; do [ -f "$f" ] || continue; read -r rt _ r < "$f"; [ "$rt" = "$t" ] && { echo "$r lead:$(basename "$f")"; return 0; }; done
+  for f in "$c"/lanes/*; do
+    [ -f "$f" ] || continue; read -r rt _ rp _ < "$f"; [ "$rt" = "$t" ] || continue
+    n=$(basename "$f"); r=$(basename "$rp"); r=${r%-"$n"}
+    echo "$r doer:$n"; return 0
+  done
+  return 1
+}
+# guard <target> <flags…>: may this session type into <target>? Yes for the watchdog and other scripts (no sender
+# terminal), and for a registered member of the sender's own repo team. --cross allows another repo's team, --any a
+# terminal that isn't a registered team member (a plain shell, someone's own session). MPANE_UNGUARDED=1 skips it.
+guard() {
+  local tgt=$1 cross=$2 any=$3 me tr sr
+  [ "${MPANE_UNGUARDED:-0}" = 1 ] && return 0
+  me=${HC_TERMINAL_ID:-}; [ -n "$me" ] || return 0
+  [ "$me" = "$tgt" ] && return 0
+  tr=$(role_of "$tgt") || { [ "$any" = 1 ] && return 0; echo "mpane: refused: $tgt isn't a registered team member (orch, merge, a lane manager or doer). It may be someone else's session or a plain shell; check with \`mpane read $tgt\`, then pass --any if you really mean it." >&2; return 1; }
+  sr=$(role_of "$me" | cut -d' ' -f1)
+  if [ -z "$sr" ]; then
+    local common; common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && sr=$(basename "$(dirname "$common")")
+  fi
+  [ "${tr%% *}" = "$sr" ] && return 0
+  [ "$cross" = 1 ] && return 0
+  echo "mpane: refused: $tgt is ${tr#* } of ${tr%% *}, not of ${sr:-your repo}. Use the bus for another repo's team (mevent send ${tr%% *} …), or pass --cross if you really mean to type there." >&2
+  return 1
+}
+case "$verb" in
+  read)
+    a=$1; n=${2:-0}
+    if old "$a"; then herdr pane read "$a" 2>/dev/null; else hc read "$a" --lines "$n" 2>/dev/null; fi ;;
+  send)
+    # --raw (2026-12-03, acme-integration): typed exactly, without hc's sender wrapper. From a pane with
+    # HC_TERMINAL_ID set, hc send wraps the text as <hc from="tX">…</hc>: fine for a message to a Claude, wrong for a
+    # slash command (Claude reads "/exit" as a message) or a shell line (bash gets a syntax error). A text starting
+    # with "/" is always sent raw.
+    raw=0; cross=0; any=0
+    while :; do case "${1:-}" in --raw) raw=1; shift ;; --cross) cross=1; shift ;; --any) any=1; shift ;; *) break ;; esac; done
+    a=$1; shift; text="$*"
+    guard "$a" "$cross" "$any" || exit 3
+    [ "${text:0:1}" = / ] && raw=1
+    if old "$a"; then herdr pane send-text "$a" "$text" && herdr pane send-keys "$a" Enter
+    elif [ "$raw" = 1 ]; then env -u HC_TERMINAL_ID -u HC_SCOPE hc send --force "$a" "$text" >/dev/null
+    else hc send --force "$a" "$text" >/dev/null; fi ;;
+  keys)
+    cross=0; any=0
+    while :; do case "${1:-}" in --cross) cross=1; shift ;; --any) any=1; shift ;; *) break ;; esac; done
+    a=$1; shift
+    guard "$a" "$cross" "$any" || exit 3
+    if old "$a"; then
+      for k in "$@"; do
+        case "$k" in enter) k=Enter ;; esc) k=Escape ;; up) k=Up ;; down) k=Down ;; tab) k=Tab ;; esac
+        herdr pane send-keys "$a" "$k"
+      done
+    else
+      ks=(); for k in "$@"; do case "$k" in Enter) k=enter ;; Escape) k=esc ;; Up) k=up ;; Down) k=down ;; Tab) k=tab ;; esac; ks+=("$k"); done
+      hc keys "$a" "${ks[@]}" >/dev/null
+    fi ;;
+  agents)
+    # Old herdr's agents (still running lanes)…
+    herdr agent list 2>/dev/null | jq -r '.result.agents[]? | "\(.pane_id)\t\(.agent_status)\t\(.cwd)"'
+    # …and herdr-app's: status from the app's model, cwd from the core.
+    # A session whose turn died on an API error (the gateway out of accounts, a 429) is "error", not "blocked":
+    # herdr-app shows it as blocked, and the watchdog took that for "waiting on the user's answer" (webapp
+    # 2026-12-04: a 3h false alarm). hc's own status says error; mwatchdog's check_errored resumes those.
+    cwds=$(hc ls --json 2>/dev/null | jq -r '.terminals[]? | select(.state == "live") | "\(.address)\t\(.cwd)\t\(.status // "")"')
+    # One awk join each (2026-12-07: an awk per terminal per lookup made this take ~45 s on a loaded machine).
+    app=$(herdr-app ls 2>/dev/null | jq -r '.spaces[]?.tabs[]?.terminals[]? | select(.status != null) | "\(.terminal)\t\(.status)"')
+    shown=$(awk -F'\t' 'NR==FNR {cwd[$1]=$2; hs[$1]=$3; next} $1 != "" {s=$2; if (hs[$1]=="error") s="error"; printf "%s\t%s\t%s\n", $1, s, cwd[$1]}' \
+      <(printf '%s\n' "$cwds") <(printf '%s\n' "$app"))
+    [ -n "$shown" ] && printf '%s\n' "$shown"
+    # …and the team's headless terminals (2026-12-07: doers, lane managers and merge orchestrators start with no
+    # pane, mtab), which the window doesn't list: hc's own status. Only registered team members (lane, lead, merge and
+    # orch records), not every helper a session started with hc run. One on another machine (mjob --on, `mac/t9`)
+    # isn't in this hc's list: asked by address, unless mhost marks that machine down (hosts/<m>.down) or it already
+    # failed once in this call (each lookup waited 15 s; three lanes on a down Mac cost every call 45 s).
+    c="$HOME/.cache/orchestrate"
+    team=$(cat "$c"/lanes/* "$c"/leads/* "$c"/merge/*/terminal "$c"/orch/*/terminal 2>/dev/null | awk '$1 ~ /^([A-Za-z0-9_-]+\/)?t[0-9a-z]+$/ {print $1}' | sort -u)
+    awk -F'\t' 'FILENAME == ARGV[1] {seen[$1]=1; next} FILENAME == ARGV[2] {cwd[$1]=$2; st[$1]=$3; next}
+      $1 !~ /\// && !($1 in seen) && ($1 in cwd) && st[$1] != "" {printf "%s\t%s\t%s\n", $1, st[$1], cwd[$1]}' \
+      <(printf '%s\n' "$shown") <(printf '%s\n' "$cwds") <(printf '%s\n' "$team")
+    dead=" "
+    for t in $(grep / <<<"$team"); do
+      m=${t%%/*}
+      [[ "$dead" == *" $m "* ]] && continue
+      [ -e "$c/hosts/$m.down" ] && { dead+="$m "; continue; }
+      j=$(timeout 5 hc get "$t" 2>/dev/null) || { dead+="$m "; continue; }
+      [ "$(jq -r '.state // empty' <<<"$j")" = live ] || continue
+      cw=$(jq -r '.cwd // empty' <<<"$j"); st=$(jq -r '.status.state // empty' <<<"$j")
+      [ -n "$st" ] && printf '%s\t%s\t%s\n' "$t" "$st" "$cw"
+    done ;;
+  ready)
+    a=${1:?addr}
+    # herdr 0.9 panes: no screen read here to check the prompt box with, so never ready (fails closed)
+    old "$a" && { echo "old herdr pane: its prompt box can't be checked"; exit 1; }
+    j=$(hc get "$a" 2>/dev/null) || { echo gone; exit 1; }
+    st=$(jq -r '.status.state // empty' <<<"$j"); msg=$(jq -r '.status.msg // ""' <<<"$j")
+    case "$st" in
+      idle|done) need_done=0 ;;
+      # Only background shells/monitors keep it `working`: the turn itself must be over on screen.
+      working) [[ "$msg" == *"still running"* ]] || { echo "turn in progress"; exit 1; }; need_done=1 ;;
+      # A turn that ended on an API error (the gateway's 503 "no auth candidates" when the account pool is spent, a
+      # 429/rate limit, overloaded): the turn is over and the prompt is back, so it can take a "continue"
+      # (2026-12-03: 47 sessions sat in error after the pool ran out). Any other error is not ready.
+      error) [[ "$msg" =~ (API\ Error|auth_not_found|rate.limit|429|503|529|overloaded) ]] || { echo "error"; exit 1; }; need_done=0 ;;
+      *) echo "${st:-gone}"; exit 1 ;;
+    esac
+    screen=$(hc read "$a" --lines 0 2>/dev/null | grep -v '^[[:space:]]*$')
+    [ "$need_done" = 1 ] && grep -q 'esc to interrupt' <<<"$screen" && { echo "turn in progress"; exit 1; }
+    # Anchored on the prompt box, never a window of lines. The box is: a rule, the ❯ line, a rule. The ❯ line
+    # must be empty and the next line the box's own rule (anything between is a multi-line draft). For a
+    # `working` pane the turn must be over: the last line above the box, after any todo list, is Claude's
+    # finished-turn status line, "<spinner glyph> <verb> for Ns · done H:MM" (tool output that merely says
+    # "· done 3:45", or a new turn running below an old done line, is not it).
+    why=$(LC_ALL=C awk -v need_done="$need_done" '
+      { L[++n] = $0 }
+      function rule(x) { return x ~ /^[ \t]*(\342\224\200)+[ \t]*$/ }
+      END {
+        p = 0; for (i = n; i >= 1; i--) if (L[i] ~ /^[ \t]*\342\235\257/) { p = i; break }
+        if (!p) { print "no prompt box"; exit }
+        if (p < 2 || !rule(L[p - 1])) { print "no prompt box"; exit }
+        rest = L[p]; sub(/^[ \t]*\342\235\257/, "", rest); gsub(/\302\240/, "", rest); gsub(/[ \t]/, "", rest)
+        # A greyed-out placeholder is not a draft: after an API error the empty box shows "Resend your message to try
+        # again" (2026-12-05: 19 sessions sat 18h in error because every resume took it for a draft).
+        if (rest == "Resendyourmessagetotryagain") rest = ""
+        if (rest != "") { print "draft in the prompt box"; exit }
+        if (p == n || !rule(L[p + 1])) { print "draft in the prompt box"; exit }
+        if (need_done) {
+          k = p - 2
+          # a todo list under the done line: "  ⎿  ☒ step", "     ☐ step" (☐ ☒ ◻ ◼ ✔)
+          while (k >= 1 && L[k] ~ /^[ \t]*(\342\216\277[ \t]*)?(\342\230\220|\342\230\222|\342\227\273|\342\227\274|\342\234\224)/) k--
+          # spinner glyphs: ✻ ✶ ✳ ✢ ✽ · *
+          if (k < 1 || L[k] !~ /^[ \t]*(\342\234\273|\342\234\266|\342\234\263|\342\234\242|\342\234\275|\302\267|\*) .* \302\267 done [0-9][0-9]?:[0-9][0-9]/) { print "turn in progress"; exit }
+        }
+      }' <<<"$screen")
+    [ -z "$why" ] || { echo "$why"; exit 1; }
+    exit 0 ;;
+  state)
+    a=${1:?addr}
+    old "$a" && { echo unknown; exit 0; }
+    j=$(hc get "$a" 2>&1); rc=$?
+    if [ $rc != 0 ]; then
+      # Only hc's own "no such terminal" is gone, and only when herdr-app (reachable) doesn't list it either: a lane on
+      # another machine (mjob --on) lives in that machine's core, which this hc can't see. Anything else is unknown.
+      [ "$(jq -r '.error.kind // empty' <<<"$j" 2>/dev/null)" = not_found ] || { echo unknown; exit 0; }
+      ls=$(herdr-app ls 2>/dev/null) && jq -e '.spaces' >/dev/null 2>&1 <<<"$ls" || { echo unknown; exit 0; }
+      jq -e --arg t "$a" 'any(.spaces[]?.tabs[]?.terminals[]?; .terminal == $t)' >/dev/null 2>&1 <<<"$ls" && echo unknown || echo gone
+      exit 0
+    fi
+    jq -r '
+      if (.state // "") != "live" or .exit_code != null then "gone"
+      elif .status != null then "agent"
+      elif ((.foreground.name // "") | test("^-?(ba|z|da|fi|k|tc|c)?sh$")) then "shell"
+      else "unknown" end' <<<"$j" 2>/dev/null || echo unknown ;;
+  tab)
+    herdr-app ls 2>/dev/null | jq -r --arg t "$1" '.spaces[]?.tabs[]? | select(any(.terminals[]?; .terminal==$t)) | .id' | head -1 ;;
+  *) echo "mpane: unknown verb $verb" >&2; exit 2 ;;
+esac

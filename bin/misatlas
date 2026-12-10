@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# misatlas [dir]: exit 0 when <dir> (default .) is a checkout of atlas, by repo identity: its parent repo is named
+# atlas (a lane, a train worktree, the Mac's mirror atlas.git) or its origin is example-org/atlas.
+# Never by content (2026-12-05: globex-integration adopted atlas's scripts/lint-any.ts through
+# mstandards, and mready, mtrain and mtheme-gate, which had keyed on that file, took it for atlas).
+case "${MISATLAS:-}" in 1) exit 0 ;; 0) exit 1 ;; esac   # test seam: the suites' fixture repos say what they are
+d=${1:-.}
+common=$(git -C "$d" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 1
+case "$common" in */.git) name=$(basename "$(dirname "$common")") ;; *) name=$(basename "$common" .git) ;; esac
+[ "$name" = atlas ] && exit 0
+case "$(git -C "$d" remote get-url origin 2>/dev/null)" in *[/:]example-org/atlas|*[/:]example-org/atlas.git) exit 0 ;; esac
+exit 1

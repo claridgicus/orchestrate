@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# mtab <space-name> <repo> <tab-name> <folder> <command>: start a team terminal (a lane's doer, its manager, the
+# merge orchestrator) running `bash -lc <command>`. Prints JSON {space, tab, terminal}.
+#
+# Headless by default (2026-12-07: "background is fine, because I never want to talk to these windows, I only
+# want the orchestrator to do so"). herdr-app's tab.new/space.new/terminal.open always jump the window to what they
+# make (no flag; feedback sent to herdr asking for one), and launching several lanes flicked the user's window through
+# every new tab. So the terminal starts in herdr-core with no pane and no parent (`hc run --bg`): the window shows
+# nothing, the record's tab is `-`, the orchestrator reads and talks to it with mpane as before, and `mopen` gives it
+# a tab when someone really needs to look. It is named after the tab (`hc attach <name>`; "lead·x" → "lead-x") and
+# labelled orchestrate.repo / orchestrate.role, so `hc ls` says which lane it is.
+#
+# The mode is a switch, kept for when herdr ships a no-focus flag: MLANE_TABS=headless|tab, else the one word in
+# ~/.config/orchestrate/lane-tabs, else headless.
+#
+# tab mode: a herdr-app tab in the repo's space (made on first use) WITHOUT taking the user's view (2026-11-12):
+# the space, tab and pane on screen before are put back after, and the target space's remembered tab is restored too.
+# MTAB_MACHINE=<hc machine> (2026-11-12, lanes on the Mac): the terminal runs on that machine (the folder is a
+# path there). Headless: `hc run --on <machine>`, address `<machine>/tN`. tab mode: a tab in "<space-name>@<machine>".
+set -euo pipefail
+sname=${1:?usage: mtab <space-name> <repo> <tab-name> <folder> <command>} repo=$2 tname=$3 folder=$4 cmd=$5
+m=${MTAB_MACHINE:-}
+mode=${MLANE_TABS:-$(awk 'NF {print $1; exit}' "$HOME/.config/orchestrate/lane-tabs" 2>/dev/null || true)}
+if [ "${mode:-headless}" != tab ]; then
+  san() { printf '%s' "$1" | sed 's/·/-/g' | tr 'A-Z' 'a-z' | LC_ALL=C sed 's/[^a-z0-9_-]/-/g' | cut -c1-32; }
+  # The name must be unique among live terminals: the tab name, else "<space>-<tab>" (merge is per repo), else none.
+  names=("$(san "$tname")" "$(san "$sname-$tname")" "")
+  if [ -n "$m" ]; then on=(--on "$m"); argv=(bash -lc "$cmd")
+  else on=(); sh=${SHELL:-/bin/bash}; argv=("$sh" -ic '"$@"' "$sh" bash -lc "$cmd"); fi   # the env herdr-app gives a tab
+  out=""
+  for n in "${names[@]}"; do
+    out=$(hc run --bg --json --no-parent --no-notify --keep "${on[@]}" --cwd "$folder" ${n:+--name "$n"} \
+      --label "orchestrate.repo=$sname" --label "orchestrate.role=$tname" --label "where=$sname${m:+@$m} / $tname" \
+      -- "${argv[@]}" 2>/dev/null) && [ -n "$(jq -r '.address // empty' <<<"$out" 2>/dev/null)" ] && break
+    out=""
+  done
+  [ -n "$out" ] || { echo '{"error":"hc run did not start the terminal"}'; exit 0; }
+  t=$(jq -r '.address' <<<"$out"); [ -z "$m" ] || [[ "$t" == */* ]] || t="$m/$t"
+  jq -cn --arg t "$t" '{space: null, tab: "-", terminal: $t, headless: true}'
+  exit 0
+fi
+# One mtab at a time (2026-12-07: "it's swapping the focus of herdr-app"): two at once (a lane's doer and its
+# manager start seconds apart, several lanes at a time) interleave, so the second saves the first's new tab as "the
+# view" and puts the user there. The lock spans save → create → restore.
+mkdir -p "$HOME/.cache/orchestrate"
+exec 9>"$HOME/.cache/orchestrate/mtab.lock"; flock -w 60 9 || true
+view=$(herdr-app status 2>/dev/null | jq -c '{space,tab,focused_pane}' 2>/dev/null || echo '{}')
+[ -n "$m" ] && sname="$sname@$m"
+space=$(herdr-app ls | jq -r --arg n "$sname" --arg m "$m" '.spaces[]? | select(.name==$n and (if $m=="" then .machine==null else .machine!=null end)) | .id' | head -1)
+prev=""
+if [ -n "$space" ]; then
+  prev=$(herdr-app ls | jq -r --arg s "$space" '.spaces[]? | select(.id==$s) | .tabs[]? | select(.active) | .id' | head -1)
+else
+  if [ -n "$m" ]; then space=$(herdr-app do space.new --name "$sname" --folder "$repo" --machine "$m" | jq -r '.space')
+    herdr-app do space.rename --id "$space" --name "$sname" >/dev/null 2>&1 || true   # a remote space ignores --name
+  else space=$(herdr-app do space.new --name "$sname" --folder "$repo" | jq -r '.space'); fi
+fi
+out=$(herdr-app do tab.new --space "$space" --name "$tname" --folder "$folder" --argv "$(jq -cn --arg c "$cmd" '["bash","-lc",$c]')")
+q() { herdr-app do "$@" >/dev/null 2>&1 || true; }
+[ -n "$prev" ] && q tab.select --id "$prev"
+s=$(jq -r '.space // empty' <<<"$view"); t=$(jq -r '.tab // empty' <<<"$view"); p=$(jq -r '.focused_pane // empty' <<<"$view")
+restore() {
+  [ -n "$s" ] && q space.select --id "$s"
+  [ -n "$t" ] && q tab.select --id "$t"
+  [ -n "$p" ] && q pane.focus --pane "$p"
+  return 0   # no view to put back (herdr-app status failed) is not an error
+}
+restore
+# The window applies these asynchronously: check, and put it back once more if it drifted.
+if [ -n "$t" ]; then
+  now=$(herdr-app status 2>/dev/null | jq -r '.tab // empty' 2>/dev/null || true)
+  [ -z "$now" ] || [ "$now" = "$t" ] || { sleep 0.3; restore; }
+fi
+echo "$out"

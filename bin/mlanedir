@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# mlanedir: where new lane worktrees go (acme-integration 2026-12-10: "move to /data": /home kept filling).
+# ~/.config/orchestrate/lanes-dir (one path, e.g. /data/lanes), ORCHESTRATE_LANES_DIR overriding it; else ~/code.
+# Existing lanes stay where their record says; tools that look a lane up by name check both (mlanedir --all).
+set -uo pipefail
+d=${ORCHESTRATE_LANES_DIR:-$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$HOME/.config/orchestrate/lanes-dir" 2>/dev/null)}
+d=${d/#\~/$HOME}
+if [ "${1:-}" = --all ]; then printf '%s\n' "$HOME/code"; [ -n "$d" ] && [ "$d" != "$HOME/code" ] && printf '%s\n' "$d"; exit 0; fi
+if [ -n "$d" ] && mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then echo "$d"; else echo "$HOME/code"; fi

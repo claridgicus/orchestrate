@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# mtrust <dir>: mark <dir> as trusted in ~/.claude.json (hasTrustDialogAccepted), so a session started there skips the
+# trust prompt. One writer at a time (acme-integration 2026-12-09: mlead's fixed temp name ~/.claude.json.mlead raced
+# when several repos launched lanes at once: "mv: cannot stat ~/.claude.json.mlead"). A lock for the tools' own writes,
+# a unique temp file, and the file is replaced only by valid, non-empty JSON, keeping its mode. Claude Code itself
+# writes the file too, outside this lock; the window is the jq run.
+set -uo pipefail
+dir=${1:?usage: mtrust <dir>}
+f=${MTRUST_FILE:-$HOME/.claude.json}
+[ -f "$f" ] || exit 0
+mkdir -p "$HOME/.cache/orchestrate"
+exec 9>"$HOME/.cache/orchestrate/claude-json.lock"; flock -w 30 9 || { echo "mtrust: ~/.claude.json is locked; not marked" >&2; exit 1; }
+jq -e --arg p "$dir" '.projects[$p].hasTrustDialogAccepted == true' "$f" >/dev/null 2>&1 && exit 0
+t=$(mktemp "$f.XXXXXX") || exit 1
+if jq --arg p "$dir" '.projects[$p] = ((.projects[$p] // {}) + {hasTrustDialogAccepted: true})' "$f" > "$t" 2>/dev/null \
+   && [ -s "$t" ] && jq -e 'type == "object"' "$t" >/dev/null 2>&1; then
+  chmod --reference="$f" "$t" 2>/dev/null || true
+  mv -f "$t" "$f"
+else
+  rm -f "$t"; echo "mtrust: ~/.claude.json didn't parse (mid-write?); not marked" >&2; exit 1
+fi

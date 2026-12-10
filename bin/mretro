@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""mretro: a retro for every lane that took longer than anticipated (2026-12-02).
+
+Once a lane is LIVE, its time is split by phase from the event bus:
+  build     launch → its first APPROVE-ME            (the doer and lane manager)
+  approval  APPROVE-ME → QUEUED                      (the user's review, relayed by the orchestrator)
+  queue     QUEUED → LANDED                          (the merge orchestrator's trains)
+  deploy    LANDED → LIVE
+A lane overran when launch → LIVE beat, by more than a quarter (MRETRO_MARGIN 1.25), its size (`mjob --size 1|2|4|8`, hours, or `mretro size`), or, with no size, that
+repo's 75th percentile of launch → LIVE (needs 8 past lanes; else every repo's). An overrun lane gets a retro:
+a read-only headless Claude (retro-prompt.md) with the repo's Brainz vault reads the bus history, the manager's
+notes, the doer's and manager's transcripts, the review and the train logs, files lessons and fix tasks in
+Brainz, and writes ~/.cache/orchestrate/retros/<repo>/<branch>.md. Its SUMMARY goes to orch as a NOTE.
+
+  mretro size <branch> 1|2|4|8          set or change a lane's size in hours (mjob --size does this at launch)
+  mretro meta <branch> <repo> <task> [size]   mjob's record of a launch (kept after the lane is cleaned up)
+  mretro phases <repo> <branch>           the phase table and the thresholds
+  mretro scan [--dry-run] [repo…]         find lanes LIVE since the last scan that overran; start their retros
+                                          (the watchdog, hourly). The first scan looks back MRETRO_LOOKBACK_H (24).
+  mretro run <repo> <branch>              run one retro now (in the foreground)
+
+Sizes are hours, launch → LIVE, approval and queue waits included: 1, 2, 4 or 8. Nothing bigger: split it.
+At most MRETRO_SLOTS (2) retros run at once; one that can't start waits for the next scan (3 tries).
+"""
+import glob
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = HOME / '.cache/orchestrate'
+EVENTS, META, RETROS = CACHE / 'events', CACHE / 'lane-meta', CACHE / 'retros'
+CONF = HOME / '.config/orchestrate'
+SKILL = Path(__file__).resolve().parent.parent
+HERE = SKILL / 'bin'
+SLOTS = int(os.environ.get('MRETRO_SLOTS', '2'))
+LOOKBACK = float(os.environ.get('MRETRO_LOOKBACK_H', '24')) * 3600
+MODEL = os.environ.get('MRETRO_MODEL', 'claude-opus-5-5')
+MARGIN = float(os.environ.get('MRETRO_MARGIN', '1.25'))   # a lane must beat its limit by a quarter: no retro for minutes
+PHASES = [('build', 'launch', 'approve'), ('approval', 'approve', 'queued'), ('queue', 'queued', 'landed'),
+          ('deploy', 'landed', 'live')]
+LINE = re.compile(r'(\S+) from=(\S+) to=(\S+) (\S+) ?(.*)')
+
+
+SIZES = (1, 2, 4, 8)   # hours, launch → LIVE (2026-12-02: "8 hour is HUGE"); bigger work is split first
+
+
+def size_hours(size):
+    """1, 2, 4 or 8 (a trailing h is fine); anything else is None."""
+    m = re.fullmatch(r'([1248])h?', str(size or '').strip().lower())
+    return float(m.group(1)) if m else None
+
+
+def size_error(size):
+    return (f'mretro: size {size!r} is not 1, 2, 4 or 8 (hours, launch → LIVE); work bigger than 8 h is split '
+            f'into tasks first')
+
+
+def epoch(ts):
+    try:
+        return time.mktime(time.strptime(ts[:19], '%Y-%m-%dT%H:%M:%S'))
+    except ValueError:
+        return None
+
+
+def events(repo):
+    out = []
+    try:
+        text = (EVENTS / f'{repo}.log').read_text(errors='replace')
+    except OSError:
+        return out
+    for line in text.splitlines():
+        m = LINE.match(line)
+        if m:
+            t = epoch(m.group(1))
+            if t is not None:
+                out.append((t, m.group(2), m.group(3), m.group(4), m.group(5), line))
+    return out
+
+
+def lanes_in(evs):
+    names = set()
+    for _, fr, to, _, _, _ in evs:
+        for x in (fr, to):
+            if x.startswith('lead:'):
+                names.add(x[5:])
+    return names
+
+
+def lane_events(evs, branch):
+    me = f'lead:{branch}'
+    return [e for e in evs if e[1] == me or e[2] == me or (e[3] == 'QUEUED' and e[4].split(' ', 1)[0] == branch)]
+
+
+def read_meta(branch):
+    try:
+        return json.loads((META / f'{branch}.json').read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_meta(branch, data):
+    META.mkdir(parents=True, exist_ok=True)
+    tmp = META / f'.{branch}.json.tmp'
+    tmp.write_text(json.dumps(data))
+    tmp.replace(META / f'{branch}.json')
+
+
+def timeline(evs, branch):
+    """Phase marks from the bus (first of each), plus counts."""
+    le = lane_events(evs, branch)
+    meta = read_meta(branch)
+    marks = {'launch': meta.get('launched') or (le[0][0] if le else None)}
+    counts = {'drops': 0, 'questions': 0, 'refixes': 0}
+    for t, fr, to, kind, text, _ in le:
+        if kind == 'APPROVE-ME' and fr == f'lead:{branch}':
+            marks.setdefault('approve', t)
+        elif kind == 'QUEUED':
+            marks.setdefault('queued', t)
+            if 'refix' in text:
+                counts['refixes'] += 1
+        elif kind == 'LANDED':
+            marks.setdefault('landed', t)
+        elif kind == 'LIVE' or (kind == 'STATUS' and fr == f'lead:{branch}' and text.lower().startswith(('live', '"live'))):
+            marks.setdefault('live', t)
+        elif kind == 'DROPPED':
+            counts['drops'] += 1
+        elif kind == 'QUESTION':
+            counts['questions'] += 1
+    return marks, counts, meta, le
+
+
+def durations(marks):
+    d = {}
+    for name, a, b in PHASES:
+        if marks.get(a) and marks.get(b) and marks[b] >= marks[a]:
+            d[name] = (marks[b] - marks[a]) / 3600
+    if marks.get('launch') and marks.get('live'):
+        d['total'] = (marks['live'] - marks['launch']) / 3600
+    return d
+
+
+def p75(xs):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(len(xs) * 0.75))] if xs else None
+
+
+def history():
+    """Per repo and overall: the 75th percentile of each phase and the total, over lanes that went LIVE."""
+    per, every = {}, {}
+    for f in glob.glob(str(EVENTS / '*.log')):
+        repo = Path(f).stem
+        evs = events(repo)
+        for b in lanes_in(evs):
+            d = durations(timeline(evs, b)[0])
+            if 'total' not in d:
+                continue
+            for k, v in d.items():
+                per.setdefault(repo, {}).setdefault(k, []).append(v)
+                every.setdefault(k, []).append(v)
+    return per, every
+
+
+def thresholds(repo, hist):
+    per, every = hist
+    mine = per.get(repo, {})
+    return {k: p75(mine[k]) if len(mine.get(k, [])) >= 8 else p75(every.get(k, [])) for k in
+            ['build', 'approval', 'queue', 'deploy', 'total']}
+
+
+def judge(repo, branch, evs, hist):
+    marks, counts, meta, le = timeline(evs, branch)
+    d = durations(marks)
+    th = thresholds(repo, hist)
+    est = size_hours(meta.get('size'))
+    limit, basis = (est, f'size {est:g}h') if est else (th['total'], f"{repo}'s 75th percentile")
+    over = 'total' in d and limit is not None and d['total'] > limit * MARGIN
+    return dict(marks=marks, counts=counts, meta=meta, events=le, durations=d, thresholds=th, limit=limit,
+                basis=basis, overran=over)
+
+
+def table(j):
+    rows = ['| phase | hours | 75th pct |', '|---|---|---|']
+    for name, _, _ in PHASES:
+        h = j['durations'].get(name)
+        t = j['thresholds'].get(name)
+        flag = ' ⚠' if h is not None and t is not None and h > t else ''
+        rows.append(f'| {name} | {"-" if h is None else f"{h:.1f}"}{flag} | {"-" if t is None else f"{t:.1f}"} |')
+    tot, limit = j['durations'].get('total'), j['limit']
+    tot_s = '-' if tot is None else f'{tot:.1f}'
+    limit_s = '-' if limit is None else f'{limit:.1f}'
+    rows.append(f'| **total** | {tot_s} | anticipated {limit_s} ({j["basis"]}) |')
+    c = j['counts']
+    rows.append(f'\nDrops {c["drops"]}, refixes {c["refixes"]}, questions to orch {c["questions"]}.')
+    return '\n'.join(rows)
+
+
+def transcript_dir(path):
+    return HOME / '.claude/projects' / re.sub(r'[/.]', '-', str(path))
+
+
+def evidence(repo, branch, j):
+    meta = j['meta']
+    parent = Path(meta.get('parent') or HOME / 'code' / repo)
+    wt = Path(meta.get('worktree') or parent.parent / f'{repo}-{branch}')
+    lead_dir = CACHE / 'leads' / repo / branch
+    landed = [e[4].split()[0] for e in j['events'] if e[3] == 'LANDED' and e[4]]
+    trains = sorted({f for f in glob.glob('/tmp/train-*.log') if branch in Path(f).read_text(errors='replace')})[-4:]
+    lines = [f'# Evidence: {repo} / {branch}', '', table(j), '', '## Where to look',
+             f'- task: `{meta.get("task", "?")}` (Brainz; find it by the branch name if `?`)',
+             f'- parent checkout: `{parent}`; landed commits: {", ".join(f"`{h}`" for h in landed) or "?"}',
+             f'- lane worktree (gone after cleanup): `{wt}`',
+             f'- lane manager folder: `{lead_dir}`', f'- lane manager transcripts: `{transcript_dir(lead_dir)}`',
+             f'- doer transcripts: `{transcript_dir(wt)}`',
+             f'- review: `{CACHE / f"review-{branch}.md"}`; follow-ups: `{CACHE / "followups"}`',
+             '- train logs mentioning this lane: ' + (', '.join(f'`{t}`' for t in trains) or 'none left in /tmp'),
+             '', '## The lane on the event bus (times are local)', '```']
+    lines += [e[5][:400] for e in j['events'][-250:]]
+    lines += ['```']
+    return '\n'.join(lines), [p for p in (parent, lead_dir, transcript_dir(lead_dir), transcript_dir(wt), CACHE)
+                              if Path(p).exists()]
+
+
+def mcp_config(repo, parent):
+    """The repo's Brainz servers, like mlead/mmerge pass them."""
+    f = CACHE / f'mcp-{repo}.json'
+    try:
+        projects = json.loads((HOME / '.claude.json').read_text()).get('projects', {})
+        servers = {k: v for k, v in projects.get(str(parent), {}).get('mcpServers', {}).items() if k.startswith('brainz')}
+        if servers:
+            f.write_text(json.dumps({'mcpServers': servers}))
+    except (OSError, ValueError):
+        pass
+    return f if f.is_file() else None
+
+
+def run_retro(repo, branch, j=None):
+    import fcntl
+    evs = events(repo)
+    j = j or judge(repo, branch, evs, history())
+    out_dir = RETROS / repo
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock = None
+    for slot in range(1, SLOTS + 1):
+        fh = open(CACHE / f'retro.slot{slot}', 'a')
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock = fh
+            break
+        except BlockingIOError:
+            fh.close()
+    if lock is None:
+        print(f'mretro: no slot free for {repo}/{branch}; the next scan retries', file=sys.stderr)
+        return 75
+    ev_text, dirs = evidence(repo, branch, j)
+    ev_file = out_dir / f'{branch}.evidence.md'
+    ev_file.write_text(ev_text)
+    meta = j['meta']
+    facts = '\n'.join([f'- repo `{repo}`, branch `{branch}`, task `{meta.get("task", "?")}`',
+                       f'- launch → LIVE: {j["durations"].get("total", 0):.1f} h; anticipated {j["limit"] or 0:.1f} h ({j["basis"]})'])
+    brief = (SKILL / 'retro-prompt.md').read_text().replace('{{REPO}}', repo).replace('{{FACTS}}', facts) \
+        .replace('{{EVIDENCE}}', str(ev_file))
+    parent = Path(meta.get('parent') or HOME / 'code' / repo)
+    mcp = mcp_config(repo, parent)
+    brainz = ['mcp__brainz__search_concepts', 'mcp__brainz__get_concept', 'mcp__brainz__get_context',
+              'mcp__brainz__get_related', 'mcp__brainz__list_tasks', 'mcp__brainz__list_concepts',
+              'mcp__brainz__upsert_concept', 'mcp__brainz__create_task', 'mcp__brainz__link_concepts']
+    cmd = ['claude', '-p', '--model', MODEL, '--restricted', '--strict-mcp-config']
+    if mcp:
+        cmd += ['--mcp-config', str(mcp)]
+    cmd += ['--tools', 'Read,Grep,Glob,Bash',
+            '--allowedTools', 'Read', 'Grep', 'Glob', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git diff:*)',
+            *(brainz if mcp else []),
+            '--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch',
+            '--permission-mode', 'dontAsk', '--no-session-persistence', '--output-format', 'text']
+    for d in dirs:
+        cmd += ['--add-dir', str(d)]
+    cmd += ['--', brief]
+    env = {k: v for k, v in os.environ.items() if k != 'CLAUDECODE'}
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, env=env, stdin=subprocess.DEVNULL,
+                           cwd=str(out_dir))
+        answer, rc, err = p.stdout.strip(), p.returncode, p.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        answer, rc, err = '', 1, str(e)
+    finally:
+        lock.close()
+    summary = next((l for l in reversed(answer.splitlines()) if l.strip().startswith('SUMMARY:')), None)
+    if rc or not summary:
+        (out_dir / f'{branch}.failed').write_text(f'exit {rc}\n{err[-2000:]}\n---\n{answer[-4000:]}')
+        print(f'mretro: retro for {repo}/{branch} failed (exit {rc}); see {out_dir / (branch + ".failed")}', file=sys.stderr)
+        return 1
+    report = out_dir / f'{branch}.md'
+    report.write_text(answer + '\n')
+    (out_dir / f'{branch}.failed').unlink(missing_ok=True)
+    subprocess.run([str(HERE / 'mevent'), 'send', repo, 'mretro', 'orch', 'NOTE',
+                    f'retro {branch}: {summary.strip()[len("SUMMARY:"):].strip()} (full retro: {report})'])
+    print(f'mretro: retro for {repo}/{branch} → {report}')
+    return 0
+
+
+def scan(repos, dry):
+    RETROS.mkdir(parents=True, exist_ok=True)
+    state_f = RETROS / 'state.json'
+    try:
+        state = json.loads(state_f.read_text())
+    except (OSError, ValueError):
+        state = {}
+    since = state.get('since', time.time() - LOOKBACK)
+    started = time.time()
+    hist = history()
+    all_repos = repos or [Path(f).stem for f in glob.glob(str(EVENTS / '*.log'))]
+    todo = []
+    for repo in all_repos:
+        evs = events(repo)
+        for b in sorted(lanes_in(evs)):
+            key = f'{repo}/{b}'
+            st = state.setdefault('lanes', {}).get(key, {})
+            if st.get('done') or st.get('tries', 0) >= 3 or (RETROS / repo / f'{b}.md').exists():
+                continue
+            j = judge(repo, b, evs, hist)
+            live = j['marks'].get('live')
+            if not live or (live < since and not st.get('pending')):
+                continue
+            if not j['overran']:
+                state['lanes'][key] = {'done': True, 'retro': False}
+                continue
+            tot = j['durations']['total']
+            print(f'overran   {key}: {tot:.1f}h vs {j["limit"]:.1f}h ({j["basis"]})')
+            todo.append((repo, b, j, key))
+    if dry:
+        return 0
+    for repo, b, j, key in todo:
+        rc = run_retro(repo, b, j)
+        st = state['lanes'].setdefault(key, {})
+        if rc == 0:
+            st.update(done=True, retro=True, pending=False)
+        elif rc == 75:
+            st['pending'] = True                          # no slot: the next scan tries again
+        else:
+            st.update(tries=st.get('tries', 0) + 1, pending=True)
+    state['since'] = started
+    tmp = RETROS / '.state.json.tmp'
+    tmp.write_text(json.dumps(state))
+    tmp.replace(state_f)
+    return 0
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__)
+        return 0 if a else 2
+    verb, rest = a[0], a[1:]
+    if verb == 'meta':
+        branch, repo, task = rest[:3]
+        size = rest[3] if len(rest) > 3 else ''
+        if size and size_hours(size) is None:
+            print(size_error(size), file=sys.stderr)
+            return 2
+        parent = HOME / 'code' / repo
+        write_meta(branch, dict(repo=repo, task=task, launched=time.time(), size=size or None,
+                                parent=os.environ.get('MRETRO_PARENT', str(parent)),
+                                worktree=os.environ.get('MRETRO_WORKTREE', str(parent.parent / f'{repo}-{branch}'))))
+        return 0
+    if verb == 'size':
+        branch, size = rest[:2]
+        if size_hours(size) is None:
+            print(size_error(size), file=sys.stderr)
+            return 2
+        m = read_meta(branch)
+        m['size'] = size
+        write_meta(branch, m)
+        print(f'mretro: {branch} sized {size} ({size_hours(size):g}h launch → LIVE)')
+        return 0
+    if verb == 'phases':
+        repo, branch = rest[:2]
+        j = judge(repo, branch, events(repo), history())
+        print(table(j))
+        print('overran' if j['overran'] else 'within' if 'total' in j['durations'] else 'not LIVE yet')
+        return 0
+    if verb == 'scan':
+        dry = '--dry-run' in rest
+        return scan([r for r in rest if r != '--dry-run'], dry)
+    if verb == 'run':
+        return run_retro(*rest[:2])
+    print(f'mretro: unknown verb {verb}', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

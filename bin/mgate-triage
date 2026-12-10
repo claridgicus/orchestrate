@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""mgate-triage: read a failed merge gate's log and say which lanes of a train broke it (mtrain's bisect,
+2026-11-24: one failure must not sink the whole train).
+
+  mgate-triage parse <gate-log>
+      One TSV record per failure the log shows:
+        test    <dir>    <test name>     a failed test ((fail) line) in a workspace's suite
+        ws      <dir>    <gate>          a workspace that failed with no test named (typecheck, a compile error)
+        gate    <gate>   <paths…>        any other failed gate (a lint, docs:check, infra, migrations), with
+                                         the repository paths its output names (space-separated, maybe none)
+        floor   -        <text>          the coverage floor
+        truncated <gate>                 the gate printed only its last 60 lines: failures may be missing
+        unparsed  -      <why>           the log says the gate failed but names no failed gate
+      <dir> "scripts demos" is the root scripts' and demos' suite; "clients/desktop/src" the desktop shell's.
+
+  mgate-triage blame <graph.json> <lanes-dir>  < records
+      <graph.json>: {"workspaces": [{"dir", "deps": [dir…]}], "global": [regex…]} (test-plan.ts's
+      readWorkspaces and GLOBAL_FILES); <lanes-dir>/<lane> lists the paths that lane changes. Prints
+        drop      <lane>   <record>      the lane's diff reaches this failure (one line per lane+failure)
+        unmapped  -        <record>      no lane's diff reaches it (main red, or a flake the retry missed)
+"""
+import json
+import os
+import re
+import sys
+
+PATH_RE = re.compile(r"(?<![\w/.-])((?:packages|services|clients|scripts|infra|e2e|demos)/[\w@./-]*[\w])")
+TEST_GATES = {"tests (all workspaces)", "tests (changed workspaces)"}
+
+
+def parse(text):
+    lines = text.splitlines()
+    out = []
+    failed_gates = [m.group(1) for l in lines for m in [re.match(r"^\s*merge gate: ✗ (.+?) \(\d", l)] if m]
+    # Sections: "merge gate: <name> failed —" then indented output until a line that is not indented.
+    sections = {}
+    cur = None
+    for l in lines:
+        m = re.match(r"^\s*merge gate: (.+) failed —\s*$", l)
+        if m:
+            cur = m.group(1)
+            sections[cur] = []
+            continue
+        if cur is not None:
+            if l.startswith("  ") or l == "":
+                sections[cur].append(l[2:] if l.startswith("  ") else l)
+            else:
+                cur = None
+    # A raw coverage-gate run (mtrain's local re-run of a truncated suite) has no sections: read it whole.
+    if not sections and re.search(r"^coverage gate: ", text, re.M):
+        sections = {"tests (all workspaces)": lines}
+        failed_gates = failed_gates or ["tests (all workspaces)"]
+    if not failed_gates and not sections:
+        if re.search(r"FAIL|failed|✗", text):
+            out.append(("unparsed", "-", "the gate failed but its log names no failed gate"))
+        return out
+    for gate in failed_gates or list(sections):
+        body = sections.get(gate)
+        if body is None:
+            out.append(("gate", gate, ""))
+            continue
+        while body and body[-1] == "":
+            body.pop()
+        if len(body) >= 60:
+            out.append(("truncated", gate))
+        if gate in TEST_GATES:
+            cur_dir = None
+            dirs_with_tests = set()
+            failed_dirs = []
+            floor = False
+            for l in body:
+                m = re.match(r"^\s*coverage gate: (\S+) failed \(exit", l)
+                if m:
+                    cur_dir = m.group(1)
+                    failed_dirs.append(cur_dir)
+                    continue
+                m = re.match(r"^\s*\(fail\) (.+?)(?: \[[\d.]+m?s\])?\s*$", l)
+                if m and cur_dir:
+                    out.append(("test", cur_dir, m.group(1)))
+                    dirs_with_tests.add(cur_dir)
+                    continue
+                if re.search(r"below the floor", l):
+                    floor = True
+                    out.append(("floor", "-", l.strip()))
+            for d in failed_dirs:
+                if d not in dirs_with_tests:
+                    out.append(("ws", d, gate))
+            if not failed_dirs and not floor:
+                out.append(("gate", gate, " ".join(sorted(set(PATH_RE.findall("\n".join(body)))))))
+        elif gate in ("tests (scripts and demos)", "tests (desktop shell)"):
+            d = "scripts demos" if gate.startswith("tests (scripts") else "clients/desktop/src"
+            names = [m.group(1) for l in body for m in [re.match(r"^\s*\(fail\) (.+?)(?: \[[\d.]+m?s\])?\s*$", l)] if m]
+            for n in names:
+                out.append(("test", d, n))
+            if not names:
+                out.append(("ws", d, gate))
+        elif gate == "typecheck":
+            dirs = [m.group(1) for l in body for m in [re.match(r"^\s*✗ .+? \(.*\) — (\S+)\s*$", l)] if m]
+            for d in dirs:
+                out.append(("ws", d, gate))
+            if not dirs:
+                out.append(("gate", gate, " ".join(sorted(set(PATH_RE.findall("\n".join(body)))))))
+        else:
+            out.append(("gate", gate, " ".join(sorted(set(PATH_RE.findall("\n".join(body)))))))
+    return out
+
+
+def workspace_of(path, dirs):
+    for d in dirs:
+        if path == d or path.startswith(d + "/"):
+            return d
+    return None
+
+
+def affected(paths, graph):
+    """test-plan.ts's affectedDirs: the workspaces the paths touch and everything depending on them; "all"
+    when a root file changed."""
+    if any(re.search(g, p) for g in graph.get("global", []) for p in paths):
+        return "all"
+    dirs = [w["dir"] for w in graph.get("workspaces", [])]
+    dependents = {}
+    for w in graph.get("workspaces", []):
+        for dep in w.get("deps", []):
+            dependents.setdefault(dep, []).append(w["dir"])
+    out, queue = set(), [d for d in (workspace_of(p, dirs) for p in paths) if d]
+    while queue:
+        d = queue.pop()
+        if d in out:
+            continue
+        out.add(d)
+        queue.extend(dependents.get(d, []))
+    return out
+
+
+# Gates whose output names no file, held to the paths that can break them.
+GATE_PATHS = [
+    (r"^(tests \(infra\)|typecheck \(infra\)|lint:limits)$", r"^infra/"),
+    (r"^(migration rehearsal|lint:migrations)$", r"(^|/)migrations\.ts$|^packages/db/src/ddl\.ts$|^packages/contracts/src/db/"),
+    (r"^docs:check$", r"^packages/([a-z-]+-)?contracts/|^packages/api-docs/|^services/[^/]+/src/"),
+    (r"^lint:shopify-version$", r"shopify|\.toml$"),
+    (r"^lint:media$", r"\.(mp4|webm|mov)$"),
+    (r"^tests \(desktop shell\)$", r"^clients/desktop/"),
+]
+
+
+def reaches(record, lane_paths, graph):
+    kind = record[0]
+    if kind in ("test", "ws"):
+        d = record[1]
+        if d in ("scripts demos", "scripts"):
+            return any(re.match(r"^(scripts|demos)/|^(package\.json|bun\.lock|tsconfig[^/]*\.json)$", p) for p in lane_paths)
+        if d.startswith("clients/"):
+            return any(p.startswith("clients/desktop/") for p in lane_paths)
+        a = affected(lane_paths, graph)
+        return a == "all" or d in a or any(p == d or p.startswith(d + "/") for p in lane_paths)
+    if kind == "gate":
+        gate, paths = record[1], (record[2].split() if len(record) > 2 and record[2] else [])
+        if paths:
+            a = affected(lane_paths, graph)
+            dirs = [w["dir"] for w in graph.get("workspaces", [])]
+            for p in paths:
+                if p in lane_paths or any(lp.startswith(p.rstrip("/") + "/") for lp in lane_paths):
+                    return True
+                w = workspace_of(p, dirs)
+                if w and (a == "all" or w in a):
+                    return True
+            return False
+        for gate_re, path_re in GATE_PATHS:
+            if re.match(gate_re, gate):
+                return any(re.search(path_re, p) for p in lane_paths)
+        return False
+    return False  # floor, truncated, unparsed: no lane can be singled out
+
+
+def blame(graph_file, lanes_dir, records):
+    try:
+        graph = json.load(open(graph_file))
+    except Exception:
+        graph = {"workspaces": [], "global": []}
+    lanes = {}
+    for name in sorted(os.listdir(lanes_dir)):
+        with open(os.path.join(lanes_dir, name)) as f:
+            lanes[name] = [l.strip() for l in f if l.strip()]
+    out = []
+    for rec in records:
+        hit = [n for n, paths in lanes.items() if reaches(rec, paths, graph)]
+        if hit:
+            out.extend(("drop", n, "\t".join(rec)) for n in hit)
+        else:
+            out.append(("unmapped", "-", "\t".join(rec)))
+    return out
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "parse":
+        for r in parse(open(argv[1], errors="replace").read()):
+            print("\t".join(r))
+        return 0
+    if len(argv) >= 3 and argv[0] == "blame":
+        records = [tuple(l.rstrip("\n").split("\t")) for l in sys.stdin if l.strip()]
+        for r in blame(argv[1], argv[2], records):
+            print("\t".join(r))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

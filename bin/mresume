@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# mresume <branch> [message]: restart a herdr-app lane whose Claude exited, resuming its last session
+# (the id Claude printed on exit), in a new terminal (headless, or a tab of the repo's space with MLANE_TABS=tab);
+# the old terminal and any tab it had are closed, and the lane record moves to the new terminal.
+set -euo pipefail
+branch=${1:?usage: mresume <branch> [message]}; msg=${2:-}
+rec="$HOME/.cache/orchestrate/lanes/$branch"; read -r old tab path task < "$rec"
+sid=$(hc read "$old" --lines 400 2>/dev/null | grep -oE 'claude --dangerously-skip-permissions --resume [0-9a-f-]+' | tail -1 | awk '{print $NF}' || true)
+# A terminal that's gone (its tab closed) has no output: take the worktree's newest transcript.
+[ -n "$sid" ] || sid=$(ls -t "$HOME/.claude/projects/$(echo "$path" | sed 's#[/.]#-#g')"/*.jsonl 2>/dev/null | head -1 | xargs -r basename | sed 's/\.jsonl$//')
+[ -n "$sid" ] || { echo "mresume: no session id for $branch" >&2; exit 1; }
+repo=$(dirname "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir)"); name=$(basename "$repo")
+conf="$HOME/.config/orchestrate/$name"; launcher=${MJOB_CLAUDE:-$( [ -f "$conf/launcher" ] && head -1 "$conf/launcher" || echo claude-proxy)}
+# The old terminal goes first, whether it has a tab (closed) or runs headless (tab `-`: ended, keep off).
+"$(dirname "$(readlink -f "$0")")/mpanel-close" "$old" "${tab:--}" >/dev/null 2>&1 || true
+cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $path && $launcher --dangerously-skip-permissions --resume $sid; exec bash -l"
+# mtab starts it headless (2026-12-07), or in tab mode finds (or remakes) the space without taking the user's view.
+out=$("$(dirname "$(readlink -f "$0")")/mtab" "$name" "$repo" "$branch" "$path" "$cmd")
+term=$(jq -r '.terminal // empty' <<<"$out"); [ -n "$term" ] || { echo "mresume: herdr did not start $branch: $out" >&2; exit 1; }
+printf '%s %s %s %s\n' "$term" "$(jq -r '.tab' <<<"$out")" "$path" "$task" > "$rec"
+if [ -n "$msg" ]; then hc wait "$term" --timeout 120 >/dev/null 2>&1 || true; hc send --force "$term" "$msg" >/dev/null; fi
+echo "$branch $term (resumed $sid)"

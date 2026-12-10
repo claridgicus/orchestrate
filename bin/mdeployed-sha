@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# mdeployed-sha <repo> <rev>: the releases that may be serving production, for the merge gate's N-1 step
+# (scripts/migration-n1.ts, Brainz spec-rolling-deploy-migration-safety; 2026-12-01, migration-rollout-safety
+# Q5/Q2 option 1). The gate reads them itself from GitHub's deploy history, which the CI gate fleet cannot reach (no
+# token there), so mtrain and mremote resolve them here and hand them over as ATLAS_DEPLOYED_SHA, with their objects.
+#
+# The reader is the gate's own: `liveReleasesBefore` from <rev>'s infra/alchemy/src/deploy-target.ts (what the newest
+# successful deploy job shipped and what each later failed deploy chose), imported from <rev> itself, so it is always
+# the code the gate would run. ATLAS_DEPLOYED_SHA already set is taken as given (an operator's pick) and checked.
+#
+#   exit 0  prints <sha>[,<sha>…], every one a full commit id present in <repo> (fetched from origin when missing)
+#   exit 3  <rev> has no N-1 step (no scripts/migration-n1.ts): nothing to resolve
+#   exit 1  <rev> has the N-1 step and the releases cannot be resolved: fail closed (the reason on stderr)
+#
+# Token: GH_TOKEN, GITHUB_TOKEN or `gh auth token`. Repo: GITHUB_REPOSITORY or origin's GitHub URL.
+set -uo pipefail
+repo=${1:?usage: mdeployed-sha <repo> <rev>}; rev=${2:?usage: mdeployed-sha <repo> <rev>}
+die() { echo "mdeployed-sha: $*" >&2; exit 1; }
+g() { git -C "$repo" "$@"; }
+g cat-file -e "$rev^{commit}" 2>/dev/null || die "no such revision $rev in $repo"
+g cat-file -e "$rev:scripts/migration-n1.ts" 2>/dev/null || exit 3
+
+list=${ATLAS_DEPLOYED_SHA:-}
+if [ -z "$list" ]; then
+  reader=$(g show "$rev:infra/alchemy/src/deploy-target.ts" 2>/dev/null) \
+    || die "$rev has the N-1 step but no infra/alchemy/src/deploy-target.ts to read the deployed commit with"
+  grep -q 'export const liveReleasesBefore' <<<"$reader" \
+    || die "$rev has the N-1 step but its deploy-target.ts exports no liveReleasesBefore (the gate's reader)"
+  token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+  [ -n "$token" ] || token=$(timeout 30 gh auth token 2>/dev/null) || token=""
+  [ -n "$token" ] || die "no GH_TOKEN, GITHUB_TOKEN or \`gh auth token\`: the deploy history cannot be read"
+  slug=${GITHUB_REPOSITORY:-$(g remote get-url origin 2>/dev/null | sed -nE 's#.*github\.com[:/]([^/[:space:]]+/[^/[:space:]]+)$#\1#p' | sed 's#\.git$##')}
+  [ -n "$slug" ] || die "origin is not on GitHub (set GITHUB_REPOSITORY)"
+  tmp=$(mktemp -d) || die "mktemp failed"
+  trap 'rm -rf "$tmp"' EXIT
+  printf '%s\n' "$reader" > "$tmp/deploy-target.ts"
+  cat > "$tmp/read.ts" <<'TS'
+const d = await import(`${import.meta.dir}/deploy-target.ts`);
+const repo = process.env["MDEPLOYED_REPO"]!;
+const token = process.env["MDEPLOYED_TOKEN"]!;
+const api = d.githubApi(repo, token);
+const live: ReadonlyArray<string> = await d.liveReleasesBefore(api, d.deployRuns(api), { runNumber: Number.MAX_SAFE_INTEGER }, d.githubJobLog(repo, token));
+if (live.length === 0) {
+  process.stderr.write("no successful deploy was found in the deploy history\n");
+  process.exit(1);
+}
+process.stdout.write(`${live.join(",")}\n`);
+TS
+  list=$(cd "$tmp" && MDEPLOYED_REPO="$slug" MDEPLOYED_TOKEN="$token" timeout 300 bun "$tmp/read.ts" 2>"$tmp/err") \
+    || die "the deploy history could not be read: $(tail -3 "$tmp/err" | tr '\n' ' ')"
+fi
+
+out=()
+IFS=',' read -ra shas <<<"$list"
+for s in "${shas[@]}"; do
+  s=$(tr -d '[:space:]' <<<"$s"); [ -n "$s" ] || continue
+  [[ "$s" =~ ^[0-9a-f]{40}$ ]] || die "not a full commit id: $s"
+  if ! g cat-file -e "$s^{commit}" 2>/dev/null; then
+    timeout 300 git -C "$repo" fetch -q origin "$s" 2>/dev/null
+    g cat-file -e "$s^{commit}" 2>/dev/null || die "production may run $s, which $repo does not have and cannot fetch"
+  fi
+  out+=("$s")
+done
+[ ${#out[@]} -gt 0 ] || die "no release resolved"
+(IFS=','; echo "${out[*]}")
