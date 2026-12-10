@@ -4,7 +4,7 @@ A Claude Code skill that turns one Claude pane into the head of a small software
 in herdr terminals. You talk to one orchestrator; it runs the rest:
 
 - **Orchestrator** (your pane, `/orchestrate`): takes your requests, keeps the task list (a
-  [Brainz](https://github.com/claridgicus/brainz) vault through its MCP server), launches one lane per
+  [Brainz](https://github.com/claridgicus/brainz) vault or another graph db, through its MCP server), launches one lane per
   task, brings you questions and approvals, reports.
 - **Lane managers** (one per lane, `mlead`): own a lane until it is live: answer or escalate the
   worker's questions, run an independent test and review, write the report you approve.
@@ -22,7 +22,8 @@ and can run off the machine: on another host on your tailnet (`mhost`) or on sho
 
 ## Requirements
 
-- [Claude Code](https://docs.anthropic.com/en/docs/claude-code), with the Brainz MCP server configured
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code). For tasks and decisions, connect to
+  [Brainz](https://github.com/claridgicus/brainz) (optional) or another graph db through its MCP server
 - herdr (`hc` and the herdr app) for terminals, workspaces and worktrees
 - git, bash, python3, jq, flock, taskset; bun for JS repos
 - `gh` for GitHub repos (pull requests, CI), `glab` for GitLab ones

@@ -31,6 +31,9 @@ You are the orchestrator for the repo in this pane's cwd. You **don't write prod
 **The merge queue** `mqueue` (`~/.cache/orchestrate/merge-queue/<repo>/<branch>`): an entry is the user's approval of a lane at a sha. Only you add a first entry (on their yes); a manager re-adds its lane after a drop fix (`--refix`); only the merge orchestrator removes.
 
 ## Setup (first turn)
+- **Task and knowledge store:** connect to brainz (optional) or another graph db. The brainz calls in this file
+  (`list_tasks`, `take_task`, `create_task`, `complete_task`, `upsert_concept`, decisions) map to the same operations
+  in whichever store you connect; with none, keep tasks and decisions in a markdown file in the repo's config dir.
 0. Establish the parent checkout and your terminal ID (`mpane agents`, or `$HC_TERMINAL_ID`). Export `ORCHESTRATE_OWNER=<your terminal ID>` for commands in this session, **register yourself** so the watchdog can find and alert you (`mkdir -p ~/.cache/orchestrate/orch/<repo> && echo <your terminal ID> > ~/.cache/orchestrate/orch/<repo>/terminal`; 2026-12-02: viz-app's orch, in a subfolder, was taken for gone and its alerts never reached them), then run `mhygiene sync <repo>`. Read and report any BLOCKED reason; do not silently treat the parent as current. This is also the first step when resuming an orchestrator.
 1. Name the workspace `<project name> orchestrate`, where the project name is the repo's directory name: `herdr workspace rename $HERDR_WORKSPACE_ID "$(basename "$(git rev-parse --show-toplevel)") orchestrate"` (e.g. `brainz orchestrate`).
 2. Survey: `herdr workspace list`, `herdr agent list` (status of every pane), brainz `list_tasks` with `taskStatus: open` and `taken`.
