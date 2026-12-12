@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mremote -- <cmd…>   run a heavy, read-only check (tests, typecheck, lint, coverage) for the current
 # atlas worktree on an EC2 instance in the TEST AWS account, so heavy jobs leave the user's machine
-# (2026-11-07: "my computer can't be the limiting factor").
+# (2026-11-07).
 #
 # - A warm POOL (2026-11-07): up to MREMOTE_POOL_SIZE on-demand instances (40 GB) that STOP,
 #   never terminate, when idle: a stopped instance keeps its disk (toolchain, node_modules, docker
@@ -32,23 +32,23 @@
 #   or nothing when the head is unchanged. An instance that no longer has <prev> says so and the full bundle follows.
 #   The checkout is verified to be exactly the revision's tree (MREMOTE_REV or HEAD) before anything runs.
 # - MREMOTE_AMI (mremote-bake): booted when it is available (describe-images), else stock AL2023 (which installs gcc/make).
-# - No local fallback for capacity (2026-12-06: "use on demand"): when the pool and spot cannot give an instance,
+# - No local fallback for capacity (2026-12-06): when the pool and spot cannot give an instance,
 #   or the instance dies under the run, an on-demand instance (terminates when idle; MREMOTE_ALT_TYPES when TYPE has no
 #   capacity) runs it, once. At MREMOTE_MAX_INSTANCES (the hard cap) it waits up to MREMOTE_CAP_WAIT_MIN (20) for room.
 # - Exit 75 = run it locally: AWS itself unusable (stderr "mremote: AWS unavailable: <reason>"), or a command this cannot
 #   ship (a script using this machine's paths, history with merges).
 #   mremote --gc   tidy stale/orphaned instances.   mremote --release   give back this worktree's.
-# - MREMOTE_FLEET=us (2026-11-26, Brainz decision-ci-runs-on-spot-in-a-us-region-…): the CI gate fleet in the
+# - MREMOTE_FLEET=us (2026-11-26, a recorded decision): the CI gate fleet in the
 #   test account's us-west-2 instead — 16 vCPU Graviton spot (on-demand fallback), the warm pool, the budget's hard
 #   stop and an idempotent launch, all in atlas's infra/alchemy/ops/ci-gate.ts (MREMOTE_GATE_CLI), which this asks
 #   for an instance (acquire/release) and for its sizes (env). Built by atlas's ci stage (bun run ci:deploy).
-# - ATLAS_DEPLOYED_SHA (2026-12-01, migration-rollout-safety Q5/Q2 option 1): the merge gate's N-1 step
+# - ATLAS_DEPLOYED_SHA (2026-12-01, a recorded decision): the merge gate's N-1 step
 #   (scripts/migration-n1.ts) needs the releases production may run, which it reads from GitHub — and the instance has
 #   no token, nor those commits. A gate run (MREMOTE_HISTORY=1) of a revision that has the N-1 step resolves them here
 #   (mdeployed-sha: the revision's own reader) unless the caller already did (mtrain exports it); each commit's objects
 #   are shipped beside the bundle (grafted shallow on the instance, so its real id resolves) and the variable is
 #   exported into the remote command. A revision with the step whose releases cannot be resolved or shipped exits 1.
-# - Variants (2026-12-09, the mremote variants plan: "you pick, rush this change out"): MREMOTE_VARIANT=light
+# - Variants (2026-12-09, the mremote variants plan): MREMOTE_VARIANT=light
 #   (default; c7i.2xlarge, warm pool 12, max 24, 40 GB) | heavy (c7i.4xlarge, 3/8, 80 GB) | docker (m7i.2xlarge, 1/4,
 #   100 GB, x86_64 only, its docker images and volumes are never pruned when idle), MREMOTE_ARCH=x86_64 (default) |
 #   arm64 (c8g.2xlarge / c8g.4xlarge, stock arm64 AL2023 or MREMOTE_AMI_ARM64). Each overridable in mremote.env:
@@ -137,7 +137,7 @@ if [ "$GPU" != 1 ] && [ "$FLEET" != us ] && [ "${MREMOTE_VARIANTS:-1}" != 0 ]; t
   MAX=${MREMOTE_MAX_INSTANCES:-0}        # an overall ceiling on running instances, when set
   ODMAX=${MREMOTE_ONDEMAND_MAX:-8}       # on-demand instances running at once, fleet-wide
   # Beyond the warm pool, a stopped instance goes after MREMOTE_EXTRA_STOPPED_MIN (60) (2026-12-10: overflow kept for 24 h,
-  # never collected, piled up 2.8 TB of EBS, ~$270/mo); MREMOTE_EXTRA_STOPPED_H still honoured if set.
+  # never collected, piled up a lot of EBS); MREMOTE_EXTRA_STOPPED_H still honoured if set.
   if [ -n "${MREMOTE_EXTRA_STOPPED_H:-}" ]; then EXTRA_S=$(( MREMOTE_EXTRA_STOPPED_H * 3600 ))
   else EXTRA_S=$(( ${MREMOTE_EXTRA_STOPPED_MIN:-60} * 60 )); fi
   IDLE=${MREMOTE_IDLE_MIN:-3}
@@ -690,7 +690,7 @@ pkey="pull/$key-$(date +%s%N).tgz"   # MREMOTE_PULL="<paths…>" (relative to th
 # --- the remote script ----------------------------------------------------------------------
 # Two parts: root readies the instance (markers, timers, the toolchain's versions); the work (fetch, install, the
 # command) runs as `gate` on the CI gate fleet (MREMOTE_FLEET=us), so a lane's install cannot change the toolchain
-# the next lane runs, and as root on the Sydney pool as before.
+# the next lane runs, and as root on the default pool as before.
 cmd=$(printf '%q ' "$@")
 # The install, by the repo's lockfiles (2026-12-03: every repo, not only bun ones), in every folder that has one;
 # ~/.config/orchestrate/<repo>/remote-install (shell) overrides it.

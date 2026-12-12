@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""mapprovals: every approval request still waiting on the user, across repos (2026-12-02: "the only real
-reason I leave tasks for multiple hours unapproved is it didn't bubble up to the orchestrator").
+"""mapprovals: every approval request still waiting on the user, across repos (2026-12-02).
 
 A request is a lane manager's APPROVE-ME on the repo's event bus. It is answered by a later QUEUED for the lane
 (the user's yes, queued by orch), an APPROVED, a DROPPED or an ANSWER to it, or replaced by the lane's next

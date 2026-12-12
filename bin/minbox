@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""minbox: a session's inbox on Claude Code's own message bus (2026-12-04: "communicate between panes with the
-internal claude message bus rather than copying text into the text input").
+"""minbox: a session's inbox on Claude Code's own message bus (2026-12-04).
 
 A session starts it itself, from its own shell, in the background (Bash run_in_background), as its first act:
 

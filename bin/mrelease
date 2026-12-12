@@ -410,8 +410,7 @@ def push(replace):
         export(tip, Path(tmp))
         if not gate_leaks(rules, Path(tmp)):
             die('leak check failed on the release tip: refusing to push')
-    # A URL, never a named remote (2026-12-10: a `github` remote in the private repo, shared by every worktree, let a lane
-    # push the private history to the public repo). The repo's pre-push guard lets github.com through only with
+    # A URL, never a named remote (a named remote is shared by every worktree, so any lane could push to it). The repo's pre-push guard lets github.com through only with
     # MRELEASE_PUSH=1 and only this release tip.
     if '://' in remote or remote.startswith('git@'):
         url = remote

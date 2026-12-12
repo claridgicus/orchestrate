@@ -44,13 +44,22 @@ class MjobBase(unittest.TestCase):
 
 
 class MjobClaimTest(MjobBase):
-    def test_a_slug_another_repos_lane_holds_is_refused_and_left_alone(self):
+    def test_a_slug_another_repos_lane_holds_becomes_repo_prefixed_and_the_other_is_left_alone(self):
+        # acme-integration 2026-12-11: every orchestrator opened a 'ci-pool' lane at once.
         rec = self.home / '.cache/orchestrate/lanes/changelog'
         rec.write_text('t2xg - /home/x/code/mail-app-changelog changelog-page\n')
         p = self.mjob('changelog')
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("lane 'changelog' is already registered (/home/x/code/mail-app-changelog)", p.stderr)
+        self.assertIn("slug 'changelog' belongs to another repo's lane (/home/x/code/mail-app-changelog); this lane is 'webapp-changelog'", p.stderr)
         self.assertEqual(rec.read_text(), 't2xg - /home/x/code/mail-app-changelog changelog-page\n')
+        self.assertFalse((self.home / '.cache/orchestrate/lanes/webapp-changelog').exists(),
+                         'the fake herdr cannot start a worker, so the new claim is released')
+
+    def test_this_repos_own_lane_still_refuses(self):
+        lane = self.root / 'code' / 'webapp-mine'
+        (self.home / '.cache/orchestrate/lanes/mine').write_text(f't1 - {lane} task\n')
+        p = self.mjob('mine')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("lane 'mine' is already registered", p.stderr)
 
     def test_a_failed_launch_releases_its_claim(self):
         p = self.mjob('fresh-slug')
@@ -110,7 +119,7 @@ class MjobHeadlessTest(MjobBase):
                          'a headless lane never makes a tab')
 
     def test_lanes_go_to_the_lanes_dir(self):
-        # 2026-12-10: "move to /data" (/home kept filling): ~/.config/orchestrate/lanes-dir names where lanes go.
+        # 2026-12-10 (/home kept filling): ~/.config/orchestrate/lanes-dir names where lanes go.
         lanes = self.root / 'data-lanes'
         conf = self.home / '.config/orchestrate'
         conf.mkdir(parents=True, exist_ok=True)

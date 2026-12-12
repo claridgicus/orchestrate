@@ -390,7 +390,7 @@ class MremotePoolTest(unittest.TestCase):
         self.assertEqual(inst['i-legacy']['tags']['Variant'], 'legacy')   # untagged: legacy from now on
 
     def test_gc_holds_pools_to_size_within_an_hour_and_retires_legacy(self):
-        # 2026-12-10 (t35): overflow kept stopped for 24 h piled up 2.8 TB of EBS. Now: beyond the warm pool, gone
+        # 2026-12-10 (t35): overflow kept stopped for 24 h piled up a lot of EBS. Now: beyond the warm pool, gone
         # after 60 min stopped; arm64 pools are 0 until a repo passes its arm pilot; stopped legacy instances terminate.
         legacy = self.vinstance(used_ago_min=10); legacy['tags']['Variant'] = 'legacy'
         self.instances(**{'i-keep': self.vinstance(used_ago_min=5), 'i-over': self.vinstance(used_ago_min=90),

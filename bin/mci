@@ -1,0 +1,917 @@
+#!/usr/bin/env python3
+"""mci: on-demand, one-job-then-gone GitHub Actions runners in the TEST AWS account (2026-12-11). Private repos' Linux jobs that ask for an
+`orchestrate-ci*` label run on a fresh EC2 instance each, which takes exactly that one job (a JIT runner) and
+terminates; macOS jobs stay on GitHub.
+
+  mci dispatch        one pass over ~/.config/orchestrate/ci-repos (one owner/repo per line): every queued job whose
+                      runs-on asks for orchestrate-ci / orchestrate-ci-large / orchestrate-ci-xl gets a JIT runner
+                      (repo-level, runner group 1) and one instance whose user-data starts it; never twice per job.
+  mci gc              terminate CI instances past MCI_MAX_MIN or whose runner is done; delete offline ci-* runners
+                      no live instance is booting for.
+  mci status          queued jobs, live CI instances, today's instance-minutes (and their rough cost).
+  mci bake            bake the runner image (Ubuntu 24.04, docker+compose+buildx, git, jq, node 22, the Actions
+                      runner, checksum-verified) and write MCI_AMI into ~/.config/orchestrate/mremote.env.
+  mci install-timer   write and enable the systemd user timer (mci.timer: `mci dispatch` every MCI_TIMER_SEC, 20 s).
+
+Sizes (runs-on labels → instance): orchestrate-ci → c7i.xlarge (4 vCPU), orchestrate-ci-large → c7i.2xlarge (8),
+orchestrate-ci-xl → c7i.4xlarge (16); 60 GB gp3 root (deleted on termination); one-time spot, on-demand (then the
+alternative types) when spot has no capacity. A workflow asks with `runs-on: [self-hosted, linux, x64, orchestrate-ci]`.
+Deploy and release jobs use the `-ondemand` form (orchestrate-ci-ondemand, orchestrate-ci-large-ondemand,
+orchestrate-ci-xl-ondemand): on-demand only, so a spot reclaim cannot cut a deploy off half-way.
+
+GitHub API budget (the token is shared with every other gh user here; 5,000 requests/h): the runs and jobs lists are
+conditional requests (ETag in STATE/etags.json, If-None-Match; a 304 costs nothing against the primary limit); a repo
+whose runs list has not changed for 10 min and has no active run is polled every 60 s rather than every pass; with
+X-RateLimit-Remaining under MCI_RATE_FLOOR (1000) a whole pass runs at most every 60 s. `mci status` shows calls/hour.
+
+Image: Ubuntu 24.04 rather than AL2023 (GitHub-hosted parity: ubuntu-latest workflows run `sudo apt-get install`,
+actions/setup-python and playwright's --with-deps, which need Ubuntu). MCI_AMI (mci bake) when it is available, else
+the stock Canonical image, which installs the same toolchain at boot (~2 min slower).
+
+Safety: instances are tagged Purpose=orchestrate-ci and only those are ever terminated (the Mercury CI fleet shares the
+account); they get NO instance profile (a job brings its own secrets), IMDSv2 with hop limit 1 (containers cannot
+reach it). A JIT config is single-use: it lives in memory and in the instance's user-data only (passed through a pipe,
+scrubbed from the instance's disk before the runner starts), never in a log or a state file. Public repos are refused.
+Caps: MCI_MAX_INSTANCES (12) live at once; account vCPU headroom MCI_RESERVE_SPOT_VCPU (32) / MCI_RESERVE_OD_VCPU (4)
+is left for the Mercury fleet under the 512/512 quotas (MCI_SPOT_QUOTA / MCI_OD_QUOTA); every instance powers off
+after MCI_MAX_MIN (360) whatever happens.
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HOME = Path.home()
+CONF = HOME / '.config/orchestrate'
+ENVF = CONF / 'mremote.env'
+REPOS = CONF / 'ci-repos'
+STATE = HOME / '.cache/orchestrate/ci'
+PURPOSE = 'orchestrate-ci'
+P = ['--profile', 'test', '--region', 'us-east-1']
+BASE_LABELS = ['self-hosted', 'linux', 'x64']
+# size label → (type, vCPU, alternatives tried when the type has no capacity), smallest first
+SIZES = {
+    'orchestrate-ci': ('c7i.xlarge', 4, ['c6i.xlarge', 'm7i.xlarge', 'c6a.xlarge']),
+    'orchestrate-ci-large': ('c7i.2xlarge', 8, ['c6i.2xlarge', 'm7i.2xlarge', 'c6a.2xlarge']),
+    'orchestrate-ci-xl': ('c7i.4xlarge', 16, ['c6i.4xlarge', 'm7i.4xlarge', 'c6a.4xlarge']),
+}
+OD_SUFFIX = '-ondemand'   # deploy/release jobs: on-demand only
+OUR_LABELS = list(SIZES) + [s + OD_SUFFIX for s in SIZES]
+VCPU = {t: v for t, v, alts in SIZES.values() for t in [t] + alts}
+# Rough us-east-1 $/h (2026-12-11; spot measured, on-demand list) for `mci status`; 60 GB gp3 ≈ $0.008/h on top.
+PRICE = {'c7i.xlarge': (0.095, 0.2226), 'c7i.2xlarge': (0.215, 0.4452), 'c7i.4xlarge': (0.425, 0.8904)}
+STOCK_AMI = 'resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id'
+ROOT_DEV = '/dev/sda1'   # Ubuntu's root device (the baked image is Ubuntu too)
+
+
+def load_env():
+    env = {}
+    if ENVF.exists():
+        for line in ENVF.read_text().splitlines():
+            m = re.match(r'\s*([A-Z_][A-Z0-9_]*)=([^#]*)', line)
+            if m:
+                env[m.group(1)] = m.group(2).strip().strip('"\'')
+    env.update({k: v for k, v in os.environ.items() if k.startswith(('MCI_', 'MREMOTE_'))})
+    return env
+
+
+ENV = load_env()
+
+
+def num(key, default):
+    try:
+        return int(ENV.get(key, default))
+    except ValueError:
+        return default
+
+
+MAX_MIN = num('MCI_MAX_MIN', 360)
+MAX_INST = num('MCI_MAX_INSTANCES', 12)
+DISK = num('MCI_DISK_GB', 60)
+GRACE_MIN = num('MCI_GRACE_MIN', 10)       # an instance's runner gets this long to come online / be seen
+RETRY_MIN = num('MCI_RETRY_MIN', 10)       # a served job still queued after this, its instance gone: served again
+SPOT_QUOTA, OD_QUOTA = num('MCI_SPOT_QUOTA', 512), num('MCI_OD_QUOTA', 512)
+RES_SPOT, RES_OD = num('MCI_RESERVE_SPOT_VCPU', 32), num('MCI_RESERVE_OD_VCPU', 4)
+
+
+def log(msg):
+    print(f'mci: {msg}', file=sys.stderr, flush=True)
+
+
+def now():
+    return int(time.time())
+
+
+def slug(repo):
+    return repo.replace('/', '__')
+
+
+# --- gh / aws --------------------------------------------------------------------------------------------------------
+
+class ApiError(Exception):
+    pass
+
+
+API = {'etags': None, 'touched': set(), 'remaining': None, 'calls': {'full': 0, 'notmod': 0}}
+
+
+def count(kind):
+    API['calls'][kind] += 1
+
+
+def gh_get(path, reduce):
+    """A conditional GET: If-None-Match with the ETag last seen for the path; a 304 (free against the primary rate
+    limit) gives back the data stored with it. reduce(json) is what is kept. → (data, changed)."""
+    if API['etags'] is None:
+        API['etags'] = read_json(STATE / 'etags.json', {})
+    c = API['etags'].get(path)
+    API['touched'].add(path)
+    cmd = ['gh', 'api', '-i', path]
+    if c:
+        cmd += ['-H', f'If-None-Match: {c["etag"]}']
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    head, _, body = p.stdout.replace('\r\n', '\n').partition('\n\n')
+    lines = head.splitlines()
+    m = re.match(r'HTTP/\S+ (\d+)', lines[0] if lines else '')
+    status = int(m.group(1)) if m else 0
+    hdr = {k.strip().lower(): v.strip() for k, _, v in (l.partition(':') for l in lines[1:])}
+    rem = hdr.get('x-ratelimit-remaining', '')
+    if re.fullmatch(r'\d+', rem):
+        API['remaining'] = int(rem)
+    if status == 304 and c:
+        count('notmod')
+        return c['data'], False
+    count('full')
+    if status != 200:
+        msg = ((p.stderr or p.stdout).strip().splitlines() or ['failed'])[-1]
+        raise ApiError(f'gh api GET {path}: {msg}')
+    data = reduce(json.loads(body) if body.strip() else {})
+    if hdr.get('etag'):
+        API['etags'][path] = {'etag': hdr['etag'], 'data': data}
+    return data, True
+
+
+def save_api_state():
+    """ETags of the paths this pass used (others, e.g. finished runs' jobs, drop out), the last rate-limit reading,
+    and the calls per hour (48 h kept)."""
+    if API['etags'] is not None:
+        write_json(STATE / 'etags.json', {k: v for k, v in API['etags'].items() if k in API['touched']})
+    if API['remaining'] is not None:
+        rl = read_json(STATE / 'ratelimit.json', {})
+        rl.update({'remaining': API['remaining'], 'at': now()})
+        write_json(STATE / 'ratelimit.json', rl)
+    hour = str(now() // 3600 * 3600)
+    calls = read_json(STATE / 'apicalls.json', {})
+    h = calls.setdefault(hour, {'full': 0, 'notmod': 0})
+    for k, v in API['calls'].items():
+        h[k] = h.get(k, 0) + v
+    API['calls'] = {'full': 0, 'notmod': 0}
+    write_json(STATE / 'apicalls.json', {k: v for k, v in calls.items() if int(k) > now() - 48 * 3600})
+
+
+def gh(path, method='GET', body=None):
+    count('full')
+    cmd = ['gh', 'api', '-X', method, path]
+    if body is not None:
+        cmd += ['--input', '-']
+    p = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, capture_output=True, text=True)
+    if p.returncode != 0:
+        # gh's error text is the API's message; it never carries a request body (where a JIT config would be).
+        msg = ((p.stderr or p.stdout).strip().splitlines() or ['failed'])[-1]
+        raise ApiError(f'gh api {method} {path}: {msg}')
+    return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+def aws(*args, user_data=None, check=True):
+    """aws ec2 …; user_data (a secret) goes through a pipe (file:///dev/fd/N), never a file or argv."""
+    cmd = ['aws', *args, *P]
+    fds = ()
+    r = None
+    if user_data is not None:
+        r, w = os.pipe()
+        data = user_data.encode()
+        if len(data) > 60000:
+            raise ApiError('user-data too large for a pipe')
+        os.write(w, data)
+        os.close(w)
+        cmd += ['--user-data', f'file:///dev/fd/{r}']
+        fds = (r,)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, pass_fds=fds)
+    finally:
+        if r is not None:
+            os.close(r)
+    if check and p.returncode != 0:
+        raise ApiError(f'aws {" ".join(args[:2])}: {(p.stderr.strip().splitlines() or ["failed"])[-1]}')
+    return p
+
+
+def aws_json(*args):
+    out = aws(*args, '--output', 'json').stdout
+    return json.loads(out) if out.strip() else None
+
+
+# --- repos and jobs --------------------------------------------------------------------------------------------------
+
+def repos():
+    if not REPOS.exists():
+        return []
+    return [l.split('#')[0].strip() for l in REPOS.read_text().splitlines() if l.split('#')[0].strip()]
+
+
+def is_private(repo):
+    """The repo's `private` flag, cached for an hour (STATE/repos/<slug>.json)."""
+    f = STATE / 'repos' / f'{slug(repo)}.json'
+    try:
+        c = json.loads(f.read_text())
+        if now() - c['at'] < 3600:
+            return c['private']
+    except (OSError, ValueError, KeyError):
+        pass
+    priv = bool(gh(f'repos/{repo}').get('private'))
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({'private': priv, 'at': now()}))
+    return priv
+
+
+def size_of(labels):
+    """The largest size a job asks for (orchestrate-ci, -large, -xl; with or without -ondemand), or None: not ours."""
+    low = {l.lower() for l in labels}
+    found = [s for s in SIZES if s in low or s + OD_SUFFIX in low]
+    return found[-1] if found else None
+
+
+def ondemand_only(labels):
+    return any(l.lower() in OUR_LABELS and l.lower().endswith(OD_SUFFIX) for l in labels)
+
+
+def our_labels(labels):
+    """The runner's labels: the base set and each of ours the job asks for (so the job's labels are a subset)."""
+    out = list(BASE_LABELS)
+    for l in labels:
+        if l.lower() in OUR_LABELS and l.lower() not in out:
+            out.append(l.lower())
+    return out
+
+
+JOB_KEYS = ('id', 'run_id', 'name', 'status', 'labels', 'created_at')
+
+
+def queued_jobs(repo):
+    """Queued jobs (any labels) of the repo's queued and in-progress runs. A run is in_progress while a later job of it
+    is still queued, which need not change the runs list, so every active run's jobs are asked for (conditionally:
+    an unchanged list is a free 304). → (jobs, runs list changed, any active run)."""
+    runs, changed = gh_get(f'repos/{repo}/actions/runs?per_page=50',
+                           lambda d: [{'id': r['id'], 'status': r.get('status')} for r in d.get('workflow_runs', [])])
+    active = [r for r in runs if r['status'] in ('queued', 'in_progress')]
+    jobs = []
+    for run in active:
+        js, _ = gh_get(f'repos/{repo}/actions/runs/{run["id"]}/jobs?filter=latest&per_page=100',
+                       lambda d: [{k: j.get(k) for k in JOB_KEYS} for j in d.get('jobs', [])])
+        jobs += [j for j in js if j.get('status') == 'queued']
+    return jobs, changed, bool(active)
+
+
+def job_state_file(repo, job_id):
+    return STATE / 'jobs' / slug(repo) / f'{job_id}.json'
+
+
+def read_json(f, default=None):
+    try:
+        return json.loads(Path(f).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(f, data):
+    f = Path(f)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data))
+    tmp.replace(f)
+
+
+def ledger(event):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / 'ledger.jsonl', 'a') as fh:
+        fh.write(json.dumps(event) + '\n')
+
+
+# --- EC2 -------------------------------------------------------------------------------------------------------------
+
+def our_instances():
+    """Our live CI instances: [{id, state, type, launched (epoch), market, tags}]. Only Purpose=orchestrate-ci."""
+    out = aws_json('ec2', 'describe-instances', '--filters', f'Name=tag:Purpose,Values={PURPOSE}',
+                   'Name=instance-state-name,Values=pending,running')
+    res = []
+    for r in (out or {}).get('Reservations', []):
+        for i in r.get('Instances', []):
+            tags = {t['Key']: t['Value'] for t in i.get('Tags', [])}
+            if tags.get('Purpose') != PURPOSE:
+                continue   # belt and braces: never act on an instance that is not ours
+            lt = i.get('LaunchTime', '')
+            try:
+                launched = int(datetime.fromisoformat(lt.replace('Z', '+00:00')).timestamp())
+            except ValueError:
+                launched = now()
+            res.append({'id': i['InstanceId'], 'state': i['State']['Name'], 'type': i.get('InstanceType'),
+                        'launched': launched, 'market': 'spot' if i.get('InstanceLifecycle') == 'spot' else 'ondemand',
+                        'sir': i.get('SpotInstanceRequestId'), 'tags': tags})
+    return res
+
+
+STANDARD = re.compile(r'^(a|c|d|h|i|m|r|t|z)\d')
+
+
+def account_vcpus():
+    """Running standard-family vCPUs in the whole account (read-only; the Mercury fleet included), by market."""
+    out = aws_json('ec2', 'describe-instances', '--filters', 'Name=instance-state-name,Values=pending,running')
+    spot = od = 0
+    for r in (out or {}).get('Reservations', []):
+        for i in r.get('Instances', []):
+            if not STANDARD.match(i.get('InstanceType', '')):
+                continue
+            c = i.get('CpuOptions', {})
+            v = c.get('CoreCount', 1) * c.get('ThreadsPerCore', 1)
+            if i.get('InstanceLifecycle') == 'spot':
+                spot += v
+            else:
+                od += v
+    return spot, od
+
+
+def terminate(inst, why):
+    if inst['tags'].get('Purpose') != PURPOSE:
+        return False
+    if inst.get('sir'):
+        aws('ec2', 'cancel-spot-instance-requests', '--spot-instance-request-ids', inst['sir'], check=False)
+    p = aws('ec2', 'terminate-instances', '--instance-ids', inst['id'], check=False)
+    if p.returncode == 0:
+        log(f'terminated {inst["id"]} ({inst["tags"].get("Repo", "?")} job {inst["tags"].get("Job", "?")}): {why}')
+        ledger({'event': 'end', 'id': inst['id'], 'at': now()})
+        return True
+    return False
+
+
+def resolve_ami():
+    want = ENV.get('MCI_AMI', '')
+    if want:
+        out = aws('ec2', 'describe-images', '--image-ids', want, '--query', 'Images[0].State', '--output', 'text',
+                  check=False).stdout.strip()
+        if out == 'available':
+            return want
+        log(f'MCI_AMI {want} is not available ({out or "not found"}): booting stock Ubuntu 24.04')
+    return STOCK_AMI
+
+
+def runner_release():
+    """(version, sha256) of the latest actions/runner linux-x64 tarball, cached 6 h."""
+    f = STATE / 'runner-release.json'
+    c = read_json(f, {})
+    if c and now() - c.get('at', 0) < 6 * 3600:
+        return c['version'], c['sha']
+    rel = gh('repos/actions/runner/releases/latest')
+    ver = rel['tag_name'].lstrip('v')
+    m = re.search(r'actions-runner-linux-x64-[\d.]+\.tar\.gz\s*<!-- BEGIN SHA linux-x64 -->([0-9a-f]{64})', rel.get('body', ''))
+    sha = m.group(1) if m else None
+    if not sha:
+        for a in rel.get('assets', []):
+            if a.get('name') == f'actions-runner-linux-x64-{ver}.tar.gz' and str(a.get('digest', '')).startswith('sha256:'):
+                sha = a['digest'][7:]
+    if not sha or not re.fullmatch(r'[0-9a-f]{64}', sha):
+        raise ApiError('no checksum for the runner tarball in the latest release')
+    write_json(f, {'version': ver, 'sha': sha, 'at': now()})
+    return ver, sha
+
+
+def install_script(ver, sha):
+    """Ubuntu 24.04: the toolchain the runner image carries (mci bake), or a stock image installs at boot."""
+    return f'''export DEBIAN_FRONTEND=noninteractive
+systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+A="apt-get -o DPkg::Lock::Timeout=300 -y -q"
+$A update
+$A install --no-install-recommends ca-certificates curl wget git git-lfs jq unzip zip xz-utils tar gzip zstd rsync \\
+  build-essential pkg-config libssl-dev python3 python3-pip python3-venv sudo gnupg lsb-release \\
+  libicu74 libkrb5-3 zlib1g libssl3t64
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release; echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
+$A update
+$A install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
+id runner >/dev/null 2>&1 || useradd -m -s /bin/bash runner
+usermod -aG docker runner
+echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner && chmod 440 /etc/sudoers.d/runner
+mkdir -p /opt/hostedtoolcache && chown runner:runner /opt/hostedtoolcache
+NV=$(curl -fsSL https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt | awk '/linux-x64.tar.xz$/{{print $2; exit}}')
+curl -fsSL "https://nodejs.org/dist/latest-v22.x/$NV" -o /tmp/node.txz && curl -fsSL https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt \\
+  | grep " $NV$" | sed "s#$NV#/tmp/node.txz#" | sha256sum -c - && tar -xJf /tmp/node.txz -C /usr/local --strip-components=1 \\
+  --exclude=CHANGELOG.md --exclude=LICENSE --exclude=README.md; rm -f /tmp/node.txz
+curl -fsSL https://github.com/actions/runner/releases/download/v{ver}/actions-runner-linux-x64-{ver}.tar.gz -o /tmp/runner.tgz
+echo "{sha}  /tmp/runner.tgz" | sha256sum -c - || {{ echo "mci: runner tarball checksum mismatch" >/dev/console; exit 1; }}
+mkdir -p /home/runner/actions-runner && tar -xzf /tmp/runner.tgz -C /home/runner/actions-runner && rm -f /tmp/runner.tgz
+cat > /home/runner/actions-runner/.env <<'E'
+LANG=C.UTF-8
+ImageOS=ubuntu24
+ImageVersion=mci
+RUNNER_TOOL_CACHE=/opt/hostedtoolcache
+AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
+E
+chown -R runner:runner /home/runner
+docker --version && docker compose version && docker buildx version && git --version && jq --version && node --version \\
+  && test -x /home/runner/actions-runner/run.sh || exit 1
+echo "{ver}" > /opt/mci-baked
+'''
+
+
+def user_data(jit, ver, sha):
+    """The instance's whole life: cap, (install), scrub the config from disk, run one job, power off."""
+    return f'''#!/bin/bash
+# mci: one GitHub Actions job, then power off (the instance terminates).
+exec >>/var/log/mci-boot.log 2>&1
+shutdown -h +{MAX_MIN}
+trap 'shutdown -h now' EXIT
+echo "mci: boot $(date -u +%FT%TZ)" >/dev/console
+JIT='{jit}'
+# The config is single-use; still, nothing on disk keeps it once the runner has it.
+rm -f "$0" /var/lib/cloud/instance/user-data.txt* /var/lib/cloud/instances/*/user-data.txt* /var/lib/cloud/instance/scripts/part-* 2>/dev/null
+if [ ! -f /opt/mci-baked ]; then
+{install_script(ver, sha)}
+fi
+echo "mci: runner starting $(date -u +%FT%TZ)" >/dev/console
+cd /home/runner/actions-runner
+runuser -u runner -- env HOME=/home/runner PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ./run.sh --jitconfig "$JIT"
+echo "mci: runner exited $? $(date -u +%FT%TZ)" >/dev/console
+'''
+
+
+def launch(repo, job, size, jit, ver, sha, headroom, ondemand=False):
+    """One instance for the job: the size's type then its alternatives, spot then on-demand for each (on-demand only
+    for an -ondemand label), within the account's vCPU headroom. → (instance id, type, market) or None."""
+    typ, _, alts = SIZES[size]
+    ami = resolve_ami()
+    ud = user_data(jit, ver, sha)
+    name = f'ci-{repo.split("/")[-1]}-{job["id"]}'
+    tags = [('Purpose', PURPOSE), ('Name', name), ('Repo', repo), ('Job', str(job['id'])),
+            ('Size', size + (OD_SUFFIX if ondemand else '')),
+            ('Runner', job['_runner'])]
+    tagspec = ','.join(f'{{Key={k},Value={v}}}' for k, v in tags)
+    err = ''
+    for t in [typ] + alts:
+        v = VCPU.get(t, 4)
+        markets = []
+        if not ondemand and headroom['spot'] + v + RES_SPOT <= SPOT_QUOTA:
+            markets.append('spot')
+        if headroom['od'] + v + RES_OD <= OD_QUOTA:
+            markets.append('ondemand')
+        for m in markets:
+            args = ['ec2', 'run-instances', '--image-id', ami, '--instance-type', t, '--count', '1',
+                    '--instance-initiated-shutdown-behavior', 'terminate',
+                    '--security-group-ids', ENV.get('MREMOTE_SG', ''),
+                    '--block-device-mappings', json.dumps([{'DeviceName': ROOT_DEV, 'Ebs': {
+                        'VolumeSize': DISK, 'VolumeType': 'gp3', 'DeleteOnTermination': True}}]),
+                    '--metadata-options', 'HttpTokens=required,HttpPutResponseHopLimit=1,HttpEndpoint=enabled',
+                    '--tag-specifications', f'ResourceType=instance,Tags=[{tagspec}]',
+                    f'ResourceType=volume,Tags=[{{Key=Purpose,Value={PURPOSE}}},{{Key=Name,Value={name}}}]',
+                    '--query', 'Instances[0].InstanceId', '--output', 'text']
+            if m == 'spot':
+                args[2:2] = ['--instance-market-options',
+                             '{"MarketType":"spot","SpotOptions":{"SpotInstanceType":"one-time","InstanceInterruptionBehavior":"terminate"}}']
+            p = aws(*args, user_data=ud, check=False)
+            iid = p.stdout.strip()
+            if p.returncode == 0 and iid.startswith('i-'):
+                headroom['spot' if m == 'spot' else 'od'] += v
+                return iid, t, m
+            err = (p.stderr.strip().splitlines() or ['no instance id'])[-1]
+    log(f'{repo} job {job["id"]}: no instance ({err or "no vCPU headroom left for the Mercury fleet"})')
+    return None
+
+
+# --- commands --------------------------------------------------------------------------------------------------------
+
+def lock(name):
+    STATE.mkdir(parents=True, exist_ok=True)
+    fh = open(STATE / f'{name}.lock', 'w')
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fh
+
+
+def delete_runner(repo, runner_id):
+    try:
+        gh(f'repos/{repo}/actions/runners/{runner_id}', method='DELETE')
+        return True
+    except ApiError as e:
+        log(f'{repo}: could not delete runner {runner_id}: {e}')
+        return False
+
+
+RATE_FLOOR = num('MCI_RATE_FLOOR', 1000)
+IDLE_AFTER, IDLE_EVERY, SLOW_EVERY = 600, 60, 60   # unchanged 10 min → every 60 s; a low limit → every 60 s
+
+
+def cmd_dispatch():
+    lk = lock('dispatch')
+    if lk is None:
+        return 0
+    rl = read_json(STATE / 'ratelimit.json', {})
+    if rl.get('remaining') is not None and rl['remaining'] < RATE_FLOOR:
+        if not rl.get('low_logged'):
+            log(f'GitHub rate limit low ({rl["remaining"]} left, under MCI_RATE_FLOOR {RATE_FLOOR}): dispatching every '
+                f'{SLOW_EVERY} s until it recovers')
+            rl['low_logged'] = True
+            write_json(STATE / 'ratelimit.json', rl)
+        if now() - rl.get('pass_at', 0) < SLOW_EVERY:
+            return 0
+    elif rl.get('low_logged'):
+        rl['low_logged'] = False
+        write_json(STATE / 'ratelimit.json', rl)
+    try:
+        rc = dispatch_pass()
+    finally:
+        save_api_state()
+        rl = read_json(STATE / 'ratelimit.json', {})
+        rl['pass_at'] = now()
+        write_json(STATE / 'ratelimit.json', rl)
+    if rc != 0:
+        return rc
+    # gc every MCI_GC_MIN (10) minutes, from the same timer.
+    last = read_json(STATE / 'gc.json', {}).get('at', 0)
+    if now() - last >= num('MCI_GC_MIN', 10) * 60:
+        lk.close()
+        return cmd_gc()
+    return 0
+
+
+def dispatch_pass():
+    live = None          # our instances, fetched once a launch is due
+    headroom = None
+    launched = 0
+    rel = None
+    poll = read_json(STATE / 'poll.json', {})
+    for repo in repos():
+        pr = poll.setdefault(repo, {'changed_at': now(), 'polled_at': 0, 'active': True})
+        if not pr.get('active') and now() - pr['changed_at'] >= IDLE_AFTER and now() - pr['polled_at'] < IDLE_EVERY:
+            # A quiet repo, polled at most every IDLE_EVERY s; its ETags are kept for that poll.
+            if API['etags'] is None:
+                API['etags'] = read_json(STATE / 'etags.json', {})
+            API['touched'].update(k for k in API['etags'] if k.startswith(f'repos/{repo}/'))
+            continue
+        try:
+            if not is_private(repo):
+                log(f'refusing {repo}: it is public (a self-hosted runner on a public repo runs anyone\'s fork PRs)')
+                continue
+            jobs, changed, active = queued_jobs(repo)
+        except ApiError as e:
+            log(f'{repo}: {e}')
+            continue
+        pr['polled_at'], pr['active'] = now(), active
+        if changed:
+            pr['changed_at'] = now()
+        write_json(STATE / 'poll.json', poll)
+        for job in jobs:
+            size = size_of(job.get('labels', []))
+            if not size:
+                continue
+            extra = {l.lower() for l in job['labels']} - set(BASE_LABELS) - set(OUR_LABELS)
+            if extra:
+                sf = job_state_file(repo, job['id'])
+                if not sf.exists():
+                    log(f'{repo} job {job["id"]}: asks for labels mci does not provide ({", ".join(sorted(extra))}); not served')
+                    write_json(sf, {'refused': sorted(extra), 'at': now()})
+                continue
+            sf = job_state_file(repo, job['id'])
+            st = read_json(sf)
+            attempt = 1
+            if st:
+                if st.get('refused'):
+                    continue
+                if st.get('failed'):
+                    if now() - st['at'] < 60:
+                        continue
+                    attempt = st.get('attempt', 1)
+                else:
+                    # Served. Again only when it is still queued RETRY_MIN on and its instance is gone (a spot reclaim,
+                    # a boot that failed): its old registration goes first.
+                    if now() - st['at'] < RETRY_MIN * 60:
+                        continue
+                    if live is None:
+                        live = our_instances()
+                    if any(i['id'] == st.get('instance') for i in live):
+                        continue
+                    if st.get('runner_id'):
+                        delete_runner(repo, st['runner_id'])
+                    attempt = st.get('attempt', 1) + 1
+                    log(f'{repo} job {job["id"]}: still queued, its instance {st.get("instance")} gone: serving it again')
+            if live is None:
+                live = our_instances()
+            if len(live) + launched >= MAX_INST:
+                log(f'at the cap of {MAX_INST} CI instances (MCI_MAX_INSTANCES): {repo} job {job["id"]} waits')
+                return 0
+            if headroom is None:
+                s, o = account_vcpus()
+                headroom = {'spot': s, 'od': o}
+            if rel is None:
+                try:
+                    rel = runner_release()
+                except (ApiError, KeyError) as e:
+                    log(f'the runner release: {e}')
+                    return 1
+            rname = f'ci-{job["id"]}' + (f'-r{attempt}' if attempt > 1 else '')
+            labels = our_labels(job['labels'])
+            try:
+                resp = gh(f'repos/{repo}/actions/runners/generate-jitconfig', method='POST',
+                          body={'name': rname, 'runner_group_id': 1, 'labels': labels, 'work_folder': '_work'})
+            except ApiError as e:
+                log(f'{repo} job {job["id"]}: no JIT runner: {e}')
+                write_json(sf, {'failed': 'jitconfig', 'at': now(), 'attempt': attempt + 1})
+                continue
+            jit, runner_id = resp.get('encoded_jit_config', ''), resp.get('runner', {}).get('id')
+            del resp
+            job['_runner'] = rname
+            got = launch(repo, job, size, jit, *rel, headroom, ondemand=ondemand_only(job['labels']))
+            jit = None
+            if not got:
+                if runner_id:
+                    delete_runner(repo, runner_id)
+                write_json(sf, {'failed': 'launch', 'at': now(), 'attempt': attempt + 1})
+                continue
+            iid, typ, market = got
+            launched += 1
+            write_json(sf, {'repo': repo, 'job': job['id'], 'run': job.get('run_id'), 'size': size, 'runner': rname,
+                            'runner_id': runner_id, 'instance': iid, 'type': typ, 'market': market, 'at': now(),
+                            'attempt': attempt, 'queued_at': job.get('created_at')})
+            ledger({'event': 'launch', 'id': iid, 'repo': repo, 'job': job['id'], 'type': typ, 'market': market,
+                    'at': now()})
+            log(f'{repo} job {job["id"]} ({job.get("name", "")}): {market} {typ} {iid}, runner {rname}')
+    # Seen-alive marks, for today's instance-minutes (an instance's end ≈ the last pass that saw it).
+    if live is None and (STATE / 'ledger.jsonl').exists():
+        try:
+            live = our_instances()
+        except ApiError:
+            live = []
+    if live:
+        seen = read_json(STATE / 'seen.json', {})
+        for i in live:
+            seen[i['id']] = now()
+        write_json(STATE / 'seen.json', seen)
+    return 0
+
+
+def list_runners(repo):
+    out, page = [], 1
+    while True:
+        r = gh(f'repos/{repo}/actions/runners?per_page=100&page={page}').get('runners', [])
+        out += r
+        if len(r) < 100:
+            return out
+        page += 1
+
+
+def cmd_gc():
+    lk = lock('gc')
+    if lk is None:
+        return 0
+    write_json(STATE / 'gc.json', {'at': now()})
+    try:
+        live = our_instances()
+    except ApiError as e:
+        log(f'gc: {e}')
+        return 1
+    runners = {}
+    for repo in set(repos()) | {i['tags'].get('Repo') for i in live if i['tags'].get('Repo')}:
+        try:
+            runners[repo] = {r['name']: r for r in list_runners(repo)}
+        except ApiError as e:
+            log(f'gc: {repo}: {e}')
+    t = now()
+    gone = set()
+
+    def kill(inst, why):
+        if terminate(inst, why):
+            gone.add(inst['id'])
+
+    for i in live:
+        age = (t - i['launched']) / 60
+        repo, rname = i['tags'].get('Repo'), i['tags'].get('Runner')
+        if age > MAX_MIN + 5:
+            kill(i, f'past MCI_MAX_MIN ({age:.0f}m)')
+            continue
+        if age < GRACE_MIN or repo not in runners:
+            continue
+        r = runners[repo].get(rname)
+        if r is None:
+            kill(i, f'its runner {rname} is gone (job done) and it is still up after {age:.0f}m')
+        elif not r.get('busy') and r.get('status') == 'offline':
+            kill(i, f'its runner {rname} never came online in {age:.0f}m')
+        elif not r.get('busy'):
+            try:
+                js = gh(f'repos/{repo}/actions/jobs/{i["tags"].get("Job")}').get('status')
+            except ApiError:
+                js = None
+            if js == 'completed':
+                kill(i, f'its job is done and its runner {rname} is idle')
+    # Offline ci-* registrations nothing is booting for (consumed JIT runners deregister themselves; these are left over).
+    alive_runners = {(i['tags'].get('Repo'), i['tags'].get('Runner')) for i in live if i['id'] not in gone}
+    for repo, rs in runners.items():
+        for name, r in rs.items():
+            if name.startswith('ci-') and r.get('status') == 'offline' and not r.get('busy') \
+                    and (repo, name) not in alive_runners:
+                if delete_runner(repo, r['id']):
+                    log(f'{repo}: deleted offline runner {name}')
+    # State older than 3 days goes.
+    for f in (STATE / 'jobs').glob('*/*.json'):
+        try:
+            if t - f.stat().st_mtime > 3 * 86400:
+                f.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_status():
+    print('queued orchestrate-ci jobs:')
+    for repo in repos():
+        try:
+            if not is_private(repo):
+                print(f'  {repo}: public, refused')
+                continue
+            for j in queued_jobs(repo)[0]:
+                size = size_of(j.get('labels', []))
+                if size:
+                    st = read_json(job_state_file(repo, j['id']), {})
+                    print(f'  {repo} job {j["id"]} {j.get("name", "")!r} {size} '
+                          f'{"served by " + st["instance"] if st.get("instance") else "waiting"}')
+        except ApiError as e:
+            print(f'  {repo}: {e}')
+    live = our_instances()
+    print(f'live CI instances ({len(live)}/{MAX_INST}):')
+    for i in live:
+        print(f'  {i["id"]} {i["type"]} {i["market"]} {i["state"]} {i["tags"].get("Repo")} job {i["tags"].get("Job")} '
+              f'{(now() - i["launched"]) // 60}m')
+    # Today's instance-minutes: launches from the ledger, each to its end (terminate) or last seen alive, or now.
+    day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    ev = [json.loads(l) for l in (STATE / 'ledger.jsonl').read_text().splitlines() if l.strip()] \
+        if (STATE / 'ledger.jsonl').exists() else []
+    ends = {e['id']: e['at'] for e in ev if e['event'] == 'end'}
+    seen = read_json(STATE / 'seen.json', {})
+    live_ids = {i['id'] for i in live}
+    mins, cost, n = 0.0, 0.0, 0
+    for e in ev:
+        if e['event'] != 'launch' or e['at'] < day:
+            continue
+        end = now() if e['id'] in live_ids else min(x for x in (ends.get(e['id']), seen.get(e['id']) and seen[e['id']] + 20,
+                                                                 e['at'] + MAX_MIN * 60) if x)
+        m = max(0, end - e['at']) / 60
+        mins += m
+        n += 1
+        sp, od = PRICE.get(e['type'], (0.1, 0.25))
+        cost += m / 60 * ((sp if e['market'] == 'spot' else od) + DISK * 0.096 / 730)
+    print(f'today (UTC): {n} instances, {mins:.0f} instance-minutes, ~${cost:.2f}')
+    calls = read_json(STATE / 'apicalls.json', {})
+    rl = read_json(STATE / 'ratelimit.json', {})
+    print(f'GitHub API (dispatch/gc): rate limit {rl.get("remaining", "?")} left; per hour (counted / 304 free):')
+    for h in sorted(calls)[-3:]:
+        print(f'  {datetime.fromtimestamp(int(h), timezone.utc):%H:00Z} {calls[h].get("full", 0)} / {calls[h].get("notmod", 0)}')
+    return 0
+
+
+def cmd_install_timer():
+    sec = num('MCI_TIMER_SEC', 20)
+    target = ENV.get('MCI_BIN') or str(HOME / '.claude/skills/orchestrate/bin/mci')
+    if not Path(target).exists():
+        log(f'warning: {target} does not exist yet (MCI_BIN overrides it)')
+    d = HOME / '.config/systemd/user'
+    d.mkdir(parents=True, exist_ok=True)
+    (d / 'mci.service').write_text(f'''[Unit]
+Description=mci: one dispatch pass (GitHub Actions jobs → one-job EC2 runners)
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={target} dispatch
+TimeoutStartSec=180
+''')
+    (d / 'mci.timer').write_text(f'''[Unit]
+Description=mci dispatch every {sec} s
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec={sec}s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+''')
+    for c in (['daemon-reload'], ['enable', '--now', 'mci.timer']):
+        p = subprocess.run(['systemctl', '--user', *c], capture_output=True, text=True)
+        if p.returncode != 0:
+            log(f'systemctl --user {" ".join(c)}: {p.stderr.strip()}')
+            return 1
+    log(f'mci.timer enabled ({target} dispatch every {sec} s)')
+    return 0
+
+
+def cmd_bake():
+    """Bake the runner image on a c7i.xlarge (no instance profile; the result is read from its console), keep the two
+    newest, write MCI_AMI. The bake instance terminates however this ends."""
+    ver, sha = runner_release()
+    script = f'''#!/bin/bash
+exec >/var/log/mci-bake.log 2>&1
+set -x
+shutdown -h +60
+if ( set -e
+{install_script(ver, sha)}
+docker pull -q hello-world >/dev/null 2>&1 || true
+# Faster first boot, and no apt lock taken from under a job: no snapd (its first-boot seeding), no unattended upgrades.
+systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+apt-get -y -q purge snapd unattended-upgrades
+apt-get clean   # the package lists stay: `sudo apt-get install` works without an update, as on GitHub's image
+rm -rf /tmp/*
+); then
+  R="MCI-BAKE-OK {ver}"
+else
+  R="MCI-BAKE-FAIL"; tail -40 /var/log/mci-bake.log >/dev/ttyS0
+fi
+# The marker goes to the serial console, read while the instance still runs (get-console-output --latest).
+for i in 1 2 3 4 5 6; do echo "$R" >/dev/ttyS0; sleep 10; done
+cloud-init clean --logs --seed 2>/dev/null || true
+sync; poweroff
+'''
+    name = f'mci-runner-{datetime.now().strftime("%Y%m%d-%H%M")}'
+    p = aws('ec2', 'run-instances', '--image-id', STOCK_AMI, '--instance-type', 'c7i.xlarge', '--count', '1',
+            '--instance-initiated-shutdown-behavior', 'stop', '--security-group-ids', ENV.get('MREMOTE_SG', ''),
+            '--block-device-mappings', json.dumps([{'DeviceName': ROOT_DEV, 'Ebs': {
+                'VolumeSize': 20, 'VolumeType': 'gp3', 'DeleteOnTermination': True}}]),
+            '--metadata-options', 'HttpTokens=required,HttpPutResponseHopLimit=1',
+            '--tag-specifications', f'ResourceType=instance,Tags=[{{Key=Purpose,Value={PURPOSE}-bake}},{{Key=Name,Value=mci-bake}}]',
+            '--query', 'Instances[0].InstanceId', '--output', 'text', user_data=script, check=False)
+    iid = p.stdout.strip()
+    if p.returncode != 0 or not iid.startswith('i-'):
+        log(f'bake: run-instances failed: {p.stderr.strip()}')
+        return 1
+    log(f'baking on {iid} (runner {ver})')
+    try:
+        state, out = '', ''
+        for _ in range(240):     # up to 40 min: the marker on the console while it runs, then the stop
+            time.sleep(10)
+            state = aws('ec2', 'describe-instances', '--instance-ids', iid, '--query',
+                        'Reservations[0].Instances[0].State.Name', '--output', 'text', check=False).stdout.strip()
+            if state == 'running' and 'MCI-BAKE-' not in out:
+                out = aws('ec2', 'get-console-output', '--instance-id', iid, '--latest', '--query', 'Output',
+                          '--output', 'text', check=False).stdout
+            if state in ('stopped', 'terminated'):
+                break
+        if 'MCI-BAKE-OK' not in out:
+            log('bake: the install failed or never finished; the console says:\n' + '\n'.join(out.splitlines()[-40:]))
+            return 1
+        if state != 'stopped':
+            log(f'bake: {iid} never powered off ({state})')
+            return 1
+        ami = aws('ec2', 'create-image', '--instance-id', iid, '--name', name, '--tag-specifications',
+                  f'ResourceType=image,Tags=[{{Key=Purpose,Value={PURPOSE}}},{{Key=Runner,Value={ver}}}]',
+                  f'ResourceType=snapshot,Tags=[{{Key=Purpose,Value={PURPOSE}}}]',
+                  '--query', 'ImageId', '--output', 'text').stdout.strip()
+        for _ in range(120):
+            st = aws('ec2', 'describe-images', '--image-ids', ami, '--query', 'Images[0].State', '--output', 'text',
+                     check=False).stdout.strip()
+            if st == 'available':
+                break
+            time.sleep(15)
+        if st != 'available':
+            log(f'bake: {ami} never became available')
+            return 1
+        lines = [l for l in ENVF.read_text().splitlines() if not l.startswith('MCI_AMI=')] if ENVF.exists() else []
+        ENVF.write_text('\n'.join(lines + [f'MCI_AMI={ami}  # mci bake {name}, runner {ver}']) + '\n')
+        imgs = aws_json('ec2', 'describe-images', '--owners', 'self', '--filters', f'Name=tag:Purpose,Values={PURPOSE}',
+                        '--query', 'sort_by(Images,&CreationDate)[].[ImageId,BlockDeviceMappings[0].Ebs.SnapshotId]') or []
+        for old, snap in imgs[:-2]:
+            aws('ec2', 'deregister-image', '--image-id', old, check=False)
+            aws('ec2', 'delete-snapshot', '--snapshot-id', snap, check=False)
+            log(f'bake: removed old {old}')
+        log(f'baked {ami} ({name}); MCI_AMI written to {ENVF}')
+        return 0
+    finally:
+        aws('ec2', 'terminate-instances', '--instance-ids', iid, check=False)
+        log(f'bake: terminated {iid}')
+
+
+def main(argv):
+    cmds = {'dispatch': cmd_dispatch, 'gc': cmd_gc, 'status': cmd_status, 'bake': cmd_bake,
+            'install-timer': cmd_install_timer}
+    if len(argv) != 1 or argv[0] not in cmds:
+        print(__doc__, file=sys.stderr)
+        return 2
+    STATE.mkdir(parents=True, exist_ok=True)
+    return cmds[argv[0]]()
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

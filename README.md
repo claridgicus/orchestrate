@@ -67,6 +67,18 @@ Everything machine- or repo-specific lives outside the repo, in `~/.config/orche
 (tailnet hosts for `mhost`), `lanes-dir` (where lane worktrees go), `mremote.env` (written by
 `mremote-setup`), and so on.
 
+## Security model
+
+Read this before you run it. Every session it launches (workers, lane managers, the merge
+orchestrator) runs Claude Code with `--dangerously-skip-permissions`, and new lane folders are
+marked trusted in `~/.claude.json` (on remote hosts too). Agents can run any command as your user,
+with your credentials. Run it only on a machine and accounts you are willing to hand to them,
+keep production credentials out of reach, and use a separate AWS test account for `mremote`.
+
+The local guards (`mguard`'s pre-push hook, the `orchestrate/ready` and `orchestrate/gate` commit
+statuses) keep well-behaved agents in their lane. They are workflow checks, not security controls:
+anything running as your user can get around them.
+
 ## Out of scope
 
 Project variants (a branch of this repo per project, installed as `orchestrate-<project>` and picked

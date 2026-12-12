@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mgitflow: the lanes' GitHub flow (2026-12-03: "our lanes need to practice proper git flow as well").
+# mgitflow: the lanes' GitHub flow (2026-12-03).
 # A lane is a branch <type>/<slug> (feat fix docs chore refactor test ci; perf build style revert also accepted) from
 # the repo's default branch, pushed to origin early and often with ITSELF as upstream (never origin/main), with a pull
 # request (draft while building, ready at JOB READY). Commit subjects are conventional: type(scope): subject, or a
@@ -19,8 +19,7 @@
 #                                         at JOB READY: the PR body carries the READY block, a draft PR is marked
 #                                         ready, the review verdict is commented (once per HEAD). Best effort.
 #   mgitflow sign <dir> <context> <description> [--sha <sha>]
-#                                         sign a commit off on GitHub (2026-12-03: "we should be signing the PR's
-#                                         that we've tested locally"): a commit status, state success, on <sha>
+#                                         sign a commit off on GitHub (2026-12-03): a commit status, state success, on <sha>
 #                                         (default HEAD). Contexts: orchestrate/ready (mready's checks and review passed
 #                                         at that commit), orchestrate/gate (the merge train's gate passed with it in).
 #                                         Commit statuses are free on every plan; the PR's checks list shows them green.

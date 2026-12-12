@@ -219,7 +219,7 @@ class GitFlowTest(test_mtrain_app.TrainAppTest):
         self.call(BIN / 'mhygiene', 'receipt', b, ok=False)        # shoes didn't
 
 
-    # sign-off (2026-12-03: "signing the PR's that we've tested locally and test them if we haven't")
+    # sign-off (2026-12-03)
 
     def statuses(self, sha):
         return json.loads(self.state.read_text()).get('statuses', {}).get(sha, [])

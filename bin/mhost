@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # mhost -- <cmd…>   run a read-only heavy check (typecheck, lint, svelte-check, cargo check/clippy/test,
-# bun/vitest test) of the current worktree on another machine on the tailnet (2026-11-12: "I keep
-# getting cpu bound on this pc… use other compute available on tailscale like my mac").
+# bun/vitest test) of the current worktree on another machine on the tailnet (2026-11-12).
 #
 # Hosts:  ~/.config/orchestrate/hosts, one per line:  <name> <ssh-target> <slots> [max-busy-cores] [min-battery-%]
 #         e.g.  mac  you@your-mac  2  8  1      (mhost --setup writes this line)
@@ -38,7 +37,7 @@ hosts() { [ -f "$conf" ] && grep -vE '^\s*(#|$)' "$conf"; }
 # every 5 s cost the host one ssh probe per 30 s, and never wait on a timeout to a sleeping laptop.
 # Silent: the reason goes to $st/<name>.why for --status.
 # The limit counts only CPU used by OTHER processes (the user using the machine), never our own jobs (trees
-# under ~/mhost/tmp/*.run.sh): 2026-11-12 "mac cpu usage is like 15% - we can load her up".
+# under ~/mhost/tmp/*.run.sh): 2026-11-12.
 # Prints: others' cores, ac|battery, our cores.
 PROBE=$(cat <<'EOS'
 ps -A -o pid=,ppid=,%cpu=,command= | awk '{pid=$1; pp[pid]=$2; c[pid]=$3; if ($0 ~ /mhost\/tmp\/.*run\.sh/) mine[pid]=1}

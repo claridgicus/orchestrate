@@ -53,9 +53,21 @@ MDISK_FS="$("$(dirname "$(readlink -f "$0")")/mlanedir")" "$(dirname "$(readlink
 # 'changelog' overwrote mail-app's: the only check ran for an existing worktree, and the record was written minutes later).
 # One atomic create: a slug held by any repo's lane is refused, naming its worktree; a failed mjob releases its claim.
 rec="$HOME/.cache/orchestrate/lanes/$branch"; mkdir -p "${rec%/*}"
-if ! ( set -o noclobber; printf 'claimed %s %s\n' "$$" "$repo" > "$rec" ) 2>/dev/null; then
-  echo "mjob: lane '$branch' is already registered ($(awk '{print $3}' "$rec" 2>/dev/null || echo '?')): resume its worker, or if it's another repo's lane pick another slug (e.g. $name-$branch)" >&2
-  exit 1
+claim() { ( set -o noclobber; printf 'claimed %s %s\n' "$$" "$repo" > "$rec" ) 2>/dev/null; }
+if ! claim; then
+  # Held by ANOTHER repo's lane (slugs are global; acme-integration 2026-12-11: every orchestrator opened a 'ci-pool'
+  # lane at once): this lane becomes <repo>-<slug> by itself. Held by this repo's own lane: resume that one instead.
+  holder=$(awk '{print $3}' "$rec" 2>/dev/null || true)
+  hrepo=$(git -C "$holder" rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sed 's#/\.git$##' || true)
+  [ -n "$hrepo" ] || hrepo=$holder
+  if [ -n "$holder" ] && [ "$hrepo" != "$repo" ] && [ "${holder##*/}" != "$name-$branch" ] && [[ "$branch" != "$name-"* ]]; then
+    echo "mjob: slug '$branch' belongs to another repo's lane ($holder); this lane is '$name-$branch'" >&2
+    branch="$name-$branch"; gbranch="$type/$branch"; rec="$HOME/.cache/orchestrate/lanes/$branch"
+    claim || { echo "mjob: lane '$branch' is already registered ($(awk '{print $3}' "$rec" 2>/dev/null || echo '?')): resume its worker" >&2; exit 1; }
+  else
+    echo "mjob: lane '$branch' is already registered ($holder): resume its worker" >&2
+    exit 1
+  fi
 fi
 trap '[ "$(awk "{print \$1}" "$rec" 2>/dev/null)" = claimed ] && rm -f "$rec"' EXIT
 if [ -n "$on" ]; then
@@ -97,12 +109,13 @@ MRETRO_PARENT="$repo" MRETRO_WORKTREE="$path" "$skill/bin/mretro" meta "$branch"
   echo "$branch $term $task $on"
   exit 0
 fi
-# Lanes live in the lanes dir (mlanedir: /data/lanes since 2026-12-10, "move to /data"; else beside the repo in
+# Lanes live in the lanes dir (mlanedir: /data/lanes since 2026-12-10,; else beside the repo in
 # ~/code). A repo kept under ~/.claude (the orchestrate skill itself) never gets lanes beside it: Claude Code would load
 # each lane as another skill (2026-12-05: orchestrate-merge-lock-per-repo showed up as a second /orchestrate).
 lanes_dir=$("$skill/bin/mlanedir")
-path="$lanes_dir/$name-$branch"
-[ "$lanes_dir" != "$HOME/code" ] || path="$(dirname "$repo")/$name-$branch"
+wtname="$name-$branch"; [[ "$branch" == "$name-"* ]] && wtname=$branch   # a repo-prefixed slug isn't prefixed twice
+path="$lanes_dir/$wtname"
+[ "$lanes_dir" != "$HOME/code" ] || path="$(dirname "$repo")/$wtname"
 case "$path/" in "$HOME"/.claude/*) path="$HOME/code/$name-$branch" ;; esac
 if [ -d "$path" ]; then
   [ "$("$skill/bin/mslug" -C "$path")" = "$branch" ] || { echo 'mjob: existing directory is on a different branch' >&2; exit 1; }

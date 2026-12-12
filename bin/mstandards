@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""mstandards: a weekly coding-standards visit per repo that PROPOSES lint rules (2026-12-05: "a project ops agent
-for our projects to maintain coding standards and linting rules … banning comments, migrating string content into
-programmatic rules"). It never edits a repo, opens a lane or runs a repo's tooling: it reports to the repo's
+"""mstandards: a weekly coding-standards visit per repo that PROPOSES lint rules (2026-12-05). It never edits a repo, opens a lane or runs a repo's tooling: it reports to the repo's
 orchestrator, the user picks, and accepted proposals become lanes like any other work.
 
 Each visit, read-only, on a scan tree of the repo's default branch (~/.cache/orchestrate/standards/<repo>/<repo>-standards):
@@ -112,7 +110,7 @@ def save_state(repo, st):
 
 
 def default_ref(parent):
-    # The repo's landing ref (mlandref: search-app lands on gitlab/master, its origin is a stale GitHub mirror).
+    # The repo's landing ref (mlandref: a repo can land on another remote, e.g. gitlab/master).
     r = subprocess.run([str(Path(__file__).resolve().parent / 'mlandref'), str(parent)], capture_output=True, text=True)
     return (r.stdout.strip() if r.returncode == 0 else '') or 'origin/main'
 

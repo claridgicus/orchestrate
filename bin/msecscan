@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""msecscan: periodic security scanning of every active repo (2026-12-03: ".deepsec and other security toolkits
-run periodically on a project"; all active repos, scheduled only, findings to Brainz + the orchestrator).
+"""msecscan: periodic security scanning of every active repo (2026-12-03; all active repos, scheduled only, findings to Brainz + the orchestrator).
 
 What is scanned: origin/<default branch> of the repo, in a scan worktree of its own
 (~/.cache/orchestrate/secscan/<repo>/<repo>-secscan, detached, refreshed each run), never a lane or the parent checkout.
@@ -57,7 +56,7 @@ DEEP_EVERY = float(os.environ.get('MSECSCAN_DEEP_D', '7')) * 86400
 DEEP_COMMITS = int(os.environ.get('MSECSCAN_DEEP_COMMITS', '200'))
 DEEP_SLOTS = int(os.environ.get('MSECSCAN_DEEP_SLOTS', '1'))
 MODEL = os.environ.get('MSECSCAN_MODEL', 'claude-opus-5-5')
-# The deep layer's agent (2026-12-04: "lets use codex for audits"; the Claude pool is for lanes): codex runs
+# The deep layer's agent (2026-12-04; the Claude pool is for lanes): codex runs
 # deepsec's process step and the security-audit skill. MSECSCAN_AGENT or a repo's `agent=` (codex|claude) overrides.
 AGENT = os.environ.get('MSECSCAN_AGENT', 'codex')
 IMAGES = {
@@ -267,7 +266,7 @@ def save_state(repo, st):
 
 
 def default_ref(parent):
-    # The repo's landing ref (mlandref: search-app lands on gitlab/master, its origin is a stale GitHub mirror).
+    # The repo's landing ref (mlandref: a repo can land on another remote, e.g. gitlab/master).
     r = subprocess.run([str(Path(__file__).resolve().parent / 'mlandref'), str(parent)], capture_output=True, text=True)
     return (r.stdout.strip() if r.returncode == 0 else '') or 'origin/main'
 
@@ -532,7 +531,11 @@ def brainz_tasks(repo, new, out):
         projects = json.loads((HOME / '.claude.json').read_text()).get('projects', {})
         servers = {k: v for k, v in projects.get(str(parent), {}).get('mcpServers', {}).items() if k.startswith('brainz')}
         if servers:
-            mcpf.write_text(json.dumps({'mcpServers': servers}))
+            # Owner-only: the servers' headers carry the vault's token.
+            fd = os.open(mcpf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w') as fh:
+                fh.write(json.dumps({'mcpServers': servers}))
     except (OSError, ValueError):
         servers = {}
     if not servers and not mcpf.is_file():

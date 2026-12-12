@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # mcommit-msg: every commit message on this machine follows Conventional Commits, so release notes can be built from
-# history (2026-12-07: "when anyone works on any project I want the git messages to follow a standard
-# convention"). Runs as a git config-based commit-msg hook from the global git config, so it covers every repo and
+# history (2026-12-07). Runs as a git config-based commit-msg hook from the global git config, so it covers every repo and
 # worktree here (alongside a repo's own hooks, .githooks included) and whoever commits: the user, an orchestrator, a
 # worker, a landing tool.
 #

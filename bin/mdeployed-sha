@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mdeployed-sha <repo> <rev>: the releases that may be serving production, for the merge gate's N-1 step
-# (scripts/migration-n1.ts, Brainz spec-rolling-deploy-migration-safety; 2026-12-01, migration-rollout-safety
-# Q5/Q2 option 1). The gate reads them itself from GitHub's deploy history, which the CI gate fleet cannot reach (no
+# (scripts/migration-n1.ts, a recorded spec; 2026-12-01, a recorded
+# decision). The gate reads them itself from GitHub's deploy history, which the CI gate fleet cannot reach (no
 # token there), so mtrain and mremote resolve them here and hand them over as ATLAS_DEPLOYED_SHA, with their objects.
 #
 # The reader is the gate's own: `liveReleasesBefore` from <rev>'s infra/alchemy/src/deploy-target.ts (what the newest

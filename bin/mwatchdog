@@ -254,8 +254,7 @@ check_errored() { # sessions whose turn ended on an API error (the account pool 
 }
 
 resolve_by_orch() { # resolve_by_orch <repo> <what is wrong> <its terminal> <restart command>: hand a stuck role to orch to
-  # resolve, not relay (2026-12-04: "if orchestrator receives a 'ive been waiting' notification it needs to figure
-  # out why and deal with it"). 1 when orch can't take it (busy, blocked, gone): the caller falls back to the user's phone.
+  # resolve, not relay (2026-12-04). 1 when orch can't take it (busy, blocked, gone): the caller falls back to the user's phone.
   local repo=$1 what=$2 t=$3 fix=$4 o ost
   o=$(pane_of "$repo" orch); [ -n "$o" ] || return 1
   ost=$(status_of "$o"); ost=${ost:-gone}
@@ -270,7 +269,7 @@ check_leads() { # check_leads <repo>: a lane manager stuck (blocked on a prompt,
     read -r t tab name < "$f"; [ "$name" = "$repo" ] || continue
     st=$(status_of "$t"); st=${st:-gone}; bf="$state/$repo.lead.$(basename "$f").stuck"
     case "$st" in blocked|gone) ;; *) rm -f "$bf"; continue ;; esac
-    # A manager that ended itself after LIVE leaves its registry entry (acme-integration 2026-12-05: "gone" alerts for
+    # A manager that ended itself after LIVE leaves its registry entry (acme-integration 2026-12-05 alerts for
     # managers of finished lanes). Its lane closed (no lane record) or landed (a receipt): finished, not dead. Drop it.
     if [ "$st" = gone ]; then
       local lr="$base/lanes/$(basename "$f")" lwt
@@ -329,7 +328,7 @@ repos=("$@")
 if [ ${#repos[@]} = 0 ]; then
   for f in "$base"/merge/*/terminal; do [ -f "$f" ] && repos+=("$(basename "$(dirname "$f")")"); done
 fi
-# GitHub auth answering at all (2026-12-08: the keyring restarted at 00:23 with no login collection, so every gh call,
+# GitHub auth answering at all (2026-12-08: the keyring restarted with no login collection, so every gh call,
 # and every git fetch/push over HTTPS through gh's credential helper, hung on an unlock prompt nobody saw; each run of
 # this watchdog then spent minutes on mmain-red and parent syncs and was killed at its limit, 106 times). When gh
 # doesn't answer within 8 s, the user is told (hourly) and this run skips its GitHub steps.
@@ -390,11 +389,16 @@ if [ "${MWATCHDOG_STANDARDS:-1}" = 1 ] && [ $# = 0 ]; then
   fi
 fi
 # AWS runner tidy-up, hourly (2026-12-10: nothing ran `mremote --gc`, so stopped overflow instances and their disks
-# piled up: 48 stopped, 2.8 TB of EBS). Detached, one at a time.
+# piled up: a lot of stopped EBS). Detached, one at a time.
 if [ "$dry" != 1 ] && [ $# = 0 ]; then
   last=$(cat "$state/remote-gc.last" 2>/dev/null || echo 0)
   if [ $(( now - last )) -ge 3600 ]; then echo "$now" > "$state/remote-gc.last"
     setsid nohup flock -n "$state/remote-gc.lock" timeout 900 "$(tool mremote)" --gc >> "$state/remote-gc.log" 2>&1 < /dev/null &
+  fi
+  # mci's one-job CI runners (2026-12-11): instances past MCI_MAX_MIN or done, leftover offline ci-* runners.
+  last=$(cat "$state/ci-gc.last" 2>/dev/null || echo 0)
+  if [ -s "$HOME/.config/orchestrate/ci-repos" ] && [ $(( now - last )) -ge 3600 ]; then echo "$now" > "$state/ci-gc.last"
+    setsid nohup timeout 600 "$(tool mci)" gc >> "$state/ci-gc.log" 2>&1 < /dev/null &
   fi
 fi
 # Lane cleanup (2026-12-02: the orchestrators never closed lanes): msweep over every repo, hourly, so a

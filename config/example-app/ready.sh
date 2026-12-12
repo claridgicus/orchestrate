@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# ready.sh [--onto <ref>] [--no-rebase]: take a webapp-next lane to JOB READY. mready runs it for this repo.
+# ready.sh [--onto <ref>] [--no-rebase]: take a example-app lane to JOB READY. mready runs it for this repo.
 # GitHub flow (2026-12-03): a lane on a <type>/<slug> branch is handed to mready-app, the generic mready every
-# non-atlas repo uses: this repo's checks file (~/.config/orchestrate/webapp-next/checks, through mchecks), the
+# non-atlas repo uses: this repo's checks file (~/.config/orchestrate/example-app/checks, through mchecks), the
 # review, the push, mgitflow's branch/commit/PR checks, the slug-keyed ready marker, the READY block in the PR, the
 # PR marked ready and the orchestrate/ready sign-off. Such a lane lands through mtrain (PR squash-merges).
 # A lane on a bare branch (in flight from before GitHub flow) keeps the path below and lands through land.sh:
@@ -15,18 +15,18 @@
 #      read again just before, is CLEAN or P2ONLY; any earlier marker is withdrawn at the start) the ready marker, written exactly
 #      as mready writes it: ~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>". The sha is the
 #      one the gate passed on; if HEAD moved or the tree changed meanwhile, no marker is written.
-# Seams: NF_READY_NO_REVIEW=1 (skip step 4), ORCH_BIN (where mreview-cache lives), NF_CHECKS (checks.sh).
+# Seams: EA_READY_NO_REVIEW=1 (skip step 4), ORCH_BIN (where mreview-cache lives), EA_CHECKS (checks.sh).
 set -uo pipefail
 here="$(dirname "$(readlink -f "$0")")"
 orch_bin=${ORCH_BIN:-$HOME/.claude/skills/orchestrate/bin}
-checks=${NF_CHECKS:-$here/checks.sh}
+checks=${EA_CHECKS:-$here/checks.sh}
 args=("$@")   # as given, for mready-app
 onto=origin/main; rebase=1
 while [ $# -gt 0 ]; do case $1 in --onto) onto=$2; shift 2;; --no-rebase) rebase=0; shift;; *) echo "ready: unknown $1" >&2; exit 2;; esac; done
 root=$(git rev-parse --show-toplevel) || exit 2
 cd "$root" || exit 2
 common=$(git rev-parse --path-format=absolute --git-common-dir)
-[ "$(basename "$(dirname "$common")")" = webapp-next ] || { echo "ready: not a webapp-next checkout" >&2; exit 2; }
+[ "$(basename "$(dirname "$common")")" = example-app ] || { echo "ready: not a example-app checkout" >&2; exit 2; }
 [ "$root" != "$(dirname "$common")" ] || { echo "ready: run it in a lane worktree, not the parent checkout" >&2; exit 2; }
 lane_branch=$(git symbolic-ref --short -q HEAD) || { echo "ready: detached HEAD: check out the lane's branch first" >&2; exit 2; }
 # A slash branch that isn't <type>/<slug> is neither path: the legacy path is only for bare (slash-free) branches.
@@ -38,7 +38,7 @@ fi
 # are not per repo, and another repo's lane may own that marker.
 withdraw_typed() { local m o; m="$HOME/.cache/orchestrate/ready/$("$orch_bin/mslug" "$lane_branch")"
   o=$(awk '{print $1; exit}' "$m" 2>/dev/null) && [ -n "$o" ] && git cat-file -e "$o^{commit}" 2>/dev/null && rm -f "$m"; return 0; }
-# After the checkout guards above: only a webapp-next lane worktree is handed over.
+# After the checkout guards above: only a example-app lane worktree is handed over.
 if [[ "$lane_branch" =~ $typed ]]; then
   # The same preflight as the legacy path and land.sh/mtrain (untracked files, unfinished Git operations), before
   # mready-app takes its lock or withdraws the old marker.
@@ -49,8 +49,8 @@ if [[ "$lane_branch" =~ $typed ]]; then
     git status --short
     echo "ready: commit your work first (untracked files too: commit, delete or .gitignore them). Never git stash." >&2; exit 1
   fi
-  # mready-app sits beside mready (atlas-ready/bin), as mready itself finds it. NF_MREADY_APP: tests.
-  app=${NF_MREADY_APP:-}
+  # mready-app sits beside mready (atlas-ready/bin), as mready itself finds it. EA_MREADY_APP: tests.
+  app=${EA_MREADY_APP:-}
   if [ -z "$app" ]; then
     m=$(command -v mready 2>/dev/null) && app="$(dirname "$(readlink -f "$m")")/mready-app"
     [ -x "${app:-}" ] || app="$HOME/.claude/skills/atlas-ready/bin/mready-app"
@@ -62,7 +62,7 @@ fi
 # withdrawn now, under a per-lane lock held until this run writes its own (or exits): a failing run never leaves
 # a marker standing, its own or an overlapping run's.
 marker="$HOME/.cache/orchestrate/ready/$lane_branch"
-lock="$HOME/.cache/orchestrate/ready-locks/webapp-next.$lane_branch"
+lock="$HOME/.cache/orchestrate/ready-locks/example-app.$lane_branch"
 mkdir -p "$(dirname "$lock")" && exec 7>"$lock" && flock -n 7 || { echo "ready: another ready.sh is running on this lane (or its lock $lock can't be taken); wait for it" >&2; exit 1; }
 # Withdrawn only when it names a commit of this repo: another repo's lane may own a marker by this name.
 if o=$(awk '{print $1; exit}' "$marker" 2>/dev/null) && [ -n "$o" ] && git cat-file -e "$o^{commit}" 2>/dev/null; then
@@ -102,7 +102,7 @@ ok "on $onto ($(git rev-list --count "$base"..HEAD) commit(s) ahead)"
 step "3/5 gate: bun run check, cfn-lint, actionlint"
 MHOST=0 MREMOTE=0 mheavy timeout 1800 "$checks" "$root" >"$log/checks" 2>&1 7>&-; rc=$?   # 7>&-: nothing left behind holds the lane lock
 sed -n '/^checks summary/,$p' "$log/checks" | sed 's/^/  /'
-if [ $rc = 0 ] && grep -qx "nf-gate: all checks passed ($sha)" "$log/checks"; then ok "gate: bun run check, cfn-lint, actionlint"
+if [ $rc = 0 ] && grep -qx "ea-gate: all checks passed ($sha)" "$log/checks"; then ok "gate: bun run check, cfn-lint, actionlint"
 else
   bad "gate (exit $rc; log $log/checks)"
   grep -E '\(fail\)|error TS|error:|^E[0-9]{4}|\.ya?ml:[0-9]+:[0-9]+:|^[^ ]+\.[a-z]+(:[0-9]+:[0-9]+)? [a-zA-Z/]+ ━|✗' "$log/checks" | grep -v '^  ✗' | head -30 | sed 's/^/    /'
@@ -110,7 +110,7 @@ else
 fi
 
 step "4/5 Codex review of this branch's diff"
-if [ "${NF_READY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (NF_READY_NO_REVIEW=1; the landing reviews)"
+if [ "${EA_READY_NO_REVIEW:-0}" = 1 ]; then ok "review: skipped (EA_READY_NO_REVIEW=1; the landing reviews)"
 elif [ $failed = 1 ]; then bad "review: not run until the checks above pass"
 # The diff of the commit the gate checked ($sha), against the base it was rebased onto; a failed git is a ✗, not "no diff".
 elif ! rmb=$(git merge-base "$sha" "$onto") || ! rdiff=$(git diff --name-only "$rmb" "$sha"); then bad "review: no diff against $onto could be taken"
@@ -142,7 +142,7 @@ fi
 [ "$(git symbolic-ref --short -q HEAD)" = "$lane_branch" ] || { echo "ready: NOT ready — the checkout moved off $lane_branch during the checks; re-run ready.sh --no-rebase." >&2; exit 1; }
 # The review gate fails closed (2026-12-04: a parse that died on a full /tmp printed "P2 or lower only — lands"
 # over three real P1s). Re-read the cached verdict for exactly this commit; only CLEAN or P2ONLY writes a marker.
-if [ "${NF_READY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
+if [ "${EA_READY_NO_REVIEW:-0}" != 1 ] && [ -n "${rdiff:-}" ]; then
   rv2=$(MREVIEW_BASE=$onto "$orch_bin/mreview-cache" verdict "$root")
   [[ "$rv2" =~ ^(CLEAN|P2ONLY)$ ]] || { echo "ready: NOT ready — the review verdict for ${sha:0:7} reads ${rv2:-nothing} on re-check (only CLEAN or P2ONLY lands); re-run ready.sh --no-rebase." >&2; exit 1; }
 fi

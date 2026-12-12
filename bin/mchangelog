@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""mchangelog: keep a repo's website changelog from its Conventional Commits (2026-12-07: "merge orchestrators
-should maintain the changelog on the website by default").
+"""mchangelog: keep a repo's website changelog from its Conventional Commits (2026-12-07).
 
 Every commit here is conventional (mcommit-msg) and each lane lands on the default branch as one squashed commit
 titled like its PR (mtrain), so the first-parent history of the landing branch is the list of what shipped.

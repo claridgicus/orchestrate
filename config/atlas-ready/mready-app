@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # mready-app [--onto <ref>] [--no-rebase]: mready for every repo that is neither atlas nor a Shopify theme
-# (2026-12-03: "mready needs to be adapted for all projects"). mready hands over to it. The same contract as
+# (2026-12-03). mready hands over to it. The same contract as
 # mready and mready-theme: it ends in the READY summary block and writes the same marker
 # (~/.cache/orchestrate/ready/<branch> = "<HEAD sha> <ref> <date -Is>"), which mlanes, mwatchdog and the merge
 # orchestrator read.
@@ -179,7 +179,7 @@ mkdir -p "$(dirname "$marker")" && echo "$checked $onto $(date -Is)" > "$marker.
   || { echo "mready: could not write the ready marker $marker" >&2; exit 1; }
 { echo "READY CHECK $(git rev-parse --short HEAD) onto $onto"; printf '  %s\n' "${results[@]}"; } > "$log/ready-block"
 [ -x "${gf_bin:-}" ] && "$gf_bin" ready "$root" "$log/ready-block" "${rf:-}"
-# Sign-off (2026-12-03: "signing the PR's that we've tested locally"): a commit status orchestrate/ready on the
+# Sign-off (2026-12-03): a commit status orchestrate/ready on the
 # commit the marker names, which the PR's checks list shows green and the merge train requires. Best effort here: a
 # lane from before GitHub flow may have no commit on GitHub to sign; the train then runs mready again or lands by push.
 [ -x "${gf_bin:-}" ] && "$gf_bin" sign "$root" orchestrate/ready \

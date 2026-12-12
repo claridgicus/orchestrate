@@ -10,7 +10,7 @@
 #   ensure <wt>   verdict; runs mreview only when that is NONE or ERROR, then answers again. A CLEAN, P2ONLY
 #                 or P1 verdict for an unchanged diff is never asked of Codex again (verdicts flipped on
 #                 unchanged code; asking again only finds new nits).
-# Stopping rule (Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P0/P1 blocks, P2 and lower ship.
+# Stopping rule (a recorded decision): a P0/P1 blocks, P2 and lower ship.
 set -uo pipefail
 cmd=${1:-}; wt=${2:-}
 [ -n "$cmd" ] && [ -n "$wt" ] || { echo "usage: mreview-cache id|verdict|ensure <worktree>" >&2; exit 2; }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # mstaging <repo>: the merge orchestrator's own checkout of the repo's staging branch, kept current (
-# 2026-12-03: "the merge orchestrator up to date with staging"). It lives in the merge orchestrator's folder,
+# 2026-12-03). It lives in the merge orchestrator's folder,
 # ~/.cache/orchestrate/merge/<repo>/staging: a detached worktree of the parent checkout at origin/<staging>, so it
 # never takes the branch from anyone. Each run fetches and moves it to origin/<staging>'s tip, but only while it
 # is clean: local changes there are the merge orchestrator's work, never discarded.

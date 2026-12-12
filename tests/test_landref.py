@@ -1,5 +1,4 @@
-"""A repo whose lanes land through another remote (search-app 2026-12-06: origin is a stale GitHub mirror, the trunk is
-gitlab/master): mlandref names it, and the receipt, review, git-flow and sweep tools follow it."""
+"""A repo whose lanes land through another remote (e.g. the trunk is gitlab/master): mlandref names it, and the receipt, review, git-flow and sweep tools follow it."""
 import json
 import subprocess
 import unittest

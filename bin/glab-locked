@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# glab-locked: ~/.local/bin/glab, serialising glab's OAuth refresh (search-app 2026-12-07: the grant was revoked on 5, 6
-# and 7 Dec). glab's access token lasts 2 h and its refresh token rotates on every refresh: when several lanes called
+# glab-locked: ~/.local/bin/glab, serialising glab's OAuth refresh (concurrent refreshes
+# revoke the grant). glab's access token lasts 2 h and its refresh token rotates on every refresh: when several lanes called
 # glab just after expiry, each refreshed with the same refresh token, one won, the rest presented a spent one, and
 # GitLab revoked the whole grant (invalid_grant; the user had to redo the device flow). This wrapper lets exactly one
 # process refresh: when the token is expired or within GLAB_REFRESH_MARGIN seconds (120) of oauth2_expiry_date, it

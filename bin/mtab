@@ -2,8 +2,7 @@
 # mtab <space-name> <repo> <tab-name> <folder> <command>: start a team terminal (a lane's doer, its manager, the
 # merge orchestrator) running `bash -lc <command>`. Prints JSON {space, tab, terminal}.
 #
-# Headless by default (2026-12-07: "background is fine, because I never want to talk to these windows, I only
-# want the orchestrator to do so"). herdr-app's tab.new/space.new/terminal.open always jump the window to what they
+# Headless by default (2026-12-07). herdr-app's tab.new/space.new/terminal.open always jump the window to what they
 # make (no flag; feedback sent to herdr asking for one), and launching several lanes flicked the user's window through
 # every new tab. So the terminal starts in herdr-core with no pane and no parent (`hc run --bg`): the window shows
 # nothing, the record's tab is `-`, the orchestrator reads and talks to it with mpane as before, and `mopen` gives it
@@ -39,7 +38,7 @@ if [ "${mode:-headless}" != tab ]; then
   jq -cn --arg t "$t" '{space: null, tab: "-", terminal: $t, headless: true}'
   exit 0
 fi
-# One mtab at a time (2026-12-07: "it's swapping the focus of herdr-app"): two at once (a lane's doer and its
+# One mtab at a time (2026-12-07): two at once (a lane's doer and its
 # manager start seconds apart, several lanes at a time) interleave, so the second saves the first's new tab as "the
 # view" and puts the user there. The lock spans save → create → restore.
 mkdir -p "$HOME/.cache/orchestrate"

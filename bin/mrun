@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mrun [--where] [--gpu|--heavy|--docker] [--] <cmd…>: THE way to run a heavy command (2026-12-06: "collapse to a single func";
+# mrun [--where] [--gpu|--heavy|--docker] [--] <cmd…>: THE way to run a heavy command (2026-12-06;
 # builds and heavy work leave this PC by default). It decides where the command runs, runs it there and brings its
 # outputs back. `mheavy <cmd…>` is the same command (a shim that execs mrun) with every flag and env it ever had.
 #   aws      typecheck, lint, tests, docs:check, mready's check scripts, `cargo check|clippy|test|nextest|build` (cargo
@@ -248,8 +248,7 @@ remote_eligible() {
   # Gradle (Android; the heavy variant's x86_64 box): only with variants on. Its outputs come back via MRUN_PULL.
   # Gradle stays local until a heavy x86 box has the Android SDK (2026-12-10): MRUN_GRADLE_REMOTE=1 sends it.
   [ "$VARIANTS" != 0 ] && [ "${MRUN_GRADLE_REMOTE:-0}" = 1 ] && [[ "$s" =~ ^(gradle|gradlew)(\ |$) ]] && { re_build=gradle; return 0; }
-  # Every typecheck, lint and test leaves this machine (2026-12-03: "any lane doing verification should use aws
-  # spot instances - we're lagging my computer too much"): read-only checks, whole suites or single files, and
+  # Every typecheck, lint and test leaves this machine (2026-12-03): read-only checks, whole suites or single files, and
   # mready's ready-check scripts (mremote ships them).
   [[ "$s" =~ ^(bun\ run|npm\ run|pnpm(\ run)?|yarn(\ run)?)\ (test|typecheck|lint|check|tsc|docs:check|test:[a-z0-9:-]+|lint:[a-z0-9:-]+|typecheck:[a-z0-9:-]+|check:[a-z0-9:-]+)(\ |$) ]] && return 0
   [[ "$s" =~ ^(bun\ test|npm\ test|pnpm\ test|yarn\ test)(\ |$) ]] && return 0
@@ -299,13 +298,12 @@ lane_check_refused() {
   fi
   [[ "$s" =~ (^|[\ /;\(\&])(bun\ test|bun\ run\ (test|lint|typecheck|check|test:[a-z:-]+)|bunx\ (tsc|tsgo|vitest)|tsc\ |scripts/coverage-gate\.ts|e2e/run\.sh) ]]
 }
-# Tailnet hosts (2026-11-12: "I keep getting cpu bound… use other compute available on tailscale
-# like my mac"): a read-only check (tsc/tsgo --noEmit, svelte-check, biome/eslint check, lint scripts,
+# Tailnet hosts (2026-11-12): a read-only check (tsc/tsgo --noEmit, svelte-check, biome/eslint check, lint scripts,
 # bun/vitest tests) or a JS build may take a slot on a host in ~/.config/orchestrate/hosts through mhost. Anything
 # that writes the worktree or needs this box (commit, install, generate, -u/--write/--fix, cargo build,
 # stacks/docker/e2e, paths under ~ or /tmp, redirects into files) can't. MHOST=1 sends a command these rules don't
 # recognise; MHOST=0 keeps it off the Mac.
-# Rust (2026-11-12, "load her up"): `cargo check|clippy|test|nextest` goes to a host unless the lane's
+# Rust (2026-11-12,): `cargo check|clippy|test|nextest` goes to a host unless the lane's
 # diff touches a .rs file with platform cfg (target_os/unix/windows/…), since a macOS build only compiles
 # its own branches of those. A cargo FAILURE on a host is re-run here before it counts: a test can fail
 # only on macOS (keychain, paths), and a host-only failure must never bounce a lane.
@@ -333,17 +331,17 @@ host_eligible() {
   [ -f "$HOME/.config/orchestrate/hosts" ] || return 1
   git rev-parse --show-toplevel >/dev/null 2>&1 || return 1
   [ "${MHOST:-auto}" = 1 ] && return 0
-  # Local services (search-app 2026-11-12: 'DBhost=127.0.0.1 KIT_TEST_DB=1 npx jest' ran on the Mac, found no
-  # Postgres, skipped 76 tests and exited 0): any localhost in the command or an inline assignment, or an
+  # Local services (a test run elsewhere finds no
+  # local Postgres, skips its tests and exits 0): any localhost in the command or an inline assignment, or an
   # inline DB/service-named assignment, keeps it here; exported ones keep TEST commands here.
   local svc='^(db(host|port|user|username|pass|password|name|database|url|_[a-z0-9_]+)|pg(host|port|user|database|password|url|_[a-z0-9_]+)|[a-z0-9_]*(test_db|_test_url|pg_url|db_url|_dsn|database|postgres|mysql|redis|valkey|mongo|nats|kafka|amqp|rabbit|elastic|minio)[a-z0-9_]*)='
   local all="$*"
   printf '%s\n' "$all" | grep -qE '(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)' && return 1
   printf '%s\n' "$all" | tr ' ;&|()"'"'"'' '\n' | grep -qiE "$svc" && return 1
   if printf '%s\n' "$all" | grep -qE '(bun test|vitest|jest|mocha|playwright|cargo (test|nextest)|bun run test|npm (run )?test|test:)'; then
-    local envs; envs=$(env | grep -viE '^(ANTHROPIC|CLIPROXY|CLAUDE|OTEL|HTTP|HTTPS|NO|ALL)_|^(DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|HERDR_[A-Z_]*|SSH_[A-Z_]*)=')
+    local envs; envs=$(env | grep -viE '^(ANTHROPIC|CLAUDE_GATEWAY|CLAUDE|OTEL|HTTP|HTTPS|NO|ALL)_|^(DISPLAY|WAYLAND_DISPLAY|DBUS_SESSION_BUS_ADDRESS|HERDR_[A-Z_]*|SSH_[A-Z_]*)=')
     grep -qiE "$svc" <<<"$envs" && return 1
-    # …and any exported var whose VALUE is a local address (search-app 2026-11-12: SHOPIFY_TOKEN_TEST_PG_URL=…@127.0.0.1).
+    # …and any exported var whose VALUE is a local address (e.g. DATABASE_URL=…@127.0.0.1).
     grep -qE '^[^=]+=.*(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)' <<<"$envs" && return 1
   fi
   local a=("$@")
@@ -525,11 +523,11 @@ if [ "$route_mode" = ready ]; then
   while :; do
     if [ "$strict" != 1 ]; then
       exec 9>"$dir/slot0"; if flock -n 9; then run_here "${MREADY_CPUS:-8-15}" 4 "$@"; fi
-      # Dota owns 16-23 while it runs (dota.running).
-      exec 9>"$dir/slot1"; if [ ! -e "$dir/dota.running" ] && flock -n 9; then run_here "${MREADY_CPUS:-16-23}" 4 "$@"; fi
+      # a game owns 16-23 while it runs (game.running).
+      exec 9>"$dir/slot1"; if [ ! -e "$dir/game.running" ] && flock -n 9; then run_here "${MREADY_CPUS:-16-23}" 4 "$@"; fi
       exec 9>&-
     fi
-    # The Mac (2026-11-24 "yep use the mac"), at most MMAC_READY_SLOTS (3) ready checks there at once (locks
+    # The Mac (2026-11-24), at most MMAC_READY_SLOTS (3) ready checks there at once (locks
     # mac-ready0..2 here). mmac-ready runs it on the lane's exact tree through mhost and copies its logs back; 75 =
     # Mac unavailable: release the slot and keep queueing here, or fail when nothing here may run it. Not from a lane
     # running ON the Mac (ORCH_LANE_HOST), never with MMAC_READY=0.
@@ -661,9 +659,9 @@ while :; do
     [ "$waited" = 0 ] && echo "mrun: not on the Mac ($(host_why)); letting local-only jobs go first for up to 2 min, then a local slot" >&2
     sleep 5; waited=$((waited + 5)); continue
   fi
-  # 2026-11-08: while Dota runs it owns 0-7,16-23 (dota-game wrapper), so slot 1 (16-23) waits.
-  # 2026-11-10: a flag file, not `pgrep -x dota2` (every waiter scanned ~1800 processes every 5 s).
-  slots=(0 1); [ -e "$dir/dota.running" ] && slots=(0)
+  # 2026-11-08: while a game runs it owns 0-7,16-23 (a game wrapper), so slot 1 (16-23) waits.
+  # 2026-11-10: a flag file, not `pgrep` (every waiter scanned ~1800 processes every 5 s).
+  slots=(0 1); [ -e "$dir/game.running" ] && slots=(0)
   # 2026-11-12: callers pinned to 8-23 (the webapp lanes) run four at once on 4-core halves
   # of the worker blocks. Each half holds a shared lock on its parent block, so an 8-core job (which
   # takes the block's lock exclusively) never overlaps a half, and the halves never overlap each other.

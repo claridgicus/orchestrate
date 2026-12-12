@@ -38,7 +38,8 @@ start() {
   # Brainz (2026-11-26): these folders sit under ~, a git repo, so Claude Code reads ~'s project config, not
   # the repo's. Pass the repo's Brainz servers explicitly.
   mcpf="$HOME/.cache/orchestrate/mcp-$name.json"
-  jq --arg r "$repo" '{mcpServers: (.projects[$r].mcpServers // {} | with_entries(select(.key|startswith("brainz"))))}' ~/.claude.json > "$mcpf.tmp" && mv "$mcpf.tmp" "$mcpf"
+  # Owner-only: the servers' headers carry the vault's token.
+  (umask 077; jq --arg r "$repo" '{mcpServers: (.projects[$r].mcpServers // {} | with_entries(select(.key|startswith("brainz"))))}' ~/.claude.json > "$mcpf.tmp") && mv "$mcpf.tmp" "$mcpf"
   launcher="$launcher --mcp-config $mcpf"
   cmd="export CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; cd $dir && ${launcher} --dangerously-skip-permissions \"\$(cat $prompt)\"; exec bash -l"
   out=$("$skill/bin/mtab" "$name" "$repo" "lead·$branch" "$dir" "$cmd")

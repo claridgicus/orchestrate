@@ -94,7 +94,7 @@ class TrainLockTest(test_mtrain_app.TrainAppTest):
         return p
 
     def test_land_sh_takes_the_same_lock_as_mtrain(self):
-        # webapp-next's land.sh looks the lock up through `mtrain --lock-path` (a pinned <worktree>@<sha> too).
+        # example-app's land.sh looks the lock up through `mtrain --lock-path` (a pinned <worktree>@<sha> too).
         lane = self.lane()
         sha = self.git('rev-parse', 'HEAD', path=lane).stdout.strip()
         self.env['ORCH_BIN'] = str(BIN)
@@ -104,7 +104,7 @@ class TrainLockTest(test_mtrain_app.TrainAppTest):
                 if shared:
                     self.share()
                 held = self.hold(name)
-                p = self.started(['bash', ROOT / 'config/webapp-next/land.sh', f'{lane}@{sha}'], cwd=self.repo,
+                p = self.started(['bash', ROOT / 'config/example-app/land.sh', f'{lane}@{sha}'], cwd=self.repo,
                                  start_new_session=True)
                 time.sleep(2)
                 self.assertIsNone(p.poll(), 'land.sh went past the landing lock another train held')

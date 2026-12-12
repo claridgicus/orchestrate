@@ -4,7 +4,7 @@
 #   - S3 bucket orchestrate-heavy-<acct> (objects expire after 1 day) for code bundles and job output
 #   - IAM role + instance profile orchestrate-heavy (SSM core + read/write on its own bucket only)
 #   - a security group in the default VPC with NO inbound rules (SSM needs none)
-# 2026-11-07: "spin up an ec2 that has a defined timeout" so heavy jobs leave their machine.
+# 2026-11-07 so heavy jobs leave their machine.
 set -euo pipefail
 P=(--profile test --region us-east-1)
 acct=$(aws sts get-caller-identity --profile test --query Account --output text)

@@ -15,7 +15,7 @@ verb=${1:?usage: mqueue add|ls|rm …}; shift
 case "$verb" in
   add)
     repo=${1:?repo}; branch=${2:?branch}; wt=${3:?worktree}; by=${4:?by}; shift 4
-    # Keyed on the lane's slug like every other record (2026-12-03 GitHub flow: test/wb-fix-x is lane wb-fix-x;
+    # Keyed on the lane's slug like every other record (2026-12-03 GitHub flow: test/fix-x is lane fix-x;
     # a slash made add fail and ls/rm miss the entry).
     branch=$("$here/mslug" "$branch")
     refix=""; [ "${1:-}" = --refix ] && { refix="refix: "; shift; }

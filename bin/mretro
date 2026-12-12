@@ -47,7 +47,7 @@ PHASES = [('build', 'launch', 'approve'), ('approval', 'approve', 'queued'), ('q
 LINE = re.compile(r'(\S+) from=(\S+) to=(\S+) (\S+) ?(.*)')
 
 
-SIZES = (1, 2, 4, 8)   # hours, launch → LIVE (2026-12-02: "8 hour is HUGE"); bigger work is split first
+SIZES = (1, 2, 4, 8)   # hours, launch → LIVE (2026-12-02); bigger work is split first
 
 
 def size_hours(size):
@@ -233,7 +233,11 @@ def mcp_config(repo, parent):
         projects = json.loads((HOME / '.claude.json').read_text()).get('projects', {})
         servers = {k: v for k, v in projects.get(str(parent), {}).get('mcpServers', {}).items() if k.startswith('brainz')}
         if servers:
-            f.write_text(json.dumps({'mcpServers': servers}))
+            # Owner-only: the servers' headers carry the vault's token.
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w') as fh:
+                fh.write(json.dumps({'mcpServers': servers}))
     except (OSError, ValueError):
         pass
     return f if f.is_file() else None

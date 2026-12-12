@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mmac-gate [worktree]: run `bun run gate:merge` for a atlas worktree's HEAD on the MacBook
-# (2026-11-12: "use the mac for heavy tasks"; the Linux box sits at load 90-130 from other
-# projects, so the gate timed out there). The Mac is an M1 Max, 10 cores, on Tailscale.
+# (2026-11-12; the Linux box is loaded by other
+# projects, so the gate timed out there). The Mac is on Tailscale.
 #
 # - Pushes HEAD to the Mac's ~/code/atlas repo as refs/heads/mac-gate (only missing objects) and
 #   checks it out in a separate worktree ~/mheavy/gate (never the Mac's own checkout).
@@ -75,7 +75,7 @@ trap 'git -C "$repo" update-ref -d "refs/mac-gate/run/$sha" 2>/dev/null; git -C 
 cd "$wt" && git checkout -q --detach -f "$sha" && git clean -qfdx || exit 75
 # Bump recipe when the image's contents change, so the Mac rebuilds it (the tag used to carry only the bun version,
 # and a 2026-11-12 image with Debian's Node 20 failed every Angular typecheck). The gate needs what this box has:
-# Node >= 22 (Angular CLI), python3 (agent-runner's Hermes plugin suite, stdlib only), zstd (seed snapshots),
+# Node >= 22 (Angular CLI), python3 (a plugin suite, stdlib only), zstd (seed snapshots),
 # jq (infra ops scripts). The tests fake aws, so no awscli.
 recipe=2
 img=atlas-gate:bun-$bunv-r$recipe

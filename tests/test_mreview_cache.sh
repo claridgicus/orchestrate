@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # test_mreview_cache.sh: the review verdict fails closed (2026-12-04: /tmp hit ENOSPC, tac failed while the review
 # was parsed, a review holding three [P1]s classified P2ONLY and ready.sh wrote the ready marker).
-# Covers mreview-cache verdict/ensure and config/webapp-next/ready.sh's marker. Runs in a throwaway HOME; touches
+# Covers mreview-cache verdict/ensure and config/example-app/ready.sh's marker. Runs in a throwaway HOME; touches
 # nothing real. Usage: bash tests/test_mreview_cache.sh
 set -u
 ROOT=$(readlink -f "$(dirname "$0")/..")
 MRC=${MRC:-$ROOT/bin/mreview-cache}   # MRC=<path>: test another copy (it needs mslug beside it)
-READY=$ROOT/config/webapp-next/ready.sh
+READY=$ROOT/config/example-app/ready.sh
 T=$(mktemp -d) && [ -d "$T" ] || { echo "test_mreview_cache: cannot make a temporary directory" >&2; exit 2; }
 trap 'chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 unset MREVIEW_ENGINE MREVIEW_IF_UNCOVERED MREVIEW_BASE MREVIEW_BIN   # the caller's reviewer settings never leak in
@@ -17,19 +17,19 @@ check() { # name expected actual
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2] got [$3]"; fail=1; fi
 }
 
-# A webapp-next checkout with one lane worktree on a bare branch "lane" (ready.sh's own path; a <type>/<slug> lane is
+# A example-app checkout with one lane worktree on a bare branch "lane" (ready.sh's own path; a <type>/<slug> lane is
 # handed to mready-app) one commit ahead of origin/main.
 git init -q --bare -b main "$T/origin.git"
-git init -q -b main "$T/code/webapp-next"; cd "$T/code/webapp-next" || exit 1
+git init -q -b main "$T/code/example-app"; cd "$T/code/example-app" || exit 1
 echo a > a; git add a; git commit -qm init; git remote add origin "$T/origin.git"; git push -q origin main
 git fetch -q origin; git remote set-head origin main >/dev/null
-lane=$T/code/webapp-next-lane
+lane=$T/code/example-app-lane
 git worktree add -q -b lane "$lane" origin/main 2>/dev/null
 cd "$lane" || exit 1; echo b > b; git add b; git commit -qm "feat: b"
 sha=$(git rev-parse HEAD)
 rf=$HOME/.cache/orchestrate/review-lane.md; mkdir -p "$(dirname "$rf")"
 
-# review <kind>: a finished review of this commit. The answer is ~900 KB (as nf-gateway's was), so any parse that
+# review <kind>: a finished review of this commit. The answer is ~900 KB (as ea-gateway's was), so any parse that
 # copies it through a here-document or a temp file needs room in TMPDIR.
 review() {
   { echo "user"; echo "prompt mentions [P1] and P0 here"; echo "codex"
@@ -146,7 +146,7 @@ ob=$T/orchbin; mkdir -p "$ob" "$T/bin"
 ln -s "$ROOT/bin/mslug" "$ob/mslug"
 printf '#!/bin/sh\n[ -z "$(git -C "$2" status --porcelain --untracked-files=all)" ]\n' > "$ob/mhygiene"
 printf '#!/bin/sh\nexec "$@"\n' > "$T/bin/mheavy"
-printf '#!/bin/sh\necho "checks summary"\necho "nf-gate: all checks passed ($(git -C "$1" rev-parse HEAD))"\n' > "$T/checks.sh"
+printf '#!/bin/sh\necho "checks summary"\necho "ea-gate: all checks passed ($(git -C "$1" rev-parse HEAD))"\n' > "$T/checks.sh"
 # ORCH_BIN's mreview-cache: the real one, with MRC_ENV applied (e.g. the full-disk toolbox) and MRC_ENSURE
 # overriding only what ensure answers (to show the re-check, not ensure's word, decides).
 cat > "$ob/mreview-cache" <<EOF
@@ -157,7 +157,7 @@ exec "$MRC" "\$@"
 EOF
 chmod +x "$ob/mreview-cache" "$ob/mhygiene" "$T/bin/mheavy" "$T/checks.sh"
 marker=$HOME/.cache/orchestrate/ready/lane
-run_ready() { (cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_CHECKS=$T/checks.sh MREVIEW_BIN=$T/noop-mreview "$@" "$READY" --no-rebase >"$T/ready.out" 2>&1); echo $?; }
+run_ready() { (cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob EA_CHECKS=$T/checks.sh MREVIEW_BIN=$T/noop-mreview "$@" "$READY" --no-rebase >"$T/ready.out" 2>&1); echo $?; }
 
 rm -rf "$HOME/.cache/orchestrate/ready"; review p1
 check "ready: P1 review → exit 1" 1 "$(run_ready env)"
@@ -191,7 +191,7 @@ check "ready: full /tmp → the earlier marker is withdrawn" no "$([ -e "$marker
 
 # Two runs on one lane don't overlap: while one holds the lane lock, another stops without touching the marker.
 echo "$sha origin/main x" > "$marker"; mkdir -p "$HOME/.cache/orchestrate/ready-locks"
-exec 9>"$HOME/.cache/orchestrate/ready-locks/webapp-next.lane"; flock -n 9
+exec 9>"$HOME/.cache/orchestrate/ready-locks/example-app.lane"; flock -n 9
 check "ready: another run holds the lane → exit 1" 1 "$(run_ready env)"
 check "ready: … → its marker is left to it" yes "$([ -e "$marker" ] && echo yes || echo no)"
 exec 9>&-
@@ -210,28 +210,28 @@ rm -f "$lane/stray" "$marker"
 # ready.sh refuses to rebase away a merge commit (its conflict resolution would be lost).
 git -C "$lane" checkout -q -b side origin/main; echo s > "$lane/s"; git -C "$lane" add s; git -C "$lane" commit -qm side
 git -C "$lane" checkout -q lane; git -C "$lane" merge -q --no-edit side
-out=$(cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_CHECKS=$T/checks.sh "$READY" 2>&1); rc=$?
+out=$(cd "$lane" && PATH="$T/bin:$PATH" ORCH_BIN=$ob EA_CHECKS=$T/checks.sh "$READY" 2>&1); rc=$?
 check "ready: a merge commit over the base, with rebase → refused" "1 yes" "$rc $(grep -q 'merge commit' <<<"$out" && echo yes)"
 git -C "$lane" reset -q --hard "$sha"
 
 # land.sh: a <type>/<slug> lane lands through mtrain (its PR), never by land.sh's direct push.
-git -C "$T/code/webapp-next" worktree add -q -b feat/typed "$T/code/webapp-next-typed" origin/main 2>/dev/null
-out=$(cd "$T/code/webapp-next" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/webapp-next/land.sh" "$T/code/webapp-next-typed" 2>&1); rc=$?
+git -C "$T/code/example-app" worktree add -q -b feat/typed "$T/code/example-app-typed" origin/main 2>/dev/null
+out=$(cd "$T/code/example-app" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/example-app/land.sh" "$T/code/example-app-typed" 2>&1); rc=$?
 check "land.sh: a typed lane → refused" "1 yes" "$rc $(grep -q 'lands through mtrain' <<<"$out" && echo yes)"
 
 git -C "$lane" checkout -q --detach
-out=$(cd "$T/code/webapp-next" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/webapp-next/land.sh" "$lane@$sha" 2>&1); rc=$?
+out=$(cd "$T/code/example-app" && PATH="$T/bin:$PATH" LAND_LOCK=$T/land.lock ORCH_BIN=$ob bash "$ROOT/config/example-app/land.sh" "$lane@$sha" 2>&1); rc=$?
 check "land.sh: a detached lane, even pinned → refused" "1 yes" "$rc $(grep -q 'is detached' <<<"$out" && echo yes)"
 git -C "$lane" checkout -q lane
 
 # ready.sh: a typed lane that fails its preflight withdraws the marker mready-app wrote for it.
-tl=$T/code/webapp-next-typed; mkdir -p "$HOME/.cache/orchestrate/ready"; tm=$HOME/.cache/orchestrate/ready/typed
+tl=$T/code/example-app-typed; mkdir -p "$HOME/.cache/orchestrate/ready"; tm=$HOME/.cache/orchestrate/ready/typed
 touch "$tl/stray"
 echo "$(git -C "$tl" rev-parse HEAD) origin/main y" > "$tm"
-(cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
+(cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob EA_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
 check "ready: typed lane, dirty → its earlier marker is withdrawn" no "$([ -e "$tm" ] && echo yes || echo no)"
 echo "1111111111111111111111111111111111111111 origin/main y" > "$tm"   # another repo's lane with the same slug
-(cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob NF_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
+(cd "$tl" && PATH="$T/bin:$PATH" ORCH_BIN=$ob EA_MREADY_APP=/bin/false "$READY" --no-rebase >/dev/null 2>&1)
 check "ready: … → another repo's marker with that slug is left alone" yes "$([ -e "$tm" ] && echo yes || echo no)"
 rm -f "$tl/stray"
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # mreview <worktree> [focus…]: an independent review of a worker's branch (the reviewer should not share the worker's
-# blind spots). Codex by default (2026-12-07: "swap it back to codex", after Neon's individual quota ran out and
-# 82% of reviews since 6 Dec silently fell back to Claude); MREVIEW_ENGINE=neon runs Gemini 4 Neon through Antigravity's
+# blind spots). Codex by default (2026-12-07, after Neon's individual quota ran out and
+# most reviews silently fell back to Claude); MREVIEW_ENGINE=neon runs Gemini 4 Neon through Antigravity's
 # CLI (neon_review below, Claude if it gives no verdict). Codex runs `codex exec -s read-only` in
 # the worktree on the diff against the repo's default branch (MREVIEW_BASE overrides), and writes the findings to ~/.cache/orchestrate/review-<branch>.md.
-# Fallback (2026-11-24, "Claude reviews until reset"): when Codex answers with its usage-limit error, or
+# Fallback (2026-11-24,): when Codex answers with its usage-limit error, or
 # MREVIEW_ENGINE=claude is set, the same prompt runs through headless Claude Code (read-only tools, no MCP, no
 # settings/hooks, at most MREVIEW_CLAUDE_SLOTS (4) at once, 20 min). Codex is always tried first otherwise, so the
 # fallback ends by itself once Codex answers again. The file keeps Codex's shape: the answer follows a line

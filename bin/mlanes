@@ -75,7 +75,7 @@ while :; do
     fi
     case "$branch" in main|master|integrate) continue ;; esac
     # The lane's registry name (what mjob, mlead and the merge queue call it) decides --branch and whether it has a
-    # manager; the git branch's slug can differ (a renamed branch: lane ai-assistant on branch ai-eval).
+    # manager; the git branch's slug can differ (a renamed branch: lane search on branch search-v2).
     if [ -n "$only" ]; then [ "$slug" = "$only" ] || [ "$branch" = "$only" ] || continue
     else { [ -f "$leads/$slug" ] || [ -f "$leads/$branch" ]; } && continue; fi
     # A branch whose every commit is already on main (landed, possibly as a cherry-pick) is done: skip it.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mheavy <cmd…>: the old name of mrun (2026-12-06: "collapse to a single func"). Every heavy command goes through
+# mheavy <cmd…>: the old name of mrun (2026-12-06). Every heavy command goes through
 # mrun, which decides where it runs (AWS, the Mac, or this machine pinned to an 8-core block) and brings its outputs
 # back; see `mrun --help`. Every flag and env mheavy honoured still works (MHEAVY_LANDING, MHEAVY_READY_CHECK,
 # MHEAVY_NARROW, MHEAVY_NO_BORROW, MHEAVY_LOCAL_OK, MHEAVY_PULL, MHOST, MREMOTE, MREADY_CPUS, ORCH_HEAVY_CPUS…).

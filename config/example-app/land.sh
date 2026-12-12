@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# land.sh <worktree>[@<sha>]…: webapp-next's landing (mtrain is atlas-only). The merge orchestrator's only way
+# land.sh <worktree>[@<sha>]…: example-app's landing (mtrain is atlas-only). The merge orchestrator's only way
 # to land on main. Lanes go in the order given. Each lane lands only at the sha it was approved at: <worktree>@<sha>
 # (the merge queue entry's sha), else the sha in its ready marker (~/.cache/orchestrate/ready/<branch>, written by
 # ready.sh). A lane whose HEAD is anything else when the train is built is dropped ("HEAD moved"). Bare-branch lanes
@@ -21,17 +21,17 @@
 #   7. hand-off to the deploy: prints the deploy.yml run for the pushed sha and how to watch it to LIVE
 #      (Brainz spec-live). land.sh never deploys and never watches the deploy itself.
 # Output lines the merge orchestrator watches: "train:", "dropped:", "held:", "unattributed:", "implicated:", "land: …".
-# Seams (tests): LAND_DRY_PUSH=1 (everything but the push, receipts and sync), LAND_NO_REVIEW=1, ORCH_BIN, NF_CHECKS,
+# Seams (tests): LAND_DRY_PUSH=1 (everything but the push, receipts and sync), LAND_NO_REVIEW=1, ORCH_BIN, EA_CHECKS,
 # GH_BIN, LAND_GATE_TIMEOUT (s, default 1800), LAND_READY_DIR (default ~/.cache/orchestrate/ready), LAND_LOCK.
 set -uo pipefail
 here="$(dirname "$(readlink -f "$0")")"
 orch_bin=${ORCH_BIN:-$HOME/.claude/skills/orchestrate/bin}
-checks=${NF_CHECKS:-$here/checks.sh}
+checks=${EA_CHECKS:-$here/checks.sh}
 gh=${GH_BIN:-gh}
 helper="$orch_bin/mhygiene"
 [ $# -ge 1 ] || { echo "usage: land.sh <worktree>[@<sha>]…" >&2; exit 2; }
-# mtrain's landing lock (`mtrain --lock-path`: webapp-next's own, or the machine-wide one with merge-lock-shared):
-# since nf-prflow a typed lane lands through mtrain and a bare one here, and two landings that each passed their gate
+# mtrain's landing lock (`mtrain --lock-path`: example-app's own, or the machine-wide one with merge-lock-shared):
+# since ea-prflow a typed lane lands through mtrain and a bare one here, and two landings that each passed their gate
 # against the same main must never interleave (their combination was never gated).
 lock=${LAND_LOCK:-$("$orch_bin/mtrain" --lock-path "${1%@*}")} || { echo "land: cannot find the landing lock for ${1%@*}" >&2; exit 1; }
 mkdir -p "$(dirname "$lock")" && exec 8>"$lock" || { echo "land: cannot open the landing lock $lock" >&2; exit 1; }
@@ -47,7 +47,7 @@ normalized=(); declare -A want=() lbranch=()
 for arg in "$@"; do
   wt=${arg%@*}; pin=""; [ "$wt" != "$arg" ] && pin=${arg##*@}
   top=$(git -C "$wt" rev-parse --show-toplevel) || exit 1
-  # GitHub flow (nf-prflow): a <type>/<slug> lane lands through its PR (mtrain: orchestrate/gate sign-off, squash
+  # GitHub flow (ea-prflow): a <type>/<slug> lane lands through its PR (mtrain: orchestrate/gate sign-off, squash
   # merge), never by this script's direct push.
   # Only an attached, slash-free (bare) branch lands here: a detached checkout could be any lane's commit.
   lbr0=$(git -C "$top" symbolic-ref --short -q HEAD) || { echo "land: $arg is detached: check out the lane's branch" >&2; exit 1; }
@@ -66,7 +66,7 @@ for arg in "$@"; do
 done
 set -- "${normalized[@]}"
 repo=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir | sed 's#/\.git$##')
-[ "$(basename "$repo")" = webapp-next ] || { echo "land: $1 is not a webapp-next lane" >&2; exit 1; }
+[ "$(basename "$repo")" = example-app ] || { echo "land: $1 is not a example-app lane" >&2; exit 1; }
 for wt in "$@"; do
   [ "$(git -C "$wt" rev-parse --path-format=absolute --git-common-dir)" = "$repo/.git" ] || { echo 'land: lanes must share the same parent repository' >&2; exit 1; }
   [ "$wt" != "$repo" ] || { echo "land: $wt is the parent checkout, not a lane" >&2; exit 1; }
@@ -74,7 +74,7 @@ done
 cd "$repo" || exit 1
 git fetch -q origin || exit 1
 
-# 1. Stop on red. webapp-next's deploy.yml jobs: checks / code|infra|image, head, deploy, rerun-guard.
+# 1. Stop on red. example-app's deploy.yml jobs: checks / code|infra|image, head, deploy, rerun-guard.
 if [ "${LAND_ALLOW_ON_RED:-0}" != 1 ]; then
   st=$(MMAIN_RED_JOBS='^(checks|head|deploy|rerun-guard)' GH_BIN="$gh" "$orch_bin/mmain-red" status "$repo"); rc=$?
   if [ $rc = 1 ]; then
@@ -163,12 +163,12 @@ run_gate() {
   # The proof names the train tip, and the gate must leave it as it found it: a check that rewrote a tracked file
   # tested content that is not what would be pushed.
   mheavy timeout "${LAND_GATE_TIMEOUT:-1800}" "$checks" "$PWD" >"$log" 2>&1 8>&- \
-    && grep -q "^nf-gate: all checks passed ($gtip)" "$log" && gate_ok=1
+    && grep -q "^ea-gate: all checks passed ($gtip)" "$log" && gate_ok=1
   if [ $gate_ok = 1 ] && { [ "$(git rev-parse HEAD)" != "$gtip" ] || ! gst=$(git status --porcelain --untracked-files=no) || [ -n "$gst" ]; }; then
     gate_ok=0; echo "  ✗ the gate changed the train (HEAD or tracked files moved from ${gtip:0:7}); not pushed" | tee -a "$log"
   fi
   [ $gate_ok = 1 ] && gate_tip=$gtip   # the one commit a push may carry
-  sed -n '/^checks summary/,/^nf-gate/p' "$log" | grep -E '^  [✓✗]' | sed 's/^/  /'
+  sed -n '/^checks summary/,/^ea-gate/p' "$log" | grep -E '^  [✓✗]' | sed 's/^/  /'
   [ $gate_ok = 1 ] || [ -n "$(sed -n '/^checks summary/p' "$log")" ] || tail -5 "$log" | sed 's/^/  /'
   return 0
 }

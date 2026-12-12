@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# mpanel-close <terminal> [tab]: close a finished lane's herdr panel for good (2026-12-03: "when an
-# orchestrator closes out a lane it needs to close the herdr panel as well"). Every path that closes a lane, its
+# mpanel-close <terminal> [tab]: close a finished lane's herdr panel for good (2026-12-03). Every path that closes a lane, its
 # lane manager or a replaced role pane goes through this (mdone, mlead close, msweep).
 #
 # Lane terminals run with herdr's keep on, so `hc kill` alone only swaps the program for a shell and the panel

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# mbrowser: a browser on AWS for a lane's browser checks (2026-12-03: "browser checks - the load on this machine
-# is untennable"). Headless Chrome runs on an EC2 instance in the test account that joins the tailnet as a short-lived
+# mbrowser: a browser on AWS for a lane's browser checks (2026-12-03). Headless Chrome runs on an EC2 instance in the test account that joins the tailnet as a short-lived
 # tagged node (tag:orchestrate-browser, the auth key in SSM /orchestrate/tailscale-authkey). It resolves localhost and
 # 127.0.0.1 to this machine over the tailnet, so a lane's app URLs (http://localhost:<port>) work unchanged; agents
 # drive it with `agent-browser connect <url>`. Rendering, the expensive part, happens there; only the app server stays

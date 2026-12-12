@@ -1,4 +1,4 @@
-"""mrun-guard: in a lane, heavy commands run raw are refused (2026-12-07: hard block after load hit 136)."""
+"""mrun-guard: in a lane, heavy commands run raw are refused (2026-12-07: hard block after the box overloaded)."""
 import json
 import os
 import subprocess

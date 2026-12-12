@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # mdisk: retention for what the orchestrator tooling leaves on disk (search-app 2026-12-08: /home hit 100% and lanes
-# failed with ENOSPC; ~/.cache/orchestrate 23G, lane cargo targets ~6-12G each, ~/.cache/view-rs 20G).
+# failed with ENOSPC; ~/.cache/orchestrate 23G, lane cargo targets ~6-12G each, other caches).
 #
 #   mdisk free                 free GB on /home (the number the guards use)
 #   mdisk report               what is reclaimable, by kind (nothing deleted)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # mmac-ready <cmd…>: run one of mready's lane ready checks (an mready-*.sh script, `bun run docs:check`,
-# a typecheck) on the MacBook through mhost, as if it ran here (2026-11-24: "yep use the mac").
+# a typecheck) on the MacBook through mhost, as if it ran here (2026-11-24).
 # mheavy's MHEAVY_READY_CHECK mode calls it when neither local worker block is free at once.
 #
 # - mhost ships the lane exactly as mready checks it (HEAD + uncommitted diff + untracked files) to its
@@ -78,8 +78,7 @@ if [ "$script" = 1 ]; then
     echo "mmac-ready: could not fetch the check's logs from the Mac" >&2; exit 75
   fi
 fi
-# A failure the Mac's copy could have caused rather than the code (2026-11-24: "unable to resolve
-# effect/unstable/httpapi" from a node_modules an eviction was deleting under the run) is not a verdict:
+# A failure the Mac's copy could have caused rather than the code (2026-11-24 from a node_modules an eviction was deleting under the run) is not a verdict:
 # 76, so mheavy runs the check here. Only module/file resolution failures; a type error is trusted.
 # (grep over the files, not cat | grep: under pipefail a missing logs/* glob would hide a match.)
 if [ "$rc" != 0 ] && grep -qiE 'unable to resolve|cannot find module|could not resolve|cannot find package|module not found|err_module_not_found|error TS(2307|2792|6053|5083|5058|18003)|ENOENT|no such file or directory|command not found|not found in \$PATH' "$tmp/out" "$tmp/err" "$tmp"/logs/* 2>/dev/null; then

@@ -11,7 +11,7 @@
 # Then runs `bun run gate:merge` once on the train's tip (it stamps HEAD for the pre-push hook) and
 # pushes HEAD:main.
 #
-# 2026-11-24 (throughput: 57% of gates failed and one failure sank the whole train):
+# 2026-11-24 (throughput: most gates failed and one failure sank the whole train):
 #  - Stop on red: before anything, origin/main's latest finished deploy run is read (mmain-red status). If its
 #    stack/e2e job failed, only lanes whose Brainz task is tagged main-red run; the rest are held (printed with
 #    why). MTRAIN_ALLOW_ON_RED=1 runs everyone. The shopify-config job's failure never counts as red.
@@ -33,7 +33,7 @@ helper="$here/mhygiene"
 # has its own scratch worktree beside its repo; the landing block 24-31 is mheavy's own lock, taken per step, and the
 # app path's timeouts start only once mheavy has it). <repo> is the parent checkout's
 # folder name, as for every ~/.config/orchestrate/<repo>/ file. `mtrain --lock-path <dir>` prints the lock for <dir>'s
-# repo (webapp-next's land.sh takes the same one).
+# repo (example-app's land.sh takes the same one).
 lock_path() { # <repo root>: the repo's own lock (2026-12-05: standard for every repo; gates run on AWS, so one
   # machine-wide lock only made other repos' trains wait); ~/.config/orchestrate/<repo>/merge-lock-shared puts a repo
   # back on the shared one.
@@ -52,7 +52,7 @@ export MHEAVY_LANDING=1
 # inherited MREVIEW_BASE, e.g. a stacked lane's parent, would review a shorter diff than the one that lands).
 export MREVIEW_BASE=origin/main
 flaky_file=${MTRAIN_FLAKY_FILE:-$HOME/.cache/orchestrate/flaky-tests.txt}
-# Stopping rule (2026-11-05, Brainz decision-review-stopping-rule-p1-blocks-p2-ships): a P1 blocks; a review
+# Stopping rule (2026-11-05, a recorded decision): a P1 blocks; a review
 # whose findings are P2 or lower ships, its findings written as follow-ups to file in Brainz (mreview-cache).
 gate_cmd() { # atlas's gate:merge, its timeout inside mheavy; MTRAIN_GATE_CMD (tests, overrides) is wrapped whole
   if [ -n "${MTRAIN_GATE_CMD:-}" ]; then timeout "$(cap "${MTRAIN_GATE_TIMEOUT:-3600}")" $MTRAIN_GATE_CMD
@@ -69,7 +69,7 @@ for wt in "$@"; do
 done
 lock=$(lock_path "$repo")
 mkdir -p "$(dirname "$lock")"; exec 8>"$lock" || { echo "mtrain: cannot open the landing lock $lock" >&2; exit 1; }
-# Enforced time limits (2026-12-05: "standardise with enforced timeouts"):
+# Enforced time limits (2026-12-05):
 #   MTRAIN_LOCK_WAIT_MIN (90)  waiting for the lock; past it the train does nothing and exits 75 (retry later)
 #   MTRAIN_MAX_MIN (120)       the whole train once it holds the lock: every step's own timeout is cut to what's left
 #                              (cap), and a train past it before landing lands nothing (exit 3). A push is never cut.
@@ -146,8 +146,7 @@ if [ "${MTRAIN_NO_REVIEW:-0}" != 1 ]; then
   set -- "${passing[@]}"
   [ $# -gt 0 ] || { echo "mtrain: every lane has a P1; nothing to land" >&2; exit 1; }
 fi
-# Sign-off (2026-12-03: "we should be signing the PR's that we've tested locally and test them if we haven't
-# before we merge"). A lane with an open GitHub PR needs orchestrate/ready (mready's commit status) on its PR head: a lane
+# Sign-off (2026-12-03). A lane with an open GitHub PR needs orchestrate/ready (mready's commit status) on its PR head: a lane
 # that never passed mready at that commit runs it now (mready --no-rebase, its checks on AWS through mheavy; it signs on
 # success). One that still isn't signed is dropped before the train is built. Lanes without a PR land by push as before.
 if [ "${MTRAIN_SIGNOFF:-1}" = 1 ]; then
@@ -230,16 +229,16 @@ build_train() {
 }
 
 # run_gate: gate:merge on the train tip into $log; gate_ok=1|0.
-# 2026-11-12: "use the mac for heavy tasks" -- the gate runs on the MacBook (mmac-gate), and falls back to
+# 2026-11-12 -- the gate runs on the MacBook (mmac-gate), and falls back to
 # this machine's landing block when the Mac is unavailable: exit 75, or ssh's own 255 (a timed-out or dropped
 # connection; 2026-11-24).
-# 2026-11-26 (Brainz decision-ci-runs-on-spot-in-a-us-region-…, amended 18:35): the gate runs on the CI gate
+# 2026-11-26 (a recorded decision, amended 18:35): the gate runs on the CI gate
 # fleet -- a 16 vCPU Graviton spot instance in the test account's us-west-2, through mremote (MREMOTE_FLEET=us) --
 # by the train's own scripts/fleet-gate.ts, which stamps the tip when it passes. MTRAIN_GATE_FLEET=1 turns it on;
 # when the fleet has no instance to give (exit 75: the budget's hard stop, the cap, no capacity) the Mac path below
 # runs as before.
 # deployed_releases: the releases production may run, for the merge gate's N-1 step (scripts/migration-n1.ts;
-# 2026-12-01, migration-rollout-safety Q5/Q2 option 1), exported as ATLAS_DEPLOYED_SHA so every gate path gets the
+# 2026-12-01, a recorded decision), exported as ATLAS_DEPLOYED_SHA so every gate path gets the
 # same answer — the CI gate fleet has no GitHub token to read it, and mremote ships the commits' objects with it. Read
 # by the train tip's own reader (mdeployed-sha); a tip without the N-1 step needs nothing. A tip with the step whose
 # releases cannot be resolved stops the train: nothing is pushed.
@@ -329,7 +328,7 @@ run_gate() {
     mkdir -p "$HOME/.cache/atlas-heavy"; touch "$HOME/.cache/atlas-heavy/mac-gate.running"
     trap 'rm -f "$HOME/.cache/atlas-heavy/mac-gate.running"' RETURN
     timeout "$(cap "${MTRAIN_GATE_TIMEOUT:-3600}")" "${MMAC_GATE_BIN:-mmac-gate}" "$PWD" >"$log" 2>&1; local rc=$?
-    # 2026-11-26: "Gates on Mac only" -- this box can't pass a gate at its load. With MTRAIN_GATE_MAC_ONLY=1
+    # 2026-11-26 -- this box can't pass a gate at its load. With MTRAIN_GATE_MAC_ONLY=1
     # (the default now) an unavailable Mac is waited for (retry every 2 min, up to MTRAIN_MAC_WAIT_MIN), never run here.
     local waited=0
     while { [ $rc -eq 75 ] || [ $rc -eq 255 ]; } && [ "${MTRAIN_GATE_MAC_ONLY:-1}" = 1 ] && [ $waited -lt $(( ${MTRAIN_MAC_WAIT_MIN:-120} * 60 )) ]; do

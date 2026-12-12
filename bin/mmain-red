@@ -61,9 +61,11 @@ tagged)
     # The repo's own Brainz vault (each project's MCP config carries its vault's token); never printed.
     cfg=$(jq -c --arg p "${MMAIN_RED_VAULT_REPO:-$repo}" '.projects[$p].mcpServers.brainz // .mcpServers.brainz // empty' "$HOME/.claude.json" 2>/dev/null)
     [ -n "$cfg" ] || exit 2
-    url=$(jq -r .url <<<"$cfg"); hdr=()
-    while IFS=$'\t' read -r k v; do hdr+=(-H "$k: $v"); done < <(jq -r '.headers // {} | to_entries[] | [.key,.value] | @tsv' <<<"$cfg")
+    url=$(jq -r .url <<<"$cfg")
     tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    # The headers (the vault token) go to curl from an owner-only file, never on its command line (ps shows argv).
+    (umask 077; jq -r '.headers // {} | to_entries[] | "\(.key): \(.value)"' <<<"$cfg" > "$tmp/headers")
+    hdr=(-H "@$tmp/headers")
     for st in taken open; do
       curl -s -m 30 "$url" "${hdr[@]}" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
         -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_tasks\",\"arguments\":{\"taskStatus\":\"$st\"}}}" \

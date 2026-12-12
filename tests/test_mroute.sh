@@ -18,9 +18,9 @@ printf '#!/bin/sh\necho backup\n' > bin/mfoo.bak; chmod +x bin/*
 g add -A; g commit -qm init
 g worktree add -q "$S/orchestrate-atlas" -b project/atlas
 printf '#!/bin/sh\necho atlas-mfoo; mbar\n' > "$S/orchestrate-atlas/bin/mfoo"
-g worktree add -q "$S/orchestrate-shopify-build" -b project/shopify-build
-printf '#!/bin/sh\necho shopify-mtheme\n' > "$S/orchestrate-shopify-build/bin/mtheme"; chmod +x "$S/orchestrate-shopify-build/bin/mtheme"
-echo shopify-build > "$T/.config/orchestrate/acme/skill"
+g worktree add -q "$S/orchestrate-storefronts" -b project/storefronts
+printf '#!/bin/sh\necho shopify-mtheme\n' > "$S/orchestrate-storefronts/bin/mtheme"; chmod +x "$S/orchestrate-storefronts/bin/mtheme"
+echo storefronts > "$T/.config/orchestrate/acme/skill"
 
 # install: regular files and foreign links are kept; old direct skill links are replaced
 echo keep > "$T/.local/bin/mbar"
@@ -53,7 +53,7 @@ check "lead cache folder" "atlas-mfoo main-mbar" "$(cd "$T/.cache/orchestrate/le
 check "--repo wins over cwd" "atlas-mfoo main-mbar" "$(cd "$T/code/viz-app" && mfoo --repo "$T/code/atlas" | xargs)"
 check "ORCHESTRATE_REPO" "atlas-mfoo main-mbar" "$(cd /tmp && ORCHESTRATE_REPO=atlas mfoo | xargs)"
 check "ORCHESTRATE_SKILL wins" "atlas-mfoo main-mbar" "$(cd "$T/code/acme" && ORCHESTRATE_SKILL=$S/orchestrate-atlas mfoo | xargs)"
-check "path: variant script" "$S/orchestrate-shopify-build/bin/mtheme" "$(cd "$T/code/acme" && mroute path mtheme)"
+check "path: variant script" "$S/orchestrate-storefronts/bin/mtheme" "$(cd "$T/code/acme" && mroute path mtheme)"
 check "path: no variant → main" "$S/orchestrate/bin/mbar" "$(cd "$T/code/viz-app" && mroute path mbar)"
 check "path: none → 127" "127" "$(cd "$T/code/viz-app" && { mroute path mtheme >/dev/null; echo $?; })"
 echo main > "$T/.config/orchestrate/acme/skill"
